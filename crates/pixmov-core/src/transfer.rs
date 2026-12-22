@@ -1,0 +1,723 @@
+//! Name-collision handling and case-sensitivity probing for transfers.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::fs::{File, FileTimes};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+
+use crate::duplicate::hash_file;
+use crate::report::IndexDiagnostics;
+use crate::scan::DestinationEntry;
+use crate::scan::{signature_of_regular_file, FileSignature};
+
+/// Errors that can occur while preparing or publishing a transfer.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    /// The source file changed between hashing and copying.
+    #[error("Source file changed during copy: {0}")]
+    SourceChanged(String),
+    /// The publication target already exists.
+    #[error("Target path already exists: {0}")]
+    TargetExists(String),
+    /// The parent directory of the target is unsafe (e.g. a symlink).
+    #[error("Unsafe target parent path: {0}")]
+    UnsafeTargetParent(String),
+    /// The staged copy does not match the verified source digest.
+    #[error("Staged copy verification failed for {0}")]
+    StagedVerificationMismatch(String),
+    /// The platform cannot guarantee atomic no-clobber publication.
+    #[error("Atomic no-clobber publication is unsupported: {0}")]
+    PublishUnsupported(String),
+    /// Underlying filesystem error.
+    #[error("I/O error: {0}")]
+    Io(String),
+}
+
+/// Result of a verified copy: the file's SHA-256 digest and size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyResult {
+    /// SHA-256 digest of the copied file.
+    pub digest: [u8; 32],
+    /// Size of the copied file in bytes.
+    pub size_bytes: u64,
+}
+
+/// Build a collision-avoiding sibling name for `relative`.
+///
+/// The file name is split on the last `.` into stem and extension. With an
+/// extension the result is `<stem>__<n>.<ext>`; without one it is
+/// `<stem>__<n>`. The suffix is applied to the file name only; parent
+/// directories are preserved.
+pub fn with_collision_suffix(relative: &Path, n: u32) -> PathBuf {
+    let name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) => (stem.to_string(), Some(ext)),
+        None => (name.to_string(), None),
+    };
+    let new_name = match ext {
+        Some(ext) => format!("{stem}__{n}.{ext}"),
+        None => format!("{stem}__{n}"),
+    };
+    relative.with_file_name(new_name)
+}
+
+/// Probe whether the destination filesystem is case-insensitive.
+///
+/// For each known destination entry, flip the case of the first ASCII
+/// alphabetic byte in its relative path and check whether a matching entry
+/// exists at the destination. If any probe hits, the filesystem is
+/// case-insensitive. If no probe is conclusive, fall back to `true` on macOS
+/// (whose default APFS volumes are case-insensitive) and `false` elsewhere.
+pub fn detect_case_insensitive(dest_root: &Path, entries: &[DestinationEntry]) -> bool {
+    for entry in entries {
+        let bytes = entry.relative_path.as_os_str().as_bytes();
+        if let Some(pos) = bytes.iter().position(|b| b.is_ascii_alphabetic()) {
+            let mut flipped = bytes.to_vec();
+            flipped[pos] = if flipped[pos].is_ascii_uppercase() {
+                flipped[pos].to_ascii_lowercase()
+            } else {
+                flipped[pos].to_ascii_uppercase()
+            };
+            let flipped = PathBuf::from(OsString::from_vec(flipped));
+            if fs::symlink_metadata(dest_root.join(&flipped)).is_ok() {
+                return true;
+            }
+        }
+    }
+    cfg!(target_os = "macos")
+}
+
+/// Tracks target names already chosen or already present on disk, so that
+/// concurrent transfers in one run never claim the same target name.
+#[derive(Debug)]
+pub struct NameReservations {
+    case_insensitive: bool,
+    reserved: HashSet<PathBuf>,
+}
+
+impl NameReservations {
+    /// Create an empty reservation set for a destination with the given
+    /// case sensitivity.
+    pub fn new(case_insensitive: bool) -> Self {
+        Self {
+            case_insensitive,
+            reserved: HashSet::new(),
+        }
+    }
+
+    /// Normalize a relative path for case-insensitive comparison.
+    fn key(&self, relative: &Path) -> PathBuf {
+        if self.case_insensitive {
+            let lowered: Vec<u8> = relative
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            PathBuf::from(OsString::from_vec(lowered))
+        } else {
+            relative.to_path_buf()
+        }
+    }
+
+    /// Reserve the first free target name at or below `wanted`.
+    ///
+    /// Tries `wanted` itself first, then `wanted__1`, `wanted__2`, ... until
+    /// a name is both unused in this run and absent from the destination
+    /// (checked with [`fs::symlink_metadata`], so directories and symlinks
+    /// count as occupied). Returns the chosen relative path and records it
+    /// as reserved.
+    pub fn reserve_target(
+        &mut self,
+        dest_root: &Path,
+        wanted: &Path,
+    ) -> std::io::Result<PathBuf> {
+        for n in 1..=u32::MAX {
+            let candidate = if n == 1 {
+                wanted.to_path_buf()
+            } else {
+                with_collision_suffix(wanted, n)
+            };
+            if self.reserved.contains(&self.key(&candidate)) {
+                continue;
+            }
+            match fs::symlink_metadata(dest_root.join(&candidate)) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.reserved.insert(self.key(&candidate));
+                    return Ok(candidate);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free collision suffix",
+        ))
+    }
+}
+
+/// Map a raw I/O error into a [`TransferError`].
+fn io_transfer(e: io::Error) -> TransferError {
+    TransferError::Io(e.to_string())
+}
+
+/// Validate that `relative` is a safe relative target path.
+///
+/// The path must be non-empty, every component must be [`Component::Normal`]
+/// (no `..`, absolute prefixes, or root components), and the first component
+/// must not be `.pixmov` (ASCII case-insensitive).
+pub fn validate_relative_target(relative: &Path) -> Result<(), TransferError> {
+    if relative.as_os_str().is_empty() {
+        return Err(TransferError::UnsafeTargetParent(
+            relative.display().to_string(),
+        ));
+    }
+    for component in relative.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(TransferError::UnsafeTargetParent(
+                relative.display().to_string(),
+            ));
+        }
+    }
+    if let Some(Component::Normal(name)) = relative.components().next() {
+        if name.as_bytes().eq_ignore_ascii_case(b".pixmov") {
+            return Err(TransferError::UnsafeTargetParent(
+                relative.display().to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create the parent directories of `relative` under `dest_root`, one
+/// component at a time, rejecting symlinks.
+///
+/// Returns the deepest existing-or-created parent directory. Uses
+/// [`fs::symlink_metadata`] per component so a symlinked intermediate
+/// directory is rejected instead of followed.
+pub fn prepare_target_parent(
+    dest_root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, TransferError> {
+    validate_relative_target(relative)?;
+    let mut cur = dest_root.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            cur.push(component);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+                    continue;
+                }
+                Ok(_) => {
+                    return Err(TransferError::UnsafeTargetParent(cur.display().to_string()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(io_transfer)?;
+                }
+                Err(e) => return Err(io_transfer(e)),
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Validate that the existing parent directories of `relative` under
+/// `dest_root` are real directories, without creating anything.
+///
+/// Stops at the first missing component: everything below it is assumed to
+/// be created later by [`prepare_target_parent`].
+pub fn validate_target_parent_existing(
+    dest_root: &Path,
+    relative: &Path,
+) -> Result<(), TransferError> {
+    validate_relative_target(relative)?;
+    let mut cur = dest_root.to_path_buf();
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            cur.push(component);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+                    continue;
+                }
+                Ok(_) => {
+                    return Err(TransferError::UnsafeTargetParent(cur.display().to_string()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(io_transfer(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Flush directory metadata for `path` to stable storage.
+pub fn sync_dir(path: &Path) -> Result<(), TransferError> {
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(io_transfer)
+}
+
+/// Copy from `reader` to `writer` in 64 KiB chunks, hashing with BLAKE3 as
+/// data flows through.
+///
+/// Returns the 32-byte digest and the number of bytes copied.
+pub fn copy_source_to_writer<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<([u8; 32], u64)> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    let mut count: u64 = 0;
+    loop {
+        match reader.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buffer[..n]);
+                writer.write_all(&buffer[..n])?;
+                count += n as u64;
+            }
+        }
+    }
+    Ok((*hasher.finalize().as_bytes(), count))
+}
+
+/// Re-hash a staged file and compare against the expected digest and size,
+/// counting bytes read into `diagnostics`.
+pub fn verify_staged_file(
+    stage_path: &Path,
+    expected_digest: &[u8; 32],
+    expected_size: u64,
+    diagnostics: &mut IndexDiagnostics,
+) -> Result<(), TransferError> {
+    let (digest, bytes) = hash_file(stage_path).map_err(io_transfer)?;
+    diagnostics.copy_verify_bytes_read += bytes;
+    if bytes != expected_size || digest != *expected_digest {
+        return Err(TransferError::StagedVerificationMismatch(
+            stage_path.display().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Publish a staged file by hard-linking it onto `target_path` without
+/// clobbering an existing target.
+///
+/// Fails with [`TransferError::TargetExists`] if the target is already
+/// present, and with [`TransferError::PublishUnsupported`] on platforms or
+/// filesystems where the link operation cannot guarantee no-clobber
+/// publication.
+pub fn publish_no_clobber(stage_path: &Path, target_path: &Path) -> Result<(), TransferError> {
+    match fs::hard_link(stage_path, target_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(TransferError::TargetExists(target_path.display().to_string()))
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(1) | Some(45) | Some(95)) => {
+            Err(TransferError::PublishUnsupported(e.to_string()))
+        }
+        Err(e) => Err(io_transfer(e)),
+    }
+}
+
+/// Copy `source_path` to a staged temporary file inside `target_parent`,
+/// verify the staged copy, then publish it onto `target_path` atomically
+/// without clobbering an existing target.
+///
+/// The source signature is checked before reading and again after copying;
+/// if it changed, the copy is aborted with [`TransferError::SourceChanged`]
+/// and the staging file is removed. When `preflight_digest` is given, the
+/// digest observed during the copy must also match it. On success the source
+/// modification time is preserved and the target parent is synced. Any error
+/// before publication leaves the target untouched and removes the staging
+/// file.
+pub fn copy_file_verified(
+    source_path: &Path,
+    target_parent: &Path,
+    target_path: &Path,
+    source_signature: &FileSignature,
+    preflight_digest: Option<&[u8; 32]>,
+    diagnostics: &mut IndexDiagnostics,
+) -> Result<CopyResult, TransferError> {
+    match signature_of_regular_file(source_path) {
+        Ok(sig) if sig == *source_signature => {}
+        Ok(_) => {
+            return Err(TransferError::SourceChanged(
+                source_path.display().to_string(),
+            ));
+        }
+        Err(e) => return Err(io_transfer(e)),
+    }
+
+    let mut stage = tempfile::Builder::new()
+        .prefix(".pixmov-stage-")
+        .suffix(".tmp")
+        .tempfile_in(target_parent)
+        .map_err(io_transfer)?;
+
+    let mut src = File::open(source_path).map_err(io_transfer)?;
+    let (digest, size) =
+        copy_source_to_writer(&mut src, stage.as_file_mut()).map_err(io_transfer)?;
+
+    match signature_of_regular_file(source_path) {
+        Ok(sig) if sig == *source_signature => {}
+        Ok(_) => {
+            return Err(TransferError::SourceChanged(
+                source_path.display().to_string(),
+            ));
+        }
+        Err(e) => return Err(io_transfer(e)),
+    }
+    if let Some(pre) = preflight_digest {
+        if pre != &digest {
+            return Err(TransferError::SourceChanged(format!(
+                "{} (preflight digest mismatch)",
+                source_path.display()
+            )));
+        }
+    }
+
+    if let Some(t) = source_signature.modified_system_time() {
+        stage
+            .as_file()
+            .set_times(FileTimes::new().set_modified(t))
+            .map_err(io_transfer)?;
+    }
+
+    stage.as_file_mut().flush().map_err(io_transfer)?;
+    stage.as_file().sync_all().map_err(io_transfer)?;
+
+    verify_staged_file(stage.path(), &digest, size, diagnostics)?;
+    publish_no_clobber(stage.path(), target_path)?;
+    stage.close().map_err(io_transfer)?;
+    sync_dir(target_parent)?;
+
+    Ok(CopyResult {
+        digest,
+        size_bytes: size,
+    })
+}
+
+#[cfg(test)]
+mod tests_names {
+    use super::*;
+    use crate::scan::{DestinationEntry, FileSignature};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn collision_suffixes() {
+        assert_eq!(with_collision_suffix(Path::new("2012/09/name.jpg"), 2), Path::new("2012/09/name__2.jpg"));
+        assert_eq!(with_collision_suffix(Path::new("folder/a.tar.gz"), 3), Path::new("folder/a.tar__3.gz"));
+        assert_eq!(with_collision_suffix(Path::new("noext"), 2), Path::new("noext__2"));
+    }
+
+    #[test]
+    fn case_sensitivity_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        fs::write(dest.join("a.jpg"), b"x").unwrap();
+        let entries = vec![DestinationEntry {
+            relative_path: "a.jpg".into(),
+            signature: FileSignature { size_bytes: 1, device_id: 1, file_id: 2, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0 },
+        }];
+        assert!(detect_case_insensitive(dest, &entries));
+        assert_eq!(detect_case_insensitive(dest, &[]), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn reservations_choose_smallest_free_and_respect_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        fs::write(dest.join("a.jpg"), b"x").unwrap();
+        fs::create_dir(dest.join("d.jpg")).unwrap();
+        fs::write(dest.join("b.jpg"), b"x").unwrap();
+        fs::write(dest.join("b__2.jpg"), b"x").unwrap();
+        symlink(dest.join("a.jpg"), dest.join("link.jpg")).unwrap();
+
+        let mut r = NameReservations::new(true);
+        assert_eq!(r.reserve_target(dest, Path::new("a.jpg")).unwrap(), Path::new("a__2.jpg"));
+        assert_eq!(r.reserve_target(dest, Path::new("a.jpg")).unwrap(), Path::new("a__3.jpg"));
+        assert_eq!(r.reserve_target(dest, Path::new("b.jpg")).unwrap(), Path::new("b__3.jpg"));
+        assert_eq!(r.reserve_target(dest, Path::new("link.jpg")).unwrap(), Path::new("link__2.jpg"));
+        assert_eq!(r.reserve_target(dest, Path::new("C.jpg")).unwrap(), Path::new("C.jpg"));
+        assert_eq!(r.reserve_target(dest, Path::new("c.jpg")).unwrap(), Path::new("c__2.jpg"));
+
+        let mut r2 = NameReservations::new(false);
+        assert_eq!(r2.reserve_target(dest, Path::new("C.jpg")).unwrap(), Path::new("C.jpg"));
+        assert_eq!(r2.reserve_target(dest, Path::new("c.jpg")).unwrap(), Path::new("c.jpg"));
+    }
+
+    #[test]
+    fn relative_target_validation() {
+        assert!(validate_relative_target(Path::new("2012/09/a.jpg")).is_ok());
+        for bad in ["", "../x.jpg", "/abs/x.jpg", ".pixmov/x.jpg", ".PIXMOV/x.jpg"] {
+            assert!(matches!(
+                validate_relative_target(Path::new(bad)),
+                Err(TransferError::UnsafeTargetParent(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn prepare_and_validate_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        let parent = prepare_target_parent(dest, Path::new("a/b/c.jpg")).unwrap();
+        assert_eq!(parent, dest.join("a").join("b"));
+        assert!(dest.join("a").join("b").is_dir());
+
+        fs::write(dest.join("f"), b"x").unwrap();
+        symlink(dest.join("a"), dest.join("link")).unwrap();
+        assert!(matches!(
+            prepare_target_parent(dest, Path::new("f/x.jpg")),
+            Err(TransferError::UnsafeTargetParent(_))
+        ));
+        assert!(matches!(
+            prepare_target_parent(dest, Path::new("link/x.jpg")),
+            Err(TransferError::UnsafeTargetParent(_))
+        ));
+
+        assert!(validate_target_parent_existing(dest, Path::new("missing/dir/c.jpg")).is_ok());
+        assert!(!dest.join("missing").exists());
+        assert!(validate_target_parent_existing(dest, Path::new("a/b/c.jpg")).is_ok());
+        assert!(matches!(
+            validate_target_parent_existing(dest, Path::new("f/x.jpg")),
+            Err(TransferError::UnsafeTargetParent(_))
+        ));
+        assert!(matches!(
+            validate_target_parent_existing(dest, Path::new("link/x.jpg")),
+            Err(TransferError::UnsafeTargetParent(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests_primitives {
+    use super::*;
+    use std::io::ErrorKind;
+
+    struct ChunkReader { data: Vec<u8>, pos: usize, interrupted: bool }
+    struct ShortWriter { out: Vec<u8> }
+    struct FailingWriter { written: usize }
+    struct FailingReader;
+
+    impl Read for ChunkReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::new(ErrorKind::Interrupted, "once"));
+            }
+            let n = (self.data.len() - self.pos).min(5).min(buf.len());
+            if n == 0 {
+                return Ok(0);
+            }
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(3);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(4usize.saturating_sub(self.written));
+            if n == 0 {
+                return Err(io::Error::other("write failed"));
+            }
+            self.written += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    #[test]
+    fn copy_writer_handles_short_reads_interrupt_and_short_writes() {
+        let data = b"abcdefghijklmnopqrstuvwxyz";
+        let mut reader = ChunkReader { data: data.to_vec(), pos: 0, interrupted: false };
+        let mut writer = ShortWriter { out: Vec::new() };
+        let (digest, size) = copy_source_to_writer(&mut reader, &mut writer).unwrap();
+        assert_eq!(size, 26);
+        assert_eq!(digest, *blake3::hash(data).as_bytes());
+        assert_eq!(writer.out, data);
+
+        let mut reader2 = ChunkReader { data: data.to_vec(), pos: 0, interrupted: false };
+        let mut fw = FailingWriter { written: 0 };
+        assert!(copy_source_to_writer(&mut reader2, &mut fw).is_err());
+
+        let mut fr = FailingReader;
+        let mut writer3 = ShortWriter { out: Vec::new() };
+        assert!(copy_source_to_writer(&mut fr, &mut writer3).is_err());
+    }
+
+    #[test]
+    fn verify_staged_file_ok_mismatch_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("staged.bin");
+        fs::write(&f, b"hello").unwrap();
+        let d = *blake3::hash(b"hello").as_bytes();
+        let mut diag = IndexDiagnostics::default();
+        assert!(verify_staged_file(&f, &d, 5, &mut diag).is_ok());
+        assert_eq!(diag.copy_verify_bytes_read, 5);
+        let e = verify_staged_file(&f, &[0u8; 32], 5, &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::StagedVerificationMismatch(_)));
+        let e = verify_staged_file(&f, &d, 4, &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::StagedVerificationMismatch(_)));
+        assert_eq!(diag.copy_verify_bytes_read, 15);
+        let e = verify_staged_file(&tmp.path().join("missing"), &d, 5, &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::Io(_)));
+    }
+
+    #[test]
+    fn publish_no_clobber_no_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let stage1 = dir.join("stage1");
+        fs::write(&stage1, b"data").unwrap();
+        let target = dir.join("target.jpg");
+        assert!(publish_no_clobber(&stage1, &target).is_ok());
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+        assert!(stage1.exists());
+
+        let stage2 = dir.join("stage2");
+        fs::write(&stage2, b"other").unwrap();
+        let e = publish_no_clobber(&stage2, &target).unwrap_err();
+        assert!(matches!(e, TransferError::TargetExists(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+
+        let e = publish_no_clobber(&dir.join("nope"), &dir.join("new.jpg")).unwrap_err();
+        assert!(matches!(e, TransferError::Io(_)));
+    }
+
+    #[test]
+    fn sync_dir_ok_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(sync_dir(tmp.path()).is_ok());
+        let e = sync_dir(&tmp.path().join("missing")).unwrap_err();
+        assert!(matches!(e, TransferError::Io(_)));
+    }
+}
+
+#[cfg(test)]
+mod tests_pipeline {
+    use super::*;
+    use crate::report::IndexDiagnostics;
+    use crate::scan::{signature_of_regular_file, FileSignature};
+    use tempfile::tempdir;
+
+    fn dummy_sig() -> FileSignature {
+        FileSignature { size_bytes: 1, device_id: 1, file_id: 2, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0 }
+    }
+
+    fn dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn copy_publishes_verified_file_preserves_mtime_and_cleans_stage() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&src_dir).unwrap(); fs::create_dir(&dest).unwrap();
+        let src = src_dir.join("pic.jpg");
+        fs::write(&src, b"hello world").unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        let d = *blake3::hash(b"hello world").as_bytes();
+        let parent = prepare_target_parent(&dest, Path::new("2012/pic.jpg")).unwrap();
+        let target = parent.join("pic.jpg");
+        let mut diag = IndexDiagnostics::default();
+        let result = copy_file_verified(&src, &parent, &target, &sig, Some(&d), &mut diag).unwrap();
+        assert_eq!(result, CopyResult { digest: d, size_bytes: 11 });
+        assert_eq!(fs::read(&target).unwrap(), b"hello world");
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), sig.modified_system_time().unwrap());
+        assert_eq!(dir_names(&parent), vec!["pic.jpg".to_string()]);
+        assert_eq!(diag.copy_verify_bytes_read, 11);
+        assert_eq!(fs::read(&src).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn preflight_digest_mismatch_fails_and_cleans_stage() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src.bin"); let dest = tmp.path().join("dest");
+        fs::write(&src, b"hello").unwrap(); fs::create_dir(&dest).unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        let mut diag = IndexDiagnostics::default();
+        let e = copy_file_verified(&src, &parent, &target, &sig, Some(&[0u8; 32]), &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::SourceChanged(_)));
+        assert!(!target.exists());
+        assert!(dir_names(&parent).is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn existing_target_not_overwritten_and_stage_cleaned() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src.bin"); let dest = tmp.path().join("dest");
+        fs::write(&src, b"newdata").unwrap();
+        fs::create_dir(&dest).unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        fs::write(&target, b"existing").unwrap();
+        let d = *blake3::hash(b"newdata").as_bytes();
+        let mut diag = IndexDiagnostics::default();
+        let e = copy_file_verified(&src, &parent, &target, &sig, Some(&d), &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::TargetExists(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        assert_eq!(dir_names(&parent), vec!["x.bin".to_string()]);
+    }
+
+    #[test]
+    fn changed_source_before_copy_fails() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src.bin"); let dest = tmp.path().join("dest");
+        fs::write(&src, b"aaaa").unwrap();
+        fs::create_dir(&dest).unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        fs::write(&src, b"bbbb").unwrap();
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        let mut diag = IndexDiagnostics::default();
+        let e = copy_file_verified(&src, &parent, &target, &sig, None, &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::SourceChanged(_)));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"bbbb");
+    }
+
+    #[test]
+    fn missing_source_is_io_error() {
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        let mut diag = IndexDiagnostics::default();
+        let e = copy_file_verified(&tmp.path().join("missing.bin"), &parent, &target, &dummy_sig(), None, &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::Io(_)));
+    }
+}
