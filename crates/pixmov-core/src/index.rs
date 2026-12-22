@@ -1826,3 +1826,71 @@ mod tests_dry_run {
         assert_eq!(idx2.count_rows().unwrap(), 0);
     }
 }
+
+#[cfg(test)]
+mod tests_robustness {
+    use super::*;
+    use crate::scan::DestinationEntry;
+    use rusqlite::Connection;
+
+    #[test]
+    fn busy_database_maps_to_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        let mut idx = Index::open_persistent(dest, false).unwrap();
+        let other = Connection::open(index_path(dest)).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        assert!(matches!(idx.has_size(1), Err(IndexError::Busy)));
+        assert!(matches!(
+            idx.refresh_destination(&[]),
+            Err(IndexError::Busy)
+        ));
+        other.execute_batch("ROLLBACK;").unwrap();
+        assert!(!idx.has_size(1).unwrap());
+    }
+
+    #[test]
+    fn failed_reconcile_rolls_back_previous_state() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let a = DestinationEntry {
+            relative_path: PathBuf::from("a.jpg"),
+            signature: FileSignature {
+                size_bytes: 10,
+                device_id: 1,
+                file_id: 2,
+                mtime_sec: 1,
+                mtime_nsec: 0,
+                ctime_sec: 1,
+                ctime_nsec: 0,
+            },
+        };
+        idx.reconcile(std::slice::from_ref(&a), false).unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &a.signature, &[1u8; 32])
+            .unwrap();
+        idx.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_b BEFORE INSERT ON media_files \
+                 WHEN NEW.relative_path = X'622e6a7067' \
+                 BEGIN SELECT RAISE(ABORT,'simulated'); END;",
+            )
+            .unwrap();
+        let b = DestinationEntry {
+            relative_path: PathBuf::from("b.jpg"),
+            signature: FileSignature {
+                size_bytes: 20,
+                device_id: 1,
+                file_id: 3,
+                mtime_sec: 2,
+                mtime_nsec: 0,
+                ctime_sec: 2,
+                ctime_nsec: 0,
+            },
+        };
+        let res = idx.reconcile(&[a, b], false);
+        assert!(res.is_err());
+        assert_eq!(idx.count_rows().unwrap(), 1);
+        let row = idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap();
+        assert_eq!(row.digest, Some([1u8; 32]));
+        assert!(idx.row_for_path(Path::new("b.jpg")).unwrap().is_none());
+    }
+}

@@ -2474,3 +2474,99 @@ mod tests_media_edges {
         assert!(!dest.join("2012").exists());
     }
 }
+
+#[cfg(test)]
+mod tests_index_update {
+    use super::tests_support::*;
+    use super::*;
+    use crate::index::{ensure_state_dir, index_path};
+    use crate::report::{ItemStatus, RunStatus};
+    use rusqlite::Connection;
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// Recursively assert no file under `dir` is a leftover staging file.
+    fn assert_no_stage_files(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_no_stage_files(&path);
+            } else {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with(".pixmov-stage-"),
+                    "leftover stage: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn index_update_failure_after_publication_preserves_media_and_recovers() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"abc");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        fs::create_dir(&dest).unwrap();
+        ensure_state_dir(&dest).unwrap();
+        let init = Index::open_persistent(&dest, false).unwrap();
+        drop(init);
+
+        // Fail the index update for exactly the rendered target path.
+        let target_rel = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        let hex = target_rel
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>();
+        let raw = Connection::open(index_path(&dest)).unwrap();
+        raw.execute_batch(&format!(
+            "CREATE TRIGGER fail_pub BEFORE INSERT ON media_files \
+             WHEN NEW.relative_path = X'{hex}' \
+             BEGIN SELECT RAISE(ABORT,'simulated index failure'); END;"
+        ))
+        .unwrap();
+        drop(raw);
+
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let cancel = AtomicBool::new(false);
+        let mut sink = CollectSink::new();
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bytes_transferred), (1, 1, 3));
+        assert_eq!((c.run_errors, c.failed), (1, 0));
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(
+            &sink.items[0].status,
+            ItemStatus::Transferred { target, .. } if target == target_rel
+        ));
+        assert_eq!(sink.run_errors.len(), 1);
+        assert_eq!(sink.run_errors[0].code, "INDEX_UPDATE_FAILED");
+        let published = dest.join(target_rel);
+        assert_eq!(fs::read(&published).unwrap(), b"abc");
+        assert_no_stage_files(&dest);
+
+        // Recovery: drop the trigger; the rerun sees the published file as a duplicate.
+        let raw2 = Connection::open(index_path(&dest)).unwrap();
+        raw2.execute_batch("DROP TRIGGER fail_pub;").unwrap();
+        drop(raw2);
+        let mut sink2 = CollectSink::new();
+        let res2 = execute(&prepared, &provider, &mut sink2, &cancel);
+        assert_eq!(res2.exit_code(), 0);
+        assert_eq!(res2.summary.status, RunStatus::Completed);
+        let c2 = &res2.summary.counters;
+        assert_eq!((c2.scanned, c2.transferred, c2.duplicates), (1, 0, 1));
+        assert_eq!(c2.run_errors, 0);
+        assert_eq!(sink2.items.len(), 1);
+        assert!(matches!(
+            &sink2.items[0].status,
+            ItemStatus::Duplicate { existing } if existing == target_rel
+        ));
+        assert_eq!(fs::read(&published).unwrap(), b"abc");
+    }
+}

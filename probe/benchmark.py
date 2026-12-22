@@ -254,8 +254,8 @@ def main():
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("\n".join(report) + "\n")
-        print("\n".join(report[: len(report) - sum(len((work / n).read_text().splitlines()) + 2
-              for n in ("cold.log", "pop.log", "warm.log", "strict.log") if (work / n).exists())]))
+        head_end = next((i for i, line in enumerate(report) if line == "LOGS"), len(report))
+        print("\n".join(report[:head_end]))
         if not all(checks.values()):
             sys.exit(1)
     finally:
