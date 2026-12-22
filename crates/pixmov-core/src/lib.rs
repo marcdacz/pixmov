@@ -1,6 +1,7 @@
 //! Pixmov transfer core.
 
 pub mod config;
+pub mod duplicate;
 pub mod index;
 pub mod metadata;
 pub mod report;
