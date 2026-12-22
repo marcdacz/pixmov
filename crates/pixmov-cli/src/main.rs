@@ -1,1 +1,752 @@
-fn main() {}
+//! pixmov CLI: argument definition, help text, and option/config resolution.
+
+use clap::Parser;
+use pixmov_core::config::{
+    load_config_file, resolve_settings, ConfigFile, ConfigOverrides, LogLevel, MissingDatePolicy,
+};
+use pixmov_core::engine::RunOptions;
+use pixmov_core::template::NameTemplate;
+
+use std::fs::File;
+use std::io::{self, Write};
+use pixmov_core::engine::EventSink;
+use pixmov_core::report::{
+    format_report_footer, ItemRecord, ItemStatus, RunErrorRecord, RunSummary,
+};
+use pixmov_core::engine::{execute, open_report_file, validate_setup};
+use pixmov_core::metadata::ExifToolProvider;
+use pixmov_core::report::{format_report_header, ReportHeader};
+
+use std::ffi::OsString;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+const AFTER_HELP: &str = "\
+CONFIGURATION
+
+  pixmov reads optional TOML settings from the file given by --config
+  (conventional name: pixmov.conf). Supported keys:
+
+    template       Complete destination naming template.
+                   Default: {YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}
+    missing_date   Missing capture date policy: \"skip\" (default) or \"mtime\".
+    log_level      Report filter: \"info\" (default), \"skipped\", \"error\" or \"issues\".
+
+  Precedence: CLI options override the configuration file, which overrides defaults.
+
+  Example pixmov.conf:
+
+    # pixmov.conf
+    template = \"{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}\"
+    missing_date = \"skip\"
+    log_level = \"info\"
+
+NAMING
+
+  Templates are relative to DESTINATION and mix literal text with tokens.
+  For a photo captured on September 9, 2012 at 07:36:11 (IMG_0001.jpg):
+
+    {YYYY}   Year (2012)
+    {MM}     Month (09)
+    {MMM}    Month abbreviation, fixed English names (Sep)
+    {DD}     Day (09)
+    {HH}     Hour, 24-hour clock (07)
+    {mm}     Minute (36)
+    {ss}     Second (11)
+    {ext}    Lowercase original extension (jpg)
+
+  The default template renders that capture as \"2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg\".
+
+  Rules:
+    - Patterns are relative; empty, \".\" and \"..\" segments are rejected, as
+      are absolute paths, unknown tokens, unbalanced braces, \".pixmov\".
+    - The filename pattern is a single name and must end in \".{ext}\".
+    - \"--folder-format .\" places files directly in the destination root.
+    - \"--template\" is mutually exclusive with \"--folder-format\" and
+      \"--file-format\", which may be combined with each other and --config.
+
+MEDIA FORMATS
+
+  Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng
+  Videos: .mov .mp4 .m4v
+  Capture dates come from EXIF (photos) or QuickTime keys (videos); other files are unsupported.
+
+DUPLICATE DETECTION
+
+  A destination-local SQLite index of file signatures and BLAKE3-256
+  digests lives at DESTINATION/.pixmov/index.sqlite3; files whose size
+  and digest match an existing destination file are skipped, never
+  overwritten. \"--verify-duplicates\" byte-compares matching candidates
+  before skipping. \"--rebuild-index\" discards cached fingerprints and
+  rebuilds from destination contents (in memory with \"--dry-run\").
+
+LOG LEVELS
+
+  --log-level filters the item records written to --log-file:
+    info      Everything relevant to the transfer (default)
+    skipped   Only skipped files
+    error     Only errors
+    issues    Skipped files and errors
+  Terminal output is controlled by --verbose; errors always print regardless.
+
+EXIT STATUS
+
+    0    Completed, including expected skips and empty sources.
+    1    Operational failure: inaccessible files, corrupt media, failed
+         copies, incomplete inventory, or report write failure.
+    2    Invalid arguments or configuration, invalid roots, or missing
+         required metadata dependency.
+    130  Interrupted by Ctrl+C.
+
+EXAMPLES
+
+  Preview an import without writing anything:
+    pixmov ./camera-card /Volumes/Photos/Events --dry-run --verbose
+  Import with an itemized report file:
+    pixmov ./camera-card /Volumes/Photos/Events --log-file ./import-2026-12-22.log
+  Import using a configuration file:
+    pixmov ./camera-card /Volumes/Photos/Events --config ./pixmov.conf
+  Two-level naming, e.g. \"2012/09_Sep/2012-09-09 07.36.11.jpg\":
+    pixmov ./camera-card /Volumes/Photos/Events --folder-format '{YYYY}/{MM}_{MMM}' --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}'
+  Rebuild the duplicate index from destination contents:
+    pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
+";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pixmov",
+    version,
+    about = "Copy-first, rsync-inspired media importer",
+    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. --dry-run plans the import without any writes, and source originals are always left untouched.",
+    after_help = AFTER_HELP
+)]
+struct Cli {
+    #[arg(value_name = "SOURCE", help = "Existing readable source directory, recursively traversed")]
+    source: std::path::PathBuf,
+    #[arg(value_name = "DESTINATION", help = "Destination directory (created with missing parents on a real run)")]
+    destination: std::path::PathBuf,
+    #[arg(short = 'n', long = "dry-run", help = "Plan imports without destination, index or media writes")]
+    dry_run: bool,
+    #[arg(short = 'v', long = "verbose", help = "Print one line per item and the summary")]
+    verbose: bool,
+    #[arg(long = "log-file", value_name = "PATH", help = "Write a filtered itemized UTF-8 report to a new file")]
+    log_file: Option<std::path::PathBuf>,
+    #[arg(long = "log-level", value_name = "LEVEL", help = "Report log level: info, skipped, error, issues (default: info)")]
+    log_level: Option<String>,
+    #[arg(long = "verify-duplicates", help = "Byte-compare matching digest candidates before skipping")]
+    verify_duplicates: bool,
+    #[arg(long = "rebuild-index", help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)")]
+    rebuild_index: bool,
+    #[arg(long = "config", value_name = "PATH", help = "Read configuration from PATH (conventional name: pixmov.conf)")]
+    config: Option<std::path::PathBuf>,
+    #[arg(long = "template", value_name = "PATTERN", help = "Override the complete folder and filename template")]
+    template: Option<String>,
+    #[arg(long = "folder-format", value_name = "PATTERN", help = "Override only the relative folder pattern (use . for destination root)")]
+    folder_format: Option<String>,
+    #[arg(long = "file-format", value_name = "PATTERN", help = "Override only the filename pattern, including .{ext}")]
+    file_format: Option<String>,
+    #[arg(long = "missing-date", value_name = "POLICY", help = "Missing capture date policy: skip (default) or mtime")]
+    missing_date: Option<String>,
+}
+
+/// A configuration or option failure with a stable code and exit status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliFailure {
+    code: &'static str,
+    message: String,
+    exit_code: i32,
+}
+
+impl CliFailure {
+    fn new(code: &'static str, message: impl Into<String>, exit_code: i32) -> Self {
+        Self { code, message: message.into(), exit_code }
+    }
+}
+
+/// Resolve CLI arguments into run options, merging config with overrides.
+fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
+    let missing_date = match &cli.missing_date {
+        Some(value) => Some(
+            MissingDatePolicy::parse(value)
+                .map_err(|e| CliFailure::new("INVALID_MISSING_DATE", e.to_string(), 2))?,
+        ),
+        None => None,
+    };
+    let log_level = match &cli.log_level {
+        Some(value) => Some(
+            LogLevel::parse(value)
+                .map_err(|e| CliFailure::new("INVALID_LOG_LEVEL", e.to_string(), 2))?,
+        ),
+        None => None,
+    };
+    let config = match &cli.config {
+        Some(path) => load_config_file(path)
+            .map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?,
+        None => ConfigFile::default(),
+    };
+    let overrides = ConfigOverrides {
+        template: cli.template.clone(),
+        folder_format: cli.folder_format.clone(),
+        file_format: cli.file_format.clone(),
+        missing_date,
+        log_level,
+    };
+    let settings = resolve_settings(&config, &overrides)
+        .map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?;
+    let template = NameTemplate::new(&settings.folder_format, &settings.file_format)
+        .map_err(|e| CliFailure::new("INVALID_TEMPLATE", e.to_string(), 2))?;
+    Ok(RunOptions {
+        source: cli.source.clone(),
+        destination: cli.destination.clone(),
+        dry_run: cli.dry_run,
+        verify_duplicates: cli.verify_duplicates,
+        rebuild_index: cli.rebuild_index,
+        log_file: cli.log_file.clone(),
+        log_level: settings.log_level,
+        missing_date: settings.missing_date,
+        template,
+    })
+}
+
+/// Event sink that mirrors report records to the terminal and an optional
+/// log file, honoring `--verbose` and the configured report log level.
+struct CliSink<'a> {
+    verbose: bool,
+    log_level: LogLevel,
+    log_file: Option<File>,
+    out: &'a mut dyn Write,
+    err: &'a mut dyn Write,
+}
+
+impl CliSink<'_> {
+    /// Append one report line to the log file, flushing after each write.
+    fn write_report_line(&mut self, line: &str) -> io::Result<()> {
+        if let Some(file) = &mut self.log_file {
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Append the run summary footer to the log file, flushing after the write.
+    fn write_footer(&mut self, summary: &RunSummary) -> io::Result<()> {
+        if let Some(file) = &mut self.log_file {
+            let footer = format_report_footer(summary);
+            file.write_all(footer.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl EventSink for CliSink<'_> {
+    fn on_item(&mut self, record: &ItemRecord) -> io::Result<()> {
+        let line = record.format_line();
+        let failed = matches!(record.status, ItemStatus::Failed { .. });
+        if failed {
+            writeln!(self.err, "{line}")?;
+        } else if self.verbose {
+            writeln!(self.out, "{line}")?;
+        }
+        if record.allowed_by(self.log_level) {
+            self.write_report_line(&line)?;
+        }
+        Ok(())
+    }
+
+    fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
+        let line = record.format_line();
+        writeln!(self.err, "{line}")?;
+        if record.allowed_by(self.log_level) {
+            self.write_report_line(&line)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate options and setup, open the report file, execute the prepared
+/// run, then write the footer and render the summary and optional
+/// diagnostics. Returns the process exit code.
+fn dispatch(
+    cli: Cli,
+    provider: &dyn pixmov_core::metadata::MetadataProvider,
+    cancel: &AtomicBool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let options = match resolve_options(&cli) {
+        Ok(o) => o,
+        Err(f) => {
+            let _ = writeln!(err, "error [{}] {}", f.code, f.message);
+            return f.exit_code;
+        }
+    };
+    let prepared = match validate_setup(&options, provider) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "error [{}] {}", e.code, e.message);
+            return 2;
+        }
+    };
+    let mut log_file = match open_report_file(&prepared) {
+        Ok(Some((_, file))) => Some(file),
+        Ok(None) => None,
+        Err(e) => {
+            let _ = writeln!(err, "error [{}] {}", e.code, e.message);
+            return 1;
+        }
+    };
+    if let Some(file) = &mut log_file {
+        let header = format_report_header(&ReportHeader {
+            dry_run: prepared.dry_run,
+            log_level: prepared.log_level,
+            start_time: chrono::Utc::now(),
+            source: &prepared.source_root,
+            destination: &prepared.destination_root,
+        });
+        if let Err(e) = writeln!(file, "{header}") {
+            let _ = writeln!(err, "error [REPORT_WRITE_FAILED] Could not write log file: {e}");
+            return 1;
+        }
+    }
+    let mut sink = CliSink {
+        verbose: cli.verbose,
+        log_level: prepared.log_level,
+        log_file,
+        out,
+        err,
+    };
+    let result = execute(&prepared, provider, &mut sink, cancel);
+    let mut footer_error: Option<String> = None;
+    if result.report_write_error.is_none() {
+        if let Err(e) = sink.write_footer(&result.summary) {
+            footer_error = Some(e.to_string());
+        }
+    }
+    if let Some(msg) = &result.report_write_error {
+        let _ = writeln!(sink.err, "error [REPORT_WRITE_FAILED] {msg}");
+    } else if let Some(msg) = &footer_error {
+        let _ = writeln!(sink.err, "error [REPORT_WRITE_FAILED] {msg}");
+    }
+    let _ = writeln!(sink.out, "{}", result.summary.format_summary());
+    if sink.verbose {
+        let _ = writeln!(sink.out, "{}", result.summary.format_diagnostics());
+    }
+    if result.report_write_error.is_some() || footer_error.is_some() {
+        1
+    } else {
+        result.exit_code()
+    }
+}
+
+/// Parse raw command-line arguments and dispatch the run. Clap's rendered
+/// help (exit code 0) goes to stdout; parse errors go to stderr.
+fn run_with_args(
+    args: Vec<OsString>,
+    provider: &dyn pixmov_core::metadata::MetadataProvider,
+    cancel: &AtomicBool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match Cli::try_parse_from(args) {
+        Ok(cli) => dispatch(cli, provider, cancel, out, err),
+        Err(e) => {
+            let code = e.exit_code();
+            let rendered = e.render().to_string();
+            if code == 0 {
+                let _ = out.write_all(rendered.as_bytes());
+            } else {
+                let _ = err.write_all(rendered.as_bytes());
+            }
+            code
+        }
+    }
+}
+
+fn main() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = Arc::clone(&cancel);
+    if let Err(e) = ctrlc::set_handler(move || c.store(true, Ordering::SeqCst)) {
+        eprintln!("error [SIGNAL_HANDLER] Could not install signal handler: {e}");
+        std::process::exit(2);
+    }
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let provider = ExifToolProvider::new();
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    let code = run_with_args(args, &provider, &cancel, &mut out, &mut err);
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests_help_options {
+    use super::*;
+    use pixmov_core::metadata::{MetadataError, MetadataProvider, RawMetadata};
+    use std::path::Path;
+    use tempfile::tempdir;
+    struct DummyProvider;
+    impl MetadataProvider for DummyProvider {
+        fn check_available(&self) -> Result<(), MetadataError> { Ok(()) }
+        fn read_raw(&self, _path: &Path) -> Result<RawMetadata, MetadataError> {
+            Ok(RawMetadata::default())
+        }
+    }
+    fn run(args: &[&str]) -> (i32, String, String) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args(args.iter().map(OsString::from).collect(), &DummyProvider,
+            &AtomicBool::new(false), &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+    fn cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args.iter().map(OsString::from)).expect("parse args")
+    }
+    #[test]
+    fn help_and_version_outputs() {
+        let (code, out, err) = run(&["pixmov", "--help"]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        for needle in [
+            "--dry-run", "--verbose", "--log-file", "--log-level", "--verify-duplicates",
+            "--rebuild-index", "--config", "--template", "--folder-format", "--file-format",
+            "--missing-date", "-n", "-v", "-h", "-V", "pixmov.conf", "missing_date",
+            "log_level", "{YYYY}", "{MMM}", "{ext}", "info", "skipped", "error", "issues",
+            "pixmov ./camera-card", "EXIT STATUS",
+        ] {
+            assert!(out.contains(needle), "help output missing {needle:?}");
+        }
+        let (code, out, _) = run(&["pixmov", "-h"]);
+        assert_eq!(code, 0);
+        assert!(out.contains("--dry-run"));
+        for flag in ["--version", "-V"] {
+            let (code, out, _) = run(&["pixmov", flag]);
+            assert_eq!(code, 0);
+            assert!(out.contains("pixmov 0.1.0"));
+        }
+        let (code, out, err) = run(&["pixmov", "--bogus"]);
+        assert_eq!(code, 2);
+        assert!(!err.is_empty());
+        assert!(out.is_empty());
+        let (code, _, err) = run(&["pixmov"]);
+        assert_eq!(code, 2);
+        assert!(!err.is_empty());
+    }
+    #[test]
+    fn resolve_options_defaults_and_overrides() {
+        let options = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        assert_eq!(options.template.folder_pattern(), "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}");
+        assert_eq!(options.template.file_pattern(), "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}");
+        assert_eq!(options.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(options.log_level, LogLevel::Info);
+        assert!(!options.dry_run && !options.verify_duplicates && !options.rebuild_index);
+        assert!(options.log_file.is_none());
+        let options = resolve_options(&cli(&[
+            "pixmov", "src", "dst", "--dry-run", "--verbose", "--verify-duplicates",
+            "--rebuild-index", "--missing-date", "mtime", "--log-level", "issues",
+            "--folder-format", ".", "--file-format", "{YYYY}.{ext}",
+        ])).expect("overrides");
+        assert!(options.dry_run && options.verify_duplicates && options.rebuild_index);
+        assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
+        assert_eq!(options.log_level, LogLevel::Issues);
+        assert_eq!(options.template.folder_pattern(), "");
+        assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--template", "{YYYY}.{ext}"]))
+            .expect("template");
+        assert_eq!(options.template.folder_pattern(), "");
+        assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
+    }
+    #[test]
+    fn resolve_options_config_and_errors() {
+        let dir = tempdir().unwrap();
+        let conf = dir.path().join("pixmov.conf");
+        std::fs::write(&conf, "template = \"{YYYY}/{MMM}/{YYYY}.{ext}\"\nmissing_date = \"mtime\"\nlog_level = \"issues\"\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg]))
+            .expect("config file");
+        assert_eq!(options.template.folder_pattern(), "{YYYY}/{MMM}");
+        assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
+        assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
+        assert_eq!(options.log_level, LogLevel::Issues);
+        let options = resolve_options(&cli(&[
+            "pixmov", "src", "dst", "--config", conf_arg,
+            "--missing-date", "skip", "--log-level", "error", "--folder-format", "{YYYY}",
+        ])).expect("CLI overrides config");
+        assert_eq!(options.template.folder_pattern(), "{YYYY}");
+        assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
+        assert_eq!(options.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(options.log_level, LogLevel::Error);
+        let cases: &[(&[&str], &str)] = &[
+            (&["pixmov", "src", "dst", "--template", "x", "--folder-format", "y"], "CONFIG_ERROR"),
+            (&["pixmov", "src", "dst", "--missing-date", "nope"], "INVALID_MISSING_DATE"),
+            (&["pixmov", "src", "dst", "--log-level", "loud"], "INVALID_LOG_LEVEL"),
+            (&["pixmov", "src", "dst", "--config", "missing.conf"], "CONFIG_ERROR"),
+            (&["pixmov", "src", "dst", "--file-format", "bad.jpg"], "INVALID_TEMPLATE"),
+        ];
+        for (args, code) in cases {
+            let failure = resolve_options(&cli(args)).expect_err(code);
+            assert_eq!(failure.code, *code, "args {args:?}");
+            assert_eq!(failure.exit_code, 2);
+        }
+        let bad = dir.path().join("bad.conf");
+        std::fs::write(&bad, "foo = 1\n").unwrap();
+        let failure = resolve_options(&cli(&["pixmov", "src", "dst", "--config", bad.to_str().unwrap()]))
+            .expect_err("unknown key");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+    }
+}
+
+#[cfg(test)]
+mod tests_flow {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use pixmov_core::config::LogLevel;
+    use pixmov_core::metadata::{DateProvenance, MetadataError, MetadataProvider, RawMetadata};
+    use pixmov_core::report::{IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord,
+        RunStatus, RunSummary, Timings};
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn raw_ft(path: &Path) -> RawMetadata {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let file_type = match ext.as_str() {
+            "jpg" | "jpeg" => "JPEG", "png" => "PNG", "mp4" => "MP4", "mov" => "MOV", _ => "JPEG",
+        };
+        let mut raw = RawMetadata { file_type: Some(file_type.to_string()), ..RawMetadata::default() };
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.starts_with("unknown") && !name.starts_with("old") {
+            let date = "2012:09:09 07:36:11+08:00";
+            raw.exif_datetime_original = Some(date.to_string());
+            raw.quicktime_keys_creation_date = Some(date.to_string());
+        }
+        raw
+    }
+
+    pub(super) struct FlowProvider;
+
+    impl MetadataProvider for FlowProvider {
+        fn check_available(&self) -> Result<(), MetadataError> { Ok(()) }
+        fn read_raw(&self, path: &Path) -> Result<RawMetadata, MetadataError> { Ok(raw_ft(path)) }
+    }
+
+    pub(super) fn run(args: &[&str], provider: &dyn MetadataProvider, cancel: &AtomicBool) -> (i32, String, String) {
+        let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args(argv, provider, cancel, &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn summary_default() -> RunSummary {
+        let ts = Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 12).unwrap();
+        RunSummary { status: RunStatus::Completed, dry_run: false, counters: RunCounters::default(),
+            diagnostics: IndexDiagnostics::default(), timings: Timings::default(),
+            started_at: ts, finished_at: ts }
+    }
+
+    #[test]
+    fn cli_sink_console_and_report_filtering() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("report.log");
+        let file = fs::File::create(&log).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink { verbose: true, log_level: LogLevel::Skipped, log_file: Some(file),
+                out: &mut out, err: &mut err };
+            sink.on_item(&ItemRecord { source: "a.jpg".into(), size_bytes: 3, status: ItemStatus::Transferred {
+                target: "x.jpg".into(), provenance: DateProvenance::ExifOriginal } }).unwrap();
+            sink.on_item(&ItemRecord { source: "b.jpg".into(), size_bytes: 3,
+                status: ItemStatus::Duplicate { existing: "x.jpg".into() } }).unwrap();
+            sink.on_item(&ItemRecord { source: "n.txt".into(), size_bytes: 3,
+                status: ItemStatus::Unsupported }).unwrap();
+            sink.on_item(&ItemRecord { source: "c.jpg".into(), size_bytes: 1, status: ItemStatus::Failed {
+                code: "COPY_FAILED".into(), message: "boom".into() } }).unwrap();
+            sink.on_run_error(&RunErrorRecord { code: "RUN_X".into(), message: "bad".into() }).unwrap();
+            sink.write_footer(&summary_default()).unwrap();
+        }
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("SKIP b.jpg") && text.contains("SKIP n.txt"));
+        assert!(!text.contains("COPY") && !text.contains("ERROR") && !text.contains("RUN ERROR"));
+        assert!(!text.contains("Pixmov report"));
+        assert!(text.contains("Status: completed") && text.contains("End: 2026-12-22T09:42:12Z"));
+        let out_text = String::from_utf8(out).unwrap();
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(out_text.contains("COPY") && out_text.contains("SKIP"));
+        assert!(!out_text.contains("ERROR") && !out_text.contains("RUN"));
+        assert!(err_text.contains("ERROR") && err_text.contains("RUN ERROR"));
+    }
+
+    #[test]
+    fn dispatch_setup_errors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        let (code, out, err) = run(&["pixmov", src.to_str().unwrap(), src.join("archive").to_str().unwrap()],
+            &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        assert!(err.contains("error [OVERLAPPING_ROOTS]"));
+        assert!(err.contains("Choose a destination outside the source tree."));
+        let dest = root.join("Events");
+        fs::create_dir(&dest).unwrap();
+        let (code, _, err) = run(&["pixmov", src.to_str().unwrap(), dest.to_str().unwrap(), "--log-file",
+            dest.join("x.JPG").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(code, 2);
+        assert!(err.contains("LOG_MEDIA_EXTENSION"));
+        let (code, _, err) = run(&["pixmov", src.to_str().unwrap(), dest.to_str().unwrap(), "--dry-run",
+            "--log-file", root.join("missing/run.log").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(code, 2);
+        assert!(err.contains("LOG_PARENT_MISSING"));
+    }
+
+    #[test]
+    fn dispatch_dry_run_log_levels_and_config_override() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"AAA").unwrap();
+        fs::write(src.join("b.jpg"), b"AAA").unwrap();
+        fs::write(src.join("notes.txt"), b"E").unwrap();
+        fs::write(src.join("unknown.png"), b"F").unwrap();
+        let dest = root.join("Events");
+        let (src_arg, dest_arg) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        let counted = |text: &str| text.lines().filter(|l| l.starts_with("PLAN ") || l.starts_with("SKIP ")
+            || l.starts_with("ERROR ")).count();
+        for (level, expected) in [("info", 4), ("skipped", 3), ("error", 0), ("issues", 3)] {
+            let log = root.join(format!("log-{level}.txt"));
+            let (code, out, err) = run(&["pixmov", src_arg, dest_arg, "--dry-run", "--log-file",
+                log.to_str().unwrap(), "--log-level", level], &FlowProvider, &AtomicBool::new(false));
+            assert_eq!(code, 0, "level {level}: {err}");
+            assert!(out.contains("Status: completed"));
+            assert!(out.contains("Scanned: 4  Transferred: 0  Would transfer: 1"));
+            assert!(out.contains("Bytes planned: 3"));
+            let text = fs::read_to_string(&log).unwrap();
+            assert_eq!(counted(&text), expected, "level {level}");
+            assert!(text.contains("Pixmov report\ndry-run\n") && text.contains(&format!("Log level: {level}")));
+            assert!(text.contains("End:") && text.contains("Index diagnostics"));
+        }
+        let conf = root.join("pixmov.conf");
+        fs::write(&conf, "log_level = \"skipped\"\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let (code, _, err) = run(&["pixmov", src_arg, dest_arg, "--config", conf_arg, "--dry-run", "--log-file",
+            root.join("log-conf.txt").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(counted(&fs::read_to_string(root.join("log-conf.txt")).unwrap()), 3);
+        let (code, _, err) = run(&["pixmov", src_arg, dest_arg, "--config", conf_arg, "--dry-run",
+            "--log-level", "info", "--log-file", root.join("log-conf2.txt").to_str().unwrap()],
+            &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(counted(&fs::read_to_string(root.join("log-conf2.txt")).unwrap()), 4);
+    }
+}
+
+#[cfg(test)]
+mod tests_flow_more {
+    use super::tests_flow::{FlowProvider, run};
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use pixmov_core::metadata::DateProvenance;
+    use pixmov_core::report::{
+        IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunStatus, RunSummary, Timings,
+    };
+    use std::fs;
+    use std::io::{self, Write};
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// A writer that fails every write and flush, simulating a broken sink.
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> { Err(io::Error::other("writer down")) }
+        fn flush(&mut self) -> io::Result<()> { Err(io::Error::other("writer down")) }
+    }
+
+    #[test]
+    fn real_run_then_rerun_then_cancel() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"abc").unwrap();
+        let dest = root.join("Events");
+        let (src_arg, dest_arg) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        let cancel = AtomicBool::new(false);
+        let mut out1 = Vec::new();
+        let mut err1 = Vec::new();
+        let code1 = run_with_args(
+            ["pixmov", src_arg, dest_arg, "--log-file", root.join("run1.log").to_str().unwrap()]
+                .iter().map(OsString::from).collect(),
+            &FlowProvider, &cancel, &mut out1, &mut err1);
+        assert_eq!(code1, 0);
+        let out1 = String::from_utf8(out1).unwrap();
+        let err1 = String::from_utf8(err1).unwrap();
+        assert!(out1.contains("Status: completed"));
+        assert!(out1.contains("Scanned: 1  Transferred: 1  Would transfer: 0"));
+        assert!(out1.contains("Bytes transferred: 3"));
+        assert!(err1.is_empty());
+        let copied = dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg");
+        assert_eq!(fs::read(&copied).unwrap(), b"abc");
+        let log1 = fs::read_to_string(root.join("run1.log")).unwrap();
+        assert!(log1.contains("Pixmov report\nreal\n"));
+        assert!(log1.contains("COPY a.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]"));
+        assert!(log1.contains("End:"));
+        assert!(log1.contains("Scanned: 1  Transferred: 1"));
+        let (code2, out2, err2) = run(&["pixmov", src_arg, dest_arg, "--log-file",
+            root.join("run2.log").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(code2, 0, "{err2}");
+        assert!(out2.contains("Duplicates: 1") && out2.contains("Transferred: 0"));
+        let log2 = fs::read_to_string(root.join("run2.log")).unwrap();
+        assert!(log2.contains("SKIP a.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg"));
+        let (code3, out3, err3) = run(&["pixmov", src_arg, dest_arg, "--dry-run", "--log-file",
+            root.join("run3.log").to_str().unwrap()], &FlowProvider, &AtomicBool::new(true));
+        assert_eq!(code3, 130, "{err3}");
+        assert!(out3.contains("Status: interrupted") && out3.contains("Scanned: 0"));
+        let log3 = fs::read_to_string(root.join("run3.log")).unwrap();
+        assert!(log3.contains("Status: interrupted") && log3.contains("End:"));
+    }
+
+    #[test]
+    fn cli_sink_write_failures() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("report.log");
+        fs::write(&log, b"x").unwrap();
+        let file = fs::File::open(&log).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink { verbose: true, log_level: LogLevel::Info, log_file: Some(file),
+                out: &mut out, err: &mut err };
+            let rec = ItemRecord { source: "a.jpg".into(), size_bytes: 1, status: ItemStatus::Transferred {
+                target: "x.jpg".into(), provenance: DateProvenance::ExifOriginal } };
+            assert!(sink.on_item(&rec).is_err());
+            let summary = RunSummary { status: RunStatus::Completed, dry_run: false,
+                counters: RunCounters::default(), diagnostics: IndexDiagnostics::default(),
+                timings: Timings::default(),
+                started_at: Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 12).unwrap(),
+                finished_at: Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 13).unwrap() };
+            assert!(sink.write_footer(&summary).is_err());
+        }
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let mut fw = FailingWriter;
+        {
+            let mut sink = CliSink { verbose: true, log_level: LogLevel::Info, log_file: None,
+                out: &mut fw, err: &mut err2 };
+            let rec = ItemRecord { source: "a.jpg".into(), size_bytes: 0, status: ItemStatus::Unsupported };
+            assert!(sink.on_item(&rec).is_err());
+        }
+        let mut fw2 = FailingWriter;
+        {
+            let mut sink = CliSink { verbose: false, log_level: LogLevel::Info, log_file: None,
+                out: &mut out2, err: &mut fw2 };
+            assert!(sink.on_run_error(&RunErrorRecord { code: "X".into(), message: "m".into() }).is_err());
+        }
+    }
+}

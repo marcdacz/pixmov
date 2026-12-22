@@ -11,3 +11,7 @@ path = "src/main.rs"
 pixmov-core = { path = "../pixmov-core" }
 clap = { workspace = true }
 ctrlc = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
