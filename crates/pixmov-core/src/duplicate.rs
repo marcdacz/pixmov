@@ -20,6 +20,32 @@ use crate::scan::FileSignature;
 /// Size of the stack buffer used for streaming reads (64 KiB).
 pub const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
+/// Synthetic device id marking virtual (planned dry-run) index entries.
+pub const VIRTUAL_DEVICE_ID: u64 = u64::MAX;
+
+/// Synthetic file id marking virtual (planned dry-run) index entries.
+pub const VIRTUAL_FILE_ID: u64 = u64::MAX;
+
+/// Build a synthetic [`FileSignature`] for a planned dry-run destination
+/// entry. Virtual entries have no real filesystem identity, so their
+/// timestamps are zero and their ids are the [`VIRTUAL_DEVICE_ID`] /
+/// [`VIRTUAL_FILE_ID`] sentinels.
+pub fn virtual_signature(size_bytes: u64) -> FileSignature {
+    FileSignature {
+        size_bytes,
+        device_id: VIRTUAL_DEVICE_ID,
+        file_id: VIRTUAL_FILE_ID,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        ctime_sec: 0,
+        ctime_nsec: 0,
+    }
+}
+
+fn is_virtual_signature(sig: &FileSignature) -> bool {
+    sig.device_id == VIRTUAL_DEVICE_ID && sig.file_id == VIRTUAL_FILE_ID
+}
+
 /// Result of a lockstep byte comparison of two files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteCompare {
@@ -266,6 +292,19 @@ pub fn check_duplicate(
         let Some(row) = index.row_for_path(&relative)? else {
             continue;
         };
+        // Virtual entries represent planned dry-run targets: no filesystem
+        // validation or byte comparison is possible, so a digest match is
+        // authoritative.
+        if is_virtual_signature(&row.signature) {
+            let Some(candidate_digest) = row.digest else {
+                continue;
+            };
+            if candidate_digest == source_digest {
+                flush_pending(index, &mut pending)?;
+                return Ok(DuplicateOutcome::Duplicate { existing: relative });
+            }
+            continue;
+        }
         let candidate_abs = dest_root.join(&relative);
         let Some(current_sig) = candidate_signature(index, dest_root, &relative)? else {
             continue;
@@ -732,5 +771,45 @@ mod tests_stale {
         assert_eq!(diag.destination_digests_computed, 0);
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
         assert_eq!(row.digest, Some(d_src));
+    }
+}
+
+#[cfg(test)]
+mod tests_virtual {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::tempdir;
+
+    #[test]
+    fn virtual_entry_digest_match_is_authoritative() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let d = *blake3::hash(b"abc").as_bytes();
+        idx.cache_digest(Path::new("2012/planned.jpg"), &virtual_signature(3), &d).unwrap();
+
+        let srcdir = tempdir().unwrap();
+        let source = srcdir.path().join("s.jpg");
+        fs::write(&source, b"abc").unwrap();
+        let sig = signature_of_regular_file(&source).unwrap();
+        let dest = tempdir().unwrap();
+
+        let mut diag = IndexDiagnostics::default();
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Duplicate { existing: PathBuf::from("2012/planned.jpg") }
+        );
+        assert_eq!(diag.source_hash_bytes_read, 3);
+        assert_eq!(diag.destination_hash_bytes_read, 0);
+
+        let mut diag2 = IndexDiagnostics::default();
+        let outcome2 =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, true, &mut diag2).unwrap();
+        assert_eq!(
+            outcome2,
+            DuplicateOutcome::Duplicate { existing: PathBuf::from("2012/planned.jpg") }
+        );
+        assert_eq!(diag2.strict_compare_bytes_read, 0);
     }
 }

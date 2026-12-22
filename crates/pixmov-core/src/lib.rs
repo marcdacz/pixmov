@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod duplicate;
+pub mod engine;
 pub mod index;
 pub mod metadata;
 pub mod report;

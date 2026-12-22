@@ -1,0 +1,1971 @@
+//! Run setup: options, resolved roots, and event/result plumbing.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use chrono::Utc;
+
+use crate::config::{LogLevel, MissingDatePolicy};
+use crate::duplicate::{compare_files, hash_file, virtual_signature};
+use crate::duplicate::{check_duplicate, DuplicateError, DuplicateOutcome};
+use crate::index::{acquire_lock, open_for_dry_run, DestinationLock, Index, IndexError};
+use crate::metadata::CaptureDate;
+use crate::metadata::{
+    lowercase_extension, select_capture_date, validate_media_format, MediaKind, MetadataProvider,
+};
+use crate::report::{
+    IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunStatus, RunSummary,
+    Timings,
+};
+use crate::scan::{
+    scan_destination, scan_source, DestinationEntry, signature_of_regular_file, SourceEntryKind,
+    FileSignature,
+};
+use crate::template::NameTemplate;
+use crate::template::TemplateError;
+use crate::transfer::{
+    copy_file_verified, detect_case_insensitive, prepare_target_parent,
+    validate_target_parent_existing, NameReservations, TransferError,
+};
+
+/// Fully resolved options for one transfer run.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub dry_run: bool,
+    pub verify_duplicates: bool,
+    pub rebuild_index: bool,
+    pub log_file: Option<PathBuf>,
+    pub log_level: LogLevel,
+    pub missing_date: MissingDatePolicy,
+    pub template: NameTemplate,
+}
+
+/// An error raised while preparing a run, with a stable machine-readable code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SetupError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+/// Run roots and settings after validation, ready for execution.
+#[derive(Debug, Clone)]
+pub struct PreparedRun {
+    pub source_root: PathBuf,
+    pub destination_root: PathBuf,
+    pub dry_run: bool,
+    pub verify_duplicates: bool,
+    pub rebuild_index: bool,
+    pub log_file: Option<PathBuf>,
+    pub log_level: LogLevel,
+    pub missing_date: MissingDatePolicy,
+    pub template: NameTemplate,
+}
+
+/// Receives per-item and per-run-error events during a transfer.
+pub trait EventSink {
+    fn on_item(&mut self, record: &crate::report::ItemRecord) -> std::io::Result<()>;
+    fn on_run_error(&mut self, record: &crate::report::RunErrorRecord) -> std::io::Result<()>;
+}
+
+/// The outcome of one transfer run.
+#[derive(Debug)]
+pub struct RunResult {
+    pub summary: crate::report::RunSummary,
+    pub report_write_error: Option<String>,
+}
+
+impl RunResult {
+    pub fn exit_code(&self) -> i32 {
+        self.summary.exit_code()
+    }
+}
+
+fn not_found_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::NotFound, "path does not exist")
+}
+
+/// Resolve a path against the real filesystem: make it absolute, resolve the deepest
+/// existing ancestor through symlinks, then apply the remaining components lexically.
+pub fn resolve_actual_path(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    // Walk up until an existing ancestor is found, collecting the components
+    // that do not exist yet (deepest first).
+    let mut existing = absolute.as_path();
+    let mut remainder: Vec<OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Collect the missing tail for lexical re-application: a normal
+                // component is pushed as-is, a trailing `..` steps up a level,
+                // and any other tail cannot be resolved further.
+                match existing.components().next_back() {
+                    Some(Component::Normal(name)) => {
+                        remainder.push(name.to_os_string());
+                        existing = existing.parent().ok_or_else(not_found_error)?;
+                    }
+                    Some(Component::ParentDir) => {
+                        remainder.push(OsString::from(".."));
+                        existing = existing.parent().ok_or_else(not_found_error)?;
+                    }
+                    _ => return Err(not_found_error()),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    // Resolve the existing ancestor through symlinks, then re-apply the
+    // remaining components in original order.
+    let mut result = existing.canonicalize()?;
+    for name in remainder.iter().rev() {
+        for component in Path::new(name).components() {
+            match component {
+                Component::Normal(part) => result.push(part),
+                Component::ParentDir => { let _ = result.pop(); }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Validate and resolve the source and destination roots for a run.
+pub fn resolve_roots(
+    source: &Path,
+    destination: &Path,
+) -> Result<(PathBuf, PathBuf), SetupError> {
+    // Source must exist, be a directory, and be readable.
+    let source_meta = fs::metadata(source).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => SetupError::new("INVALID_SOURCE", format!("Source directory does not exist: {}", source.display())),
+        _ => SetupError::new("INVALID_SOURCE", format!("Source directory is not accessible: {err}")),
+    })?;
+    if !source_meta.is_dir() {
+        return Err(SetupError::new("SOURCE_NOT_DIRECTORY", "Source path is not a directory."));
+    }
+    let source_root = source.canonicalize()
+        .map_err(|err| SetupError::new("INVALID_SOURCE", format!("Source directory is not accessible: {err}")))?;
+    fs::read_dir(&source_root)
+        .map_err(|err| SetupError::new("SOURCE_UNREADABLE", format!("Source directory is not readable: {err}")))?;
+
+    // Destination may be an existing directory, a symlink to one, or a
+    // not-yet-existing path under an existing directory.
+    let not_a_dir = || SetupError::new("INVALID_DESTINATION", "Destination path exists and is not a directory.");
+    let parent_not_a_dir = || SetupError::new("INVALID_DESTINATION", "Destination parent path is not a directory.");
+    let inaccessible = |err| SetupError::new("INVALID_DESTINATION", format!("Destination path is not accessible: {err}"));
+    let dest_root = match fs::symlink_metadata(destination) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            match fs::metadata(destination) {
+                Ok(target) if target.is_dir() => {}
+                _ => return Err(not_a_dir()),
+            }
+            destination.canonicalize().map_err(inaccessible)?
+        }
+        Ok(meta) if meta.is_dir() => destination.canonicalize().map_err(inaccessible)?,
+        Ok(_) => return Err(not_a_dir()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let resolved = resolve_actual_path(destination).map_err(|err| {
+                SetupError::new("INVALID_DESTINATION", format!("Invalid destination path: {err}"))
+            })?;
+            // The deepest existing ancestor of the resolved path must be a directory.
+            let mut cur = resolved.as_path();
+            loop {
+                match fs::symlink_metadata(cur) {
+                    Ok(_) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => match cur.parent() {
+                        Some(parent) => cur = parent,
+                        None => break,
+                    },
+                    Err(_) => return Err(parent_not_a_dir()),
+                }
+            }
+            if !fs::metadata(cur).map(|meta| meta.is_dir()).unwrap_or(false) {
+                return Err(parent_not_a_dir());
+            }
+            resolved
+        }
+        Err(err) => return Err(inaccessible(err)),
+    };
+
+    // Source and destination must not contain one another.
+    if source_root == dest_root
+        || dest_root.starts_with(&source_root)
+        || source_root.starts_with(&dest_root)
+    {
+        return Err(SetupError {
+            code: "OVERLAPPING_ROOTS",
+            message: "Source and destination directories overlap.\nChoose a destination outside the source tree.".to_string(),
+        });
+    }
+    Ok((source_root, dest_root))
+}
+
+/// Validate the optional log-file path for a run.
+///
+/// The path must name a file, must not exist yet (including through symlinks),
+/// must be outside the source tree, and—if it lands inside the destination—must
+/// not occupy the reserved `.pixmov` state directory or use a supported media
+/// extension. The resolved parent directory must exist (or, for a real run,
+/// have an existing ancestor that can be created under later).
+pub fn validate_log_path(
+    log_path: &Path,
+    dry_run: bool,
+    source_root: &Path,
+    destination_root: &Path,
+) -> Result<PathBuf, SetupError> {
+    // The path must name a file, not a bare root or parent reference.
+    if log_path.file_name().is_none() {
+        return Err(SetupError::new("INVALID_LOG_PATH", "Log path must name a file."));
+    }
+    // The log file must not already exist.
+    match fs::symlink_metadata(log_path) {
+        Ok(_) => {
+            return Err(SetupError::new(
+                "LOG_EXISTS",
+                format!("Log file already exists: {}", log_path.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SetupError::new(
+                "INVALID_LOG_PATH",
+                format!("Invalid log path: {err}"),
+            ));
+        }
+    }
+    // Resolve the path through symlinks and re-check: resolution can surface
+    // an existing target the original lookup could not see.
+    let resolved = resolve_actual_path(log_path).map_err(|err| {
+        SetupError::new("INVALID_LOG_PATH", format!("Invalid log path: {err}"))
+    })?;
+    if fs::symlink_metadata(&resolved).is_ok() {
+        return Err(SetupError::new(
+            "LOG_EXISTS",
+            format!("Log file already exists: {}", log_path.display()),
+        ));
+    }
+    // The log must not be written inside the source tree.
+    if resolved.starts_with(source_root) {
+        return Err(SetupError::new(
+            "LOG_INSIDE_SOURCE",
+            "Log file must be outside the source directory.",
+        ));
+    }
+    // A log inside the destination must avoid reserved state paths and must
+    // not claim a supported media extension.
+    if let Ok(rel) = resolved.strip_prefix(destination_root) {
+        if crate::template::is_reserved_state_path(rel) {
+            return Err(SetupError::new(
+                "LOG_RESERVED_PATH",
+                "Log file must not be inside the reserved .pixmov state directory.",
+            ));
+        }
+        if crate::metadata::classify_path(&resolved).is_some() {
+            return Err(SetupError::new(
+                "LOG_MEDIA_EXTENSION",
+                "Log file inside the destination must not use a supported media extension.",
+            ));
+        }
+    }
+    // The resolved parent directory must be a directory; if it does not exist
+    // yet, a dry run requires it to exist, while a real run only requires an
+    // existing ancestor to create under.
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| SetupError::new("INVALID_LOG_PATH", "Log path must have a parent directory."))?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(SetupError::new(
+                "INVALID_LOG_PATH",
+                "Log parent path is not a directory.",
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if dry_run {
+                return Err(SetupError::new(
+                    "LOG_PARENT_MISSING",
+                    "Dry run requires an existing parent directory for the log file.",
+                ));
+            }
+            let mut cur = parent.to_path_buf();
+            loop {
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.is_dir() => break,
+                    Ok(_) => {
+                        return Err(SetupError::new(
+                            "INVALID_LOG_PATH",
+                            "Log parent path is not a directory.",
+                        ));
+                    }
+                    Err(err2) if err2.kind() == std::io::ErrorKind::NotFound => {
+                        if !cur.pop() {
+                            return Err(SetupError::new(
+                                "INVALID_LOG_PATH",
+                                "Log parent path has no existing ancestor.",
+                            ));
+                        }
+                    }
+                    Err(err2) => {
+                        return Err(SetupError::new(
+                            "INVALID_LOG_PATH",
+                            format!("Invalid log parent path: {err2}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            return Err(SetupError::new(
+                "INVALID_LOG_PATH",
+                format!("Invalid log parent path: {err}"),
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Validate all run options and resolve them into a [`PreparedRun`], checking
+/// the roots, the optional log-file path, and metadata-provider availability.
+pub fn validate_setup(
+    options: &RunOptions,
+    provider: &dyn crate::metadata::MetadataProvider,
+) -> Result<PreparedRun, SetupError> {
+    let (source_root, destination_root) = resolve_roots(&options.source, &options.destination)?;
+    let log_file = options
+        .log_file
+        .as_ref()
+        .map(|path| validate_log_path(path, options.dry_run, &source_root, &destination_root))
+        .transpose()?;
+    provider
+        .check_available()
+        .map_err(|err| SetupError::new("METADATA_UNAVAILABLE", err.to_string()))?;
+    Ok(PreparedRun {
+        source_root,
+        destination_root,
+        dry_run: options.dry_run,
+        verify_duplicates: options.verify_duplicates,
+        rebuild_index: options.rebuild_index,
+        log_file,
+        log_level: options.log_level,
+        missing_date: options.missing_date,
+        template: options.template.clone(),
+    })
+}
+
+/// Open the run's report/log file, creating its parent directory first unless
+/// this is a dry run. Returns `None` when no log file is configured.
+pub fn open_report_file(prepared: &PreparedRun) -> Result<Option<(PathBuf, std::fs::File)>, SetupError> {
+    let path = match prepared.log_file.clone() {
+        Some(path) => path,
+        None => return Ok(None),
+    };
+    if !prepared.dry_run {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                SetupError::new("LOG_OPEN_FAILED", format!("Could not create log directory: {err}"))
+            })?;
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|err| {
+            SetupError::new(
+                "LOG_OPEN_FAILED",
+                format!("Could not create log file {}: {err}", path.display()),
+            )
+        })?;
+    Ok(Some((path, file)))
+}
+
+// ---------------------------------------------------------------------------
+// Engine state, environment setup, and emit helpers.
+// ---------------------------------------------------------------------------
+
+/// An error raised while setting up the engine for a run, with a stable
+/// machine-readable code.
+#[derive(Debug)]
+struct EngineError {
+    code: &'static str,
+    message: String,
+}
+
+/// Prepare the engine environment for one run: open the destination index
+/// (real or dry-run), take the destination lock for real runs, inventory the
+/// destination, and refresh the index.
+fn setup_environment(
+    prepared: &PreparedRun,
+    diagnostics: &mut IndexDiagnostics,
+    timings: &mut Timings,
+) -> Result<(Index, Option<DestinationLock>, Vec<DestinationEntry>), EngineError> {
+    let refresh_start = Instant::now();
+    let mut index;
+    let lock;
+    if prepared.dry_run {
+        index = open_for_dry_run(&prepared.destination_root, prepared.rebuild_index)
+            .map_err(|e| EngineError { code: e.code(), message: e.to_string() })?;
+        lock = None;
+    } else {
+        fs::create_dir_all(&prepared.destination_root).map_err(|e| EngineError {
+            code: "DESTINATION_CREATE_FAILED",
+            message: format!(
+                "Could not create destination directory {}: {e}",
+                prepared.destination_root.display()
+            ),
+        })?;
+        lock = Some(
+            acquire_lock(&prepared.destination_root)
+                .map_err(|e| EngineError { code: e.code(), message: e.to_string() })?,
+        );
+        index = Index::open_persistent(&prepared.destination_root, prepared.rebuild_index)
+            .map_err(|e| EngineError { code: e.code(), message: e.to_string() })?;
+    }
+    let entries =
+        if prepared.dry_run && fs::symlink_metadata(&prepared.destination_root).is_err() {
+            Vec::new()
+        } else {
+            scan_destination(&prepared.destination_root).map_err(|errors| EngineError {
+                code: "DESTINATION_INVENTORY_INCOMPLETE",
+                message: format!("Destination inventory could not be completed:\n{}", errors.join("\n")),
+            })?
+        };
+    let stats = index
+        .refresh_destination(&entries)
+        .map_err(|e| EngineError { code: e.code(), message: e.to_string() })?;
+    diagnostics.destination_paths_inspected += stats.inspected;
+    diagnostics.cached_digests_reused += stats.cached_digests_reused;
+    timings.index_refresh = refresh_start.elapsed();
+    Ok((index, lock, entries))
+}
+
+/// Shared state threaded through the transfer engine for one run.
+struct EngineState<'a> {
+    prepared: &'a PreparedRun,
+    index: Index,
+    _lock: Option<DestinationLock>,
+    reservations: NameReservations,
+    diagnostics: IndexDiagnostics,
+    timings: Timings,
+    counters: RunCounters,
+    sink: &'a mut dyn EventSink,
+    cancel: &'a AtomicBool,
+    report_write_error: Option<String>,
+}
+
+impl EngineState<'_> {
+    /// Whether a cancellation has been requested.
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Record and emit one item outcome. Returns false when the report
+    /// could not be written.
+    fn emit_item(&mut self, record: &ItemRecord) -> bool {
+        self.counters.record_item(&record.status, record.size_bytes);
+        match self.sink.on_item(record) {
+            Ok(()) => true,
+            Err(e) => {
+                self.report_write_error = Some(e.to_string());
+                self.counters.record_run_error();
+                false
+            }
+        }
+    }
+
+    /// Record and emit one run-level error. Returns false when the report
+    /// could not be written.
+    fn emit_run_error(&mut self, code: &str, message: String) -> bool {
+        self.counters.record_run_error();
+        let record = RunErrorRecord { code: code.to_string(), message };
+        match self.sink.on_run_error(&record) {
+            Ok(()) => true,
+            Err(e) => {
+                self.report_write_error = Some(e.to_string());
+                self.counters.record_run_error();
+                false
+            }
+        }
+    }
+}
+
+/// Build a failed item record for `source`.
+fn failed_record(source: &Path, code: &str, message: String, size_bytes: u64) -> ItemRecord {
+    ItemRecord {
+        source: source.to_path_buf(),
+        status: ItemStatus::Failed { code: code.to_string(), message },
+        size_bytes,
+    }
+}
+
+/// Emit a failed item record for `source_relative`. Returns false when the
+/// report could not be written.
+fn emit_failed(
+    state: &mut EngineState<'_>,
+    source_relative: &Path,
+    code: &str,
+    message: String,
+    size_bytes: u64,
+) -> bool {
+    let rec = failed_record(source_relative, code, message, size_bytes);
+    state.emit_item(&rec)
+}
+
+/// The stable machine-readable code for a transfer error.
+fn transfer_error_code(error: &TransferError) -> &'static str {
+    match error {
+        TransferError::SourceChanged(_) => "SOURCE_CHANGED",
+        TransferError::TargetExists(_) => "TARGET_EXISTS",
+        TransferError::UnsafeTargetParent(_) => "UNSAFE_TARGET_PARENT",
+        TransferError::StagedVerificationMismatch(_) => "COPY_VERIFICATION_FAILED",
+        TransferError::PublishUnsupported(_) => "PUBLISH_UNSUPPORTED",
+        TransferError::Io(_) => "COPY_FAILED",
+    }
+}
+
+/// Plan one item during a dry run: validate the rendered target's parents,
+/// reserve a free target name, determine the source digest (hashing the file
+/// when no preflight digest is available and re-checking the source
+/// signature), cache the digest in the dry-run index, and emit a
+/// `WouldTransfer` record.
+///
+/// Returns `true` when processing should continue; `false` when the item
+/// failed or the report could not be written.
+fn plan_dry_run(
+    state: &mut EngineState<'_>,
+    source_relative: &Path,
+    source_abs: &Path,
+    source_sig: &FileSignature,
+    rendered: &Path,
+    date: &CaptureDate,
+    preflight_digest: Option<[u8; 32]>,
+) -> bool {
+    // The target's existing parents must be real directories under the
+    // destination root.
+    if let Err(e) = validate_target_parent_existing(&state.prepared.destination_root, rendered) {
+        let code = match e {
+            TransferError::UnsafeTargetParent(_) => "UNSAFE_TARGET_PARENT",
+            _ => "TARGET_PARENT_FAILED",
+        };
+        return emit_failed(state, source_relative, code, e.to_string(), source_sig.size_bytes);
+    }
+    // Reserve a free target name under the destination root.
+    let target_rel = match state.reservations.reserve_target(&state.prepared.destination_root, rendered) {
+        Ok(t) => t,
+        Err(e) => {
+            return emit_failed(
+                state,
+                source_relative,
+                "TARGET_COLLISION_FAILED",
+                e.to_string(),
+                source_sig.size_bytes,
+            )
+        }
+    };
+    // Determine the source digest. When hashing ourselves, re-check the
+    // source signature so a file that changed mid-plan is rejected.
+    let digest = match preflight_digest {
+        Some(d) => d,
+        None => match hash_file(source_abs) {
+            Ok((d, bytes)) => {
+                state.diagnostics.source_hash_bytes_read += bytes;
+                match signature_of_regular_file(source_abs) {
+                    Ok(s) if s == *source_sig => d,
+                    Ok(_) => {
+                        return emit_failed(
+                            state,
+                            source_relative,
+                            "SOURCE_CHANGED",
+                            format!("Source file changed during dry-run planning: {}", source_abs.display()),
+                            source_sig.size_bytes,
+                        )
+                    }
+                    Err(e) => {
+                        return emit_failed(state, source_relative, "SOURCE_READ_FAILED", e.to_string(), source_sig.size_bytes)
+                    }
+                }
+            }
+            Err(e) => {
+                return emit_failed(state, source_relative, "SOURCE_READ_FAILED", e.to_string(), source_sig.size_bytes)
+            }
+        },
+    };
+    // Cache the digest under a virtual signature so later items can detect
+    // duplicates against planned targets.
+    if let Err(e) = state.index.cache_digest(&target_rel, &virtual_signature(source_sig.size_bytes), &digest) {
+        let _ = state.emit_run_error(e.code(), e.to_string());
+        return false;
+    }
+    // Emit the planned outcome.
+    let record = ItemRecord {
+        source: source_relative.to_path_buf(),
+        status: ItemStatus::WouldTransfer { target: target_rel, provenance: date.provenance },
+        size_bytes: source_sig.size_bytes,
+    };
+    state.emit_item(&record)
+}
+
+/// Transfer one item for real: create the target's parents, reserve a free
+/// target name, and copy the source through a verified staged publication.
+///
+/// When publication finds the reserved target occupied, the occupant is
+/// hashed and compared against the source: an equal file is recorded as a
+/// `Duplicate` of the occupant, and a different file retries with the next
+/// free collision suffix. The copied file's digest is cached in the index
+/// under its real signature after the item is emitted.
+///
+/// Returns `true` when processing should continue; `false` when the item
+/// failed or the report could not be written.
+fn copy_real(
+    state: &mut EngineState<'_>,
+    source_relative: &Path,
+    source_abs: &Path,
+    source_sig: &FileSignature,
+    rendered: &Path,
+    date: &CaptureDate,
+    preflight_digest: Option<[u8; 32]>,
+) -> bool {
+    // The target's parents must be real directories under the destination
+    // root; create any missing ones.
+    let parent_abs = match prepare_target_parent(&state.prepared.destination_root, rendered) {
+        Ok(p) => p,
+        Err(e) => {
+            let code = if matches!(e, TransferError::UnsafeTargetParent(_)) {
+                "UNSAFE_TARGET_PARENT"
+            } else {
+                "TARGET_PARENT_FAILED"
+            };
+            return emit_failed(state, source_relative, code, e.to_string(), source_sig.size_bytes);
+        }
+    };
+    // Reserve a free target name under the destination root.
+    let mut target_rel = match state.reservations.reserve_target(&state.prepared.destination_root, rendered) {
+        Ok(t) => t,
+        Err(e) => {
+            return emit_failed(
+                state,
+                source_relative,
+                "TARGET_COLLISION_FAILED",
+                e.to_string(),
+                source_sig.size_bytes,
+            )
+        }
+    };
+    loop {
+        let target_abs = state.prepared.destination_root.join(&target_rel);
+        let copy_start = Instant::now();
+        let result = copy_file_verified(
+            source_abs,
+            &parent_abs,
+            &target_abs,
+            source_sig,
+            preflight_digest.as_ref(),
+            &mut state.diagnostics,
+        );
+        state.timings.transfer += copy_start.elapsed();
+        match result {
+            Ok(copy) => {
+                let record = ItemRecord {
+                    source: source_relative.to_path_buf(),
+                    status: ItemStatus::Transferred { target: target_rel.clone(), provenance: date.provenance },
+                    size_bytes: copy.size_bytes,
+                };
+                let cont = state.emit_item(&record);
+                // Cache the copied file's digest under its real signature.
+                let cache = signature_of_regular_file(&target_abs)
+                    .map_err(|e| IndexError::Io(e.to_string()))
+                    .and_then(|sig| state.index.cache_digest(&target_rel, &sig, &copy.digest));
+                if let Err(e) = cache {
+                    let _ = state.emit_run_error("INDEX_UPDATE_FAILED", e.to_string());
+                    return false;
+                }
+                return cont;
+            }
+            Err(TransferError::TargetExists(_)) => {
+                // The path became occupied while publishing: compare the
+                // source against the occupant before choosing a new name.
+                let occupied_abs = &target_abs;
+                let occupied_sig = match signature_of_regular_file(occupied_abs) {
+                    Ok(s) => s,
+                    Err(_) => match state.reservations.reserve_target(&state.prepared.destination_root, rendered) {
+                        Ok(t) => {
+                            target_rel = t;
+                            continue;
+                        }
+                        Err(e) => {
+                            return emit_failed(state, source_relative, "TARGET_COLLISION_FAILED", e.to_string(), source_sig.size_bytes)
+                        }
+                    },
+                };
+                let occupied_digest = match hash_file(occupied_abs) {
+                    Ok((d, bytes)) => {
+                        state.diagnostics.destination_hash_bytes_read += bytes;
+                        state.diagnostics.destination_digests_computed += 1;
+                        d
+                    }
+                    Err(e) => {
+                        return emit_failed(state, source_relative, "TARGET_COLLISION_FAILED", e.to_string(), source_sig.size_bytes)
+                    }
+                };
+                if signature_of_regular_file(occupied_abs).ok().as_ref() != Some(&occupied_sig) {
+                    return emit_failed(
+                        state,
+                        source_relative,
+                        "CANDIDATE_CHANGED",
+                        format!("Occupied target changed during check: {}", occupied_abs.display()),
+                        source_sig.size_bytes,
+                    );
+                }
+                // Determine the source digest, re-checking the source
+                // signature when hashing ourselves.
+                let source_digest = match preflight_digest {
+                    Some(d) => d,
+                    None => match hash_file(source_abs) {
+                        Ok((d, bytes)) => {
+                            state.diagnostics.source_hash_bytes_read += bytes;
+                            match signature_of_regular_file(source_abs) {
+                                Ok(s) if s == *source_sig => d,
+                                Ok(_) => {
+                                    return emit_failed(
+                                        state,
+                                        source_relative,
+                                        "SOURCE_CHANGED",
+                                        format!("Source file changed: {}", source_abs.display()),
+                                        source_sig.size_bytes,
+                                    )
+                                }
+                                Err(e) => {
+                                    return emit_failed(state, source_relative, "SOURCE_READ_FAILED", e.to_string(), source_sig.size_bytes)
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            return emit_failed(state, source_relative, "SOURCE_READ_FAILED", e.to_string(), source_sig.size_bytes)
+                        }
+                    },
+                };
+                let mut is_duplicate = occupied_digest == source_digest;
+                if is_duplicate && state.prepared.verify_duplicates {
+                    match compare_files(source_abs, occupied_abs) {
+                        Ok(cmp) => {
+                            state.diagnostics.strict_compare_bytes_read += cmp.destination_bytes_read;
+                            is_duplicate = cmp.equal;
+                        }
+                        Err(e) => {
+                            return emit_failed(state, source_relative, "COPY_FAILED", e.to_string(), source_sig.size_bytes)
+                        }
+                    }
+                }
+                // Revalidate both files before accepting the outcome.
+                if signature_of_regular_file(source_abs).ok().as_ref() != Some(source_sig) {
+                    return emit_failed(
+                        state,
+                        source_relative,
+                        "SOURCE_CHANGED",
+                        format!("Source file changed: {}", source_abs.display()),
+                        source_sig.size_bytes,
+                    );
+                }
+                if signature_of_regular_file(occupied_abs).ok().as_ref() != Some(&occupied_sig) {
+                    return emit_failed(
+                        state,
+                        source_relative,
+                        "CANDIDATE_CHANGED",
+                        format!("Occupied target changed during check: {}", occupied_abs.display()),
+                        source_sig.size_bytes,
+                    );
+                }
+                if is_duplicate {
+                    let rec = ItemRecord {
+                        source: source_relative.to_path_buf(),
+                        status: ItemStatus::Duplicate { existing: target_rel.clone() },
+                        size_bytes: source_sig.size_bytes,
+                    };
+                    return state.emit_item(&rec);
+                }
+                // Not a duplicate: retry with the next free suffix.
+                match state.reservations.reserve_target(&state.prepared.destination_root, rendered) {
+                    Ok(t) => {
+                        target_rel = t;
+                        continue;
+                    }
+                    Err(e) => {
+                        return emit_failed(state, source_relative, "TARGET_COLLISION_FAILED", e.to_string(), source_sig.size_bytes)
+                    }
+                }
+            }
+            Err(e) => {
+                return emit_failed(state, source_relative, transfer_error_code(&e), e.to_string(), source_sig.size_bytes);
+            }
+        }
+    }
+}
+
+/// Process one media item end-to-end: sign the source, run duplicate
+/// detection, extract and validate metadata, select the capture date, render
+/// the target path, revalidate the source, then plan (dry run) or copy
+/// (real run) the item.
+///
+/// Returns `true` when processing should continue; `false` when the item
+/// failed or the report could not be written.
+fn process_media(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+    source_relative: &Path,
+    kind: MediaKind,
+) -> bool {
+    // Resolve the source path and capture its initial signature.
+    let source_abs = state.prepared.source_root.join(source_relative);
+    let source_sig = match signature_of_regular_file(&source_abs) {
+        Ok(s) => s,
+        Err(e) => return emit_failed(state, source_relative, "SOURCE_READ_FAILED", e.to_string(), 0),
+    };
+    let size = source_sig.size_bytes;
+
+    // Check the source against the destination index; a duplicate short
+    // circuits the item, and index failures abort the run.
+    let dup_start = Instant::now();
+    let dup = check_duplicate(
+        &state.prepared.destination_root,
+        &source_abs,
+        &source_sig,
+        &mut state.index,
+        state.prepared.verify_duplicates,
+        &mut state.diagnostics,
+    );
+    state.timings.duplicate_detection += dup_start.elapsed();
+    let preflight_digest = match dup {
+        Ok(DuplicateOutcome::Duplicate { existing }) => {
+            return state.emit_item(&ItemRecord {
+                source: source_relative.to_path_buf(),
+                status: ItemStatus::Duplicate { existing },
+                size_bytes: size,
+            });
+        }
+        Ok(DuplicateOutcome::Unique { preflight_digest }) => preflight_digest,
+        Err(DuplicateError::Index(e)) => {
+            let _ = state.emit_run_error(e.code(), e.to_string());
+            return false;
+        }
+        Err(e) => {
+            let code = match &e {
+                DuplicateError::SourceChanged(_) => "SOURCE_CHANGED",
+                DuplicateError::CandidateChanged(_) => "CANDIDATE_CHANGED",
+                DuplicateError::Io(_) => "DUPLICATE_CHECK_FAILED",
+                DuplicateError::Index(_) => "INDEX_ERROR",
+            };
+            return emit_failed(state, source_relative, code, e.to_string(), size);
+        }
+    };
+
+    // Extract raw metadata, validate it against the file extension, and
+    // select the capture date under the configured missing-date policy.
+    let meta_start = Instant::now();
+    let raw = match provider.read_raw(&source_abs) {
+        Ok(r) => r,
+        Err(e) => {
+            state.timings.metadata_extraction += meta_start.elapsed();
+            return emit_failed(state, source_relative, "METADATA_FAILED", e.to_string(), size);
+        }
+    };
+    if let Err(e) = validate_media_format(&source_abs, &raw) {
+        state.timings.metadata_extraction += meta_start.elapsed();
+        return emit_failed(state, source_relative, "INVALID_MEDIA", e.to_string(), size);
+    }
+    let ext = match lowercase_extension(&source_abs) {
+        Some(e) => e,
+        None => {
+            state.timings.metadata_extraction += meta_start.elapsed();
+            return emit_failed(
+                state,
+                source_relative,
+                "INVALID_MEDIA",
+                "missing or non-UTF-8 file extension".to_string(),
+                size,
+            );
+        }
+    };
+    let date = select_capture_date(
+        kind,
+        &raw,
+        state.prepared.missing_date,
+        source_sig.modified_system_time(),
+    );
+    state.timings.metadata_extraction += meta_start.elapsed();
+    let Some(date) = date else {
+        return state.emit_item(&ItemRecord {
+            source: source_relative.to_path_buf(),
+            status: ItemStatus::MissingDate,
+            size_bytes: size,
+        });
+    };
+
+    // Render the target path from the capture date and extension.
+    let rendered = match state.prepared.template.render(&date, &ext) {
+        Ok(p) => p,
+        Err(e) => {
+            let code = match e {
+                TemplateError::TargetPathTooLong => "TARGET_PATH_TOO_LONG",
+                TemplateError::ReservedPath => "RESERVED_TARGET",
+                _ => "TEMPLATE_RENDER_FAILED",
+            };
+            return emit_failed(state, source_relative, code, e.to_string(), size);
+        }
+    };
+
+    // Revalidate the source signature after metadata extraction so a file
+    // that changed mid-processing is rejected before any target work.
+    match signature_of_regular_file(&source_abs) {
+        Ok(s) if s == source_sig => {}
+        Ok(_) => {
+            return emit_failed(
+                state,
+                source_relative,
+                "SOURCE_CHANGED",
+                format!("Source file changed after metadata extraction: {}", source_abs.display()),
+                size,
+            )
+        }
+        Err(e) => return emit_failed(state, source_relative, "SOURCE_READ_FAILED", e.to_string(), size),
+    }
+
+    // Plan or copy the item.
+    if state.prepared.dry_run {
+        plan_dry_run(state, source_relative, &source_abs, &source_sig, &rendered, &date, preflight_digest)
+    } else {
+        copy_real(state, source_relative, &source_abs, &source_sig, &rendered, &date, preflight_digest)
+    }
+}
+
+/// Execute one prepared transfer run: set up the engine environment,
+/// inventory the source tree, and process every discovered entry, emitting
+/// per-item and run-error events to `sink` until the entries are exhausted,
+/// the report fails, or cancellation is requested. Returns the run summary
+/// together with any report write error observed during the run.
+pub fn execute(
+    prepared: &PreparedRun,
+    provider: &dyn MetadataProvider,
+    sink: &mut dyn EventSink,
+    cancel: &AtomicBool,
+) -> RunResult {
+    let started_at = Utc::now();
+    let start_instant = Instant::now();
+    let mut diagnostics = IndexDiagnostics::default();
+    let mut timings = Timings::default();
+    let mut counters = RunCounters::default();
+
+    // Set up the environment: open and refresh the destination index, take
+    // the destination lock for real runs, and inventory the destination. A
+    // setup failure aborts the run as a partial error.
+    let (index, lock, dest_entries) = match setup_environment(prepared, &mut diagnostics, &mut timings) {
+        Ok(v) => v,
+        Err(err) => {
+            counters.record_run_error();
+            let mut report_write_error = None;
+            let rec = RunErrorRecord { code: err.code.to_string(), message: err.message };
+            if let Err(e) = sink.on_run_error(&rec) {
+                report_write_error = Some(e.to_string());
+                counters.record_run_error();
+            }
+            timings.total = start_instant.elapsed();
+            return RunResult {
+                summary: RunSummary {
+                    status: RunStatus::PartialError,
+                    dry_run: prepared.dry_run,
+                    counters,
+                    diagnostics,
+                    timings,
+                    started_at,
+                    finished_at: Utc::now(),
+                },
+                report_write_error,
+            };
+        }
+    };
+
+    // Initialize the shared engine state for the run.
+    let case_insensitive = detect_case_insensitive(&prepared.destination_root, &dest_entries);
+    let reservations = NameReservations::new(case_insensitive);
+    let mut state = EngineState {
+        prepared,
+        index,
+        _lock: lock,
+        reservations,
+        diagnostics,
+        timings,
+        counters,
+        sink,
+        cancel,
+        report_write_error: None,
+    };
+
+    // Inventory the source tree; traversal failures are run-level errors.
+    let source_inventory = scan_source(&prepared.source_root);
+    for err in &source_inventory.traversal_errors {
+        if !state.emit_run_error("SOURCE_TRAVERSAL_ERROR", err.clone()) {
+            break;
+        }
+    }
+
+    // Process every discovered entry, skipping unsupported and special files
+    // and transferring (or planning) media items.
+    if state.report_write_error.is_none() {
+        for entry in &source_inventory.entries {
+            if state.is_cancelled() {
+                break;
+            }
+            match &entry.kind {
+                SourceEntryKind::Unsupported => {
+                    let rec = ItemRecord {
+                        source: entry.relative_path.clone(),
+                        status: ItemStatus::Unsupported,
+                        size_bytes: 0,
+                    };
+                    if !state.emit_item(&rec) {
+                        break;
+                    }
+                }
+                SourceEntryKind::Special => {
+                    let rec = ItemRecord {
+                        source: entry.relative_path.clone(),
+                        status: ItemStatus::Special,
+                        size_bytes: 0,
+                    };
+                    if !state.emit_item(&rec) {
+                        break;
+                    }
+                }
+                SourceEntryKind::Media(kind) => {
+                    if !process_media(&mut state, provider, &entry.relative_path, *kind) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Finalize the run summary.
+    let finished_at = Utc::now();
+    let interrupted = cancel.load(Ordering::SeqCst);
+    state.timings.total = start_instant.elapsed();
+    let status = if interrupted {
+        RunStatus::Interrupted
+    } else if state.counters.failed > 0 || state.counters.run_errors > 0 || state.report_write_error.is_some() {
+        RunStatus::PartialError
+    } else {
+        RunStatus::Completed
+    };
+    RunResult {
+        summary: RunSummary {
+            status,
+            dry_run: prepared.dry_run,
+            counters: state.counters,
+            diagnostics: state.diagnostics,
+            timings: state.timings,
+            started_at,
+            finished_at,
+        },
+        report_write_error: state.report_write_error,
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    #![allow(unused_imports)]
+    use super::*;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use crate::config::{LogLevel, MissingDatePolicy};
+    use crate::metadata::{lowercase_extension, MetadataError, MetadataProvider, RawMetadata};
+    use crate::report::{ItemRecord, RunErrorRecord};
+    use crate::template::NameTemplate;
+
+    /// Default date-based naming template for engine tests.
+    pub fn default_template() -> NameTemplate {
+        NameTemplate::new("{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}", "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}").unwrap()
+    }
+
+    /// Standard test run options with conservative defaults.
+    pub fn options(source: &Path, destination: &Path, dry_run: bool) -> RunOptions {
+        RunOptions {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            dry_run,
+            verify_duplicates: false,
+            rebuild_index: false,
+            log_file: None,
+            log_level: LogLevel::Info,
+            missing_date: MissingDatePolicy::Skip,
+            template: default_template(),
+        }
+    }
+
+    /// Extension-derived file type; `date` fills the EXIF and QuickTime date fields.
+    pub fn raw_for(path: &Path, date: Option<&str>) -> RawMetadata {
+        let file_type = match lowercase_extension(path).as_deref() {
+            Some("jpg") | Some("jpeg") => "JPEG", Some("png") => "PNG", Some("heic") => "HEIC",
+            Some("heif") => "HEIF", Some("tif") | Some("tiff") => "TIFF", Some("dng") => "DNG",
+            Some("mov") => "MOV", Some("mp4") => "MP4", Some("m4v") => "M4V",
+            _ => "JPEG",
+        };
+        let mut raw = RawMetadata { file_type: Some(file_type.to_string()), ..RawMetadata::default() };
+        if let Some(date) = date {
+            raw.exif_datetime_original = Some(date.to_string());
+            raw.quicktime_keys_creation_date = Some(date.to_string());
+        }
+        raw
+    }
+
+    /// Type alias for the boxed metadata handler used by test providers.
+    pub type Handler = Box<dyn Fn(&Path) -> Result<RawMetadata, MetadataError>>;
+
+    /// A [`MetadataProvider`] backed by a boxed closure.
+    pub struct TestProvider {
+        pub handler: Handler,
+    }
+
+    impl TestProvider {
+        pub fn new(handler: Handler) -> Self {
+            Self { handler }
+        }
+        /// Provider returning `raw_for` with a fixed optional date.
+        pub fn with_date(date: Option<String>) -> Self {
+            Self::new(Box::new(move |path| Ok(raw_for(path, date.as_deref()))))
+        }
+    }
+
+    impl MetadataProvider for TestProvider {
+        fn check_available(&self) -> Result<(), MetadataError> { Ok(()) }
+        fn read_raw(&self, path: &Path) -> Result<RawMetadata, MetadataError> { (self.handler)(path) }
+    }
+
+    /// Collecting [`EventSink`]; `fail_item_call` errors on that `on_item` call.
+    pub struct CollectSink {
+        pub items: Vec<ItemRecord>,
+        pub run_errors: Vec<RunErrorRecord>,
+        pub fail_item_call: Option<usize>,
+        item_calls: usize,
+    }
+
+    impl CollectSink {
+        pub fn new() -> Self {
+            Self { items: Vec::new(), run_errors: Vec::new(), fail_item_call: None, item_calls: 0 }
+        }
+    }
+    impl Default for CollectSink { fn default() -> Self { Self::new() } }
+
+    impl EventSink for CollectSink {
+        fn on_item(&mut self, record: &ItemRecord) -> io::Result<()> {
+            self.item_calls += 1;
+            if self.fail_item_call == Some(self.item_calls) {
+                return Err(io::Error::other("simulated report write failure"));
+            }
+            self.items.push(record.clone());
+            Ok(())
+        }
+        fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
+            self.run_errors.push(record.clone());
+            Ok(())
+        }
+    }
+
+    /// Write `bytes` under `root`, creating parent directories.
+    pub fn write_file(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent).unwrap(); }
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Validate `options` with `provider` and unwrap the prepared run.
+    pub fn prepared(options: &RunOptions, provider: &dyn MetadataProvider) -> PreparedRun {
+        validate_setup(options, provider).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests_setup {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::{MetadataError, MetadataProvider, RawMetadata};
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolve_actual_path_cases() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(resolve_actual_path(&root.join("missing/../next")).unwrap(), root.join("next"));
+        assert_eq!(resolve_actual_path(&root.join("a/b")).unwrap(), root.join("a/b"));
+        fs::create_dir(root.join("real")).unwrap();
+        symlink(root.join("real"), root.join("link")).unwrap();
+        assert_eq!(resolve_actual_path(&root.join("link/new.txt")).unwrap(), root.join("real/new.txt"));
+    }
+
+    #[test]
+    fn resolve_roots_errors_and_symlink() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("file.txt"), b"data").unwrap();
+        let dest = dir.path().join("dest");
+        assert_eq!(resolve_roots(&dir.path().join("nope"), &dest).unwrap_err().code, "INVALID_SOURCE");
+        assert_eq!(resolve_roots(&src.join("file.txt"), &dest).unwrap_err().code, "SOURCE_NOT_DIRECTORY");
+        let dest_file = dir.path().join("existing.txt");
+        fs::write(&dest_file, b"data").unwrap();
+        assert_eq!(resolve_roots(&src, &dest_file).unwrap_err().code, "INVALID_DESTINATION");
+        let err = resolve_roots(&src, &src.join("archive")).unwrap_err();
+        assert_eq!(err.code, "OVERLAPPING_ROOTS");
+        assert_eq!(err.message, "Source and destination directories overlap.\nChoose a destination outside the source tree.");
+        let outer = dir.path().join("outer");
+        fs::create_dir_all(outer.join("src")).unwrap();
+        assert_eq!(resolve_roots(&outer.join("src"), &outer).unwrap_err().code, "OVERLAPPING_ROOTS");
+        assert_eq!(resolve_roots(&src, &src).unwrap_err().code, "OVERLAPPING_ROOTS");
+        let realdest = dir.path().join("realdest");
+        fs::create_dir(&realdest).unwrap();
+        let linkdest = dir.path().join("linkdest");
+        symlink(&realdest, &linkdest).unwrap();
+        let (_source_root, dest_root) = resolve_roots(&src, &linkdest).unwrap();
+        assert_eq!(dest_root, fs::canonicalize(&realdest).unwrap());
+        let (_source_root, dest_root) = resolve_roots(&src, &dir.path().join("newdest/sub")).unwrap();
+        assert!(dest_root.is_absolute());
+        assert!(dest_root.ends_with("newdest/sub"));
+    }
+
+    #[test]
+    fn validate_log_path_cases() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(root.join("existing.txt"), b"data").unwrap();
+        let resolved = validate_log_path(&root.join("run.log"), false, &src, &dest).unwrap();
+        assert!(resolved.ends_with("run.log"));
+        assert_eq!(validate_log_path(&root.join("existing.txt"), false, &src, &dest).unwrap_err().code, "LOG_EXISTS");
+        assert_eq!(validate_log_path(&src.join("run.log"), false, &src, &dest).unwrap_err().code, "LOG_INSIDE_SOURCE");
+        assert_eq!(validate_log_path(&dest.join(".pixmov/x.log"), false, &src, &dest).unwrap_err().code, "LOG_RESERVED_PATH");
+        assert_eq!(validate_log_path(&dest.join("out.JPG"), false, &src, &dest).unwrap_err().code, "LOG_MEDIA_EXTENSION");
+        assert!(validate_log_path(&dest.join("import.log"), false, &src, &dest).is_ok());
+        let nested = root.join("newparent/run.log");
+        assert_eq!(validate_log_path(&nested, true, &src, &dest).unwrap_err().code, "LOG_PARENT_MISSING");
+        assert!(validate_log_path(&nested, false, &src, &dest).is_ok());
+        fs::write(root.join("blocker"), b"data").unwrap();
+        assert_eq!(validate_log_path(&root.join("blocker/run.log"), false, &src, &dest).unwrap_err().code, "INVALID_LOG_PATH");
+    }
+
+    struct Unavailable;
+
+    impl MetadataProvider for Unavailable {
+        fn check_available(&self) -> Result<(), MetadataError> {
+            Err(MetadataError::Unavailable("no exiftool".into()))
+        }
+        fn read_raw(&self, _path: &Path) -> Result<RawMetadata, MetadataError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn validate_setup_and_unavailable_provider() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let dest = dir.path().join("out");
+        let opts = options(&src, &dest, false);
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let prepared = validate_setup(&opts, &provider).unwrap();
+        assert_eq!(prepared.source_root, fs::canonicalize(&src).unwrap());
+        assert_eq!(prepared.destination_root, fs::canonicalize(dir.path()).unwrap().join("out"));
+        assert!(prepared.log_file.is_none());
+        assert_eq!(validate_setup(&opts, &Unavailable).unwrap_err().code, "METADATA_UNAVAILABLE");
+    }
+
+    #[test]
+    fn open_report_file_cases() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let provider = TestProvider::with_date(None);
+        let mut opts = options(&src, &dest, false);
+        opts.log_file = Some(root.join("newlogs/run.log"));
+        let mut prepared = validate_setup(&opts, &provider).unwrap();
+        prepared.log_file = None;
+        assert!(open_report_file(&prepared).unwrap().is_none());
+        prepared.log_file = Some(root.join("newlogs/run.log"));
+        let (path, file) = open_report_file(&prepared).unwrap().unwrap();
+        assert!(path.exists());
+        assert!(root.join("newlogs").is_dir());
+        drop(file);
+        assert_eq!(open_report_file(&prepared).unwrap_err().code, "LOG_OPEN_FAILED");
+        let mut dry = options(&src, &dest, true);
+        dry.log_file = Some(root.join("dry.log"));
+        let mut prepared = validate_setup(&dry, &provider).unwrap();
+        let (path, _file) = open_report_file(&prepared).unwrap().unwrap();
+        assert!(path.exists());
+        prepared.log_file = Some(root.join("missing/x.log"));
+        assert_eq!(open_report_file(&prepared).unwrap_err().code, "LOG_OPEN_FAILED");
+        assert!(!root.join("missing").exists());
+    }
+}
+
+#[cfg(test)]
+mod tests_workflow {
+    use super::*;
+    use super::tests_support::*;
+    use crate::index::index_path;
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
+    use crate::report::{ItemStatus, RunStatus};
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// Build the worked scenario: a camera card plus one archived destination clip.
+    fn build() -> (tempfile::TempDir, PathBuf, PathBuf, TestProvider) {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let dest = dir.path().join("Events");
+        write_file(&source, "a/IMG_0001.JPG", &[b'A'; 30]);
+        write_file(&source, "b/IMG_0001-copy.jpg", &[b'A'; 30]);
+        write_file(&source, "b/IMG_0002.jpg", &[b'B'; 40]);
+        write_file(&source, "b/old.mp4", &[b'C'; 80]);
+        write_file(&source, "b/clip.MOV", &[b'D'; 100]);
+        write_file(&source, "notes.txt", &[b'E'; 20]);
+        write_file(&source, "unknown.png", &[b'F'; 12]);
+        write_file(&dest, "misc/archived.mp4", &[b'C'; 80]);
+        let provider = TestProvider::new(Box::new(move |p: &Path| -> Result<RawMetadata, MetadataError> {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let date = if name.starts_with("unknown") || name.starts_with("old") {
+                None
+            } else {
+                Some("2012:09:09 07:36:11+08:00")
+            };
+            Ok(raw_for(p, date))
+        }));
+        (dir, source, dest, provider)
+    }
+
+    #[test]
+    fn worked_scenario_real_run_and_idempotent_rerun() {
+        let (_dir, source, dest, provider) = build();
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let cancel = AtomicBool::new(false);
+
+        let mut sink = CollectSink::new();
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(result.exit_code(), 0);
+        assert!(result.report_write_error.is_none());
+        assert_eq!(result.summary.status, RunStatus::Completed);
+        assert!(!result.summary.dry_run);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.would_transfer), (7, 3, 0));
+        assert_eq!((c.duplicates, c.unsupported, c.missing_date), (2, 1, 1));
+        assert_eq!((c.special, c.failed, c.run_errors), (0, 0, 0));
+        assert_eq!((c.bytes_transferred, c.bytes_planned), (170, 0));
+        assert!(c.arithmetic_valid());
+        let d = &result.summary.diagnostics;
+        assert_eq!(d.destination_paths_inspected, 1);
+        assert_eq!(d.cached_digests_reused, 0);
+        assert_eq!(d.destination_digests_computed, 1);
+        // Preflight hashing in check_duplicate: 30 bytes for the duplicate copy
+        // plus 80 bytes for old.mp4 (both sizes exist in the destination index).
+        assert_eq!(d.source_hash_bytes_read, 110);
+        assert_eq!(d.destination_hash_bytes_read, 80);
+        assert_eq!(d.copy_verify_bytes_read, 170);
+        assert_eq!(d.strict_compare_bytes_read, 0);
+
+        assert_eq!(sink.items.len(), 7);
+        let got: Vec<String> = sink.items.iter().map(|r| r.source.to_string_lossy().into_owned()).collect();
+        assert_eq!(got, ["a/IMG_0001.JPG", "b/IMG_0001-copy.jpg", "b/IMG_0002.jpg", "b/clip.MOV", "b/old.mp4", "notes.txt", "unknown.png"]);
+        assert_eq!(sink.items[0].status, ItemStatus::Transferred {
+            target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into(),
+            provenance: DateProvenance::ExifOriginal,
+        });
+        assert_eq!(sink.items[1].status, ItemStatus::Duplicate {
+            existing: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into(),
+        });
+        assert_eq!(sink.items[2].status, ItemStatus::Transferred {
+            target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg".into(),
+            provenance: DateProvenance::ExifOriginal,
+        });
+        assert_eq!(sink.items[3].status, ItemStatus::Transferred {
+            target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov".into(),
+            provenance: DateProvenance::QuicktimeKeys,
+        });
+        assert_eq!(sink.items[4].status, ItemStatus::Duplicate { existing: "misc/archived.mp4".into() });
+        assert_eq!(sink.items[5].status, ItemStatus::Unsupported);
+        assert_eq!(sink.items[6].status, ItemStatus::MissingDate);
+
+        let dated = dest.join("2012").join("09_Sep").join("2012-09-09");
+        assert_eq!(fs::read(dated.join("2012-09-09 07.36.11.jpg")).unwrap(), vec![b'A'; 30]);
+        assert_eq!(fs::read(dated.join("2012-09-09 07.36.11__2.jpg")).unwrap(), vec![b'B'; 40]);
+        assert_eq!(fs::read(dated.join("2012-09-09 07.36.11.mov")).unwrap(), vec![b'D'; 100]);
+        assert_eq!(fs::read(dest.join("misc").join("archived.mp4")).unwrap(), vec![b'C'; 80]);
+        for (name, bytes) in [
+            ("a/IMG_0001.JPG", vec![b'A'; 30]), ("b/IMG_0001-copy.jpg", vec![b'A'; 30]),
+            ("b/IMG_0002.jpg", vec![b'B'; 40]), ("b/old.mp4", vec![b'C'; 80]),
+            ("b/clip.MOV", vec![b'D'; 100]), ("notes.txt", vec![b'E'; 20]),
+            ("unknown.png", vec![b'F'; 12]),
+        ] {
+            assert_eq!(fs::read(source.join(name)).unwrap(), bytes);
+        }
+        assert!(index_path(&dest).exists());
+
+        let mut sink2 = CollectSink::new();
+        let result2 = execute(&prepared, &provider, &mut sink2, &cancel);
+        assert_eq!(result2.exit_code(), 0);
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.scanned, c2.transferred, c2.duplicates), (7, 0, 5));
+        assert_eq!((c2.unsupported, c2.missing_date, c2.failed, c2.run_errors), (1, 1, 0, 0));
+        assert_eq!(c2.bytes_transferred, 0);
+        let d2 = &result2.summary.diagnostics;
+        assert_eq!(d2.cached_digests_reused, 4);
+        // All five media sizes are indexed: every source is preflight-hashed.
+        assert_eq!(d2.source_hash_bytes_read, 280);
+        assert_eq!(d2.destination_hash_bytes_read, 0);
+        assert_eq!(d2.destination_digests_computed, 0);
+        assert_eq!(d2.copy_verify_bytes_read, 0);
+        assert_eq!(sink2.items.len(), 7);
+        assert_eq!(fs::read_dir(&dated).unwrap().count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod tests_dry_run {
+    use super::*;
+    use super::tests_support::*;
+    use crate::index::state_dir;
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
+    use crate::report::{ItemStatus, RunStatus};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// Recursively snapshot every file under `dir`: relative path (lossy) -> bytes.
+    fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut map = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            for entry in fs::read_dir(&current).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+                    map.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn dry_run_worked_scenario_matches_decisions_without_writes() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let dest = dir.path().join("Events");
+        write_file(&source, "a/IMG_0001.JPG", &[b'A'; 30]);
+        write_file(&source, "b/IMG_0001-copy.jpg", &[b'A'; 30]);
+        write_file(&source, "b/IMG_0002.jpg", &[b'B'; 40]);
+        write_file(&source, "b/old.mp4", &[b'C'; 80]);
+        write_file(&source, "b/clip.MOV", &[b'D'; 100]);
+        write_file(&source, "notes.txt", &[b'E'; 20]);
+        write_file(&source, "unknown.png", &[b'F'; 12]);
+        write_file(&dest, "misc/archived.mp4", &[b'C'; 80]);
+        let provider = TestProvider::new(Box::new(move |p: &Path| -> Result<RawMetadata, MetadataError> {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let date = if name.starts_with("unknown") || name.starts_with("old") {
+                None
+            } else {
+                Some("2012:09:09 07:36:11+08:00")
+            };
+            Ok(raw_for(p, date))
+        }));
+
+        let before = snapshot(&dest);
+        let opts = options(&source, &dest, true);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(result.exit_code(), 0);
+        assert_eq!(result.summary.status, RunStatus::Completed);
+        assert!(result.summary.dry_run);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.would_transfer), (7, 0, 3));
+        assert_eq!((c.duplicates, c.unsupported, c.missing_date), (2, 1, 1));
+        assert_eq!((c.failed, c.run_errors), (0, 0));
+        assert_eq!((c.bytes_transferred, c.bytes_planned), (0, 170));
+        assert!(c.arithmetic_valid());
+        let d = &result.summary.diagnostics;
+        assert_eq!((d.destination_paths_inspected, d.destination_digests_computed), (1, 1));
+        assert_eq!((d.destination_hash_bytes_read, d.copy_verify_bytes_read, d.strict_compare_bytes_read), (80, 0, 0));
+
+        let jpg = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        assert_eq!(sink.items.len(), 7);
+        assert_eq!(sink.items[0].status, ItemStatus::WouldTransfer { target: jpg.into(), provenance: DateProvenance::ExifOriginal });
+        assert_eq!(sink.items[1].status, ItemStatus::Duplicate { existing: jpg.into() });
+        assert_eq!(sink.items[2].status, ItemStatus::WouldTransfer {
+            target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg".into(), provenance: DateProvenance::ExifOriginal,
+        });
+        assert_eq!(sink.items[3].status, ItemStatus::WouldTransfer {
+            target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov".into(), provenance: DateProvenance::QuicktimeKeys,
+        });
+        assert_eq!(sink.items[4].status, ItemStatus::Duplicate { existing: "misc/archived.mp4".into() });
+        assert_eq!(sink.items[5].status, ItemStatus::Unsupported);
+        assert_eq!(sink.items[6].status, ItemStatus::MissingDate);
+
+        assert_eq!(snapshot(&dest), before);
+        assert!(!state_dir(&dest).exists());
+        assert!(!dest.join("2012").exists());
+    }
+
+    #[test]
+    fn dry_run_missing_destination_creates_nothing() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"hello");
+        let dest = dir.path().join("newdest");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, true);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(result.exit_code(), 0);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.would_transfer), (1, 1));
+        assert_eq!(c.bytes_planned, 5);
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].status, ItemStatus::WouldTransfer {
+            target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into(), provenance: DateProvenance::ExifOriginal,
+        });
+        assert!(!dest.exists());
+        assert_eq!(result.summary.diagnostics.destination_paths_inspected, 0);
+        assert_eq!(result.summary.diagnostics.source_hash_bytes_read, 5);
+    }
+}
+
+#[cfg(test)]
+mod tests_cancel_report {
+    use super::tests_support::*;
+    use super::*;
+    use crate::config::{LogLevel, MissingDatePolicy};
+    use crate::report::{ItemStatus, RunStatus};
+    use std::fs;
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    struct FailingSink;
+    impl EventSink for FailingSink {
+        fn on_item(&mut self, _record: &ItemRecord) -> io::Result<()> {
+            Err(io::Error::other("sink dead"))
+        }
+        fn on_run_error(&mut self, _record: &RunErrorRecord) -> io::Result<()> {
+            Err(io::Error::other("sink dead"))
+        }
+    }
+
+    #[test]
+    fn cancelled_before_start() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("card");
+        write_file(&source, "a.jpg", b"abc");
+        let dest = root.join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(true);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(result.exit_code(), 130);
+        assert_eq!(result.summary.status, RunStatus::Interrupted);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.run_errors), (0, 0, 0));
+        assert!(sink.items.is_empty());
+    }
+
+    #[test]
+    fn cancel_after_first_item_stops_before_next() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("card");
+        write_file(&source, "a.jpg", b"aaa");
+        write_file(&source, "b.jpg", b"bbb");
+        let dest = root.join("Events");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let provider = TestProvider::new(Box::new(move |p| {
+            c2.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(raw_for(p, Some("2012:09:09 07:36:11")))
+        }));
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(result.exit_code(), 130);
+        assert_eq!(result.summary.status, RunStatus::Interrupted);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred), (1, 1));
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(sink.items[0].status, ItemStatus::Transferred { .. }));
+        let dated = dest.join("2012").join("09_Sep").join("2012-09-09");
+        assert_eq!(fs::read_dir(&dated).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn report_write_failure_stops_processing() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("card");
+        write_file(&source, "a.jpg", b"aaa");
+        write_file(&source, "b.jpg", b"bbb");
+        let dest = root.join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, true);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        sink.fail_item_call = Some(1);
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.summary.status, RunStatus::PartialError);
+        let err = result.report_write_error.as_deref().unwrap();
+        assert!(err.contains("simulated"), "unexpected: {err}");
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.would_transfer, c.run_errors), (1, 1, 1));
+        assert!(c.arithmetic_valid());
+        assert!(sink.items.is_empty());
+    }
+
+    #[test]
+    fn setup_error_with_failing_sink_counts_two_run_errors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("notdir"), b"x").unwrap();
+        let prepared = PreparedRun {
+            source_root: root.join("src"),
+            destination_root: root.join("notdir"),
+            dry_run: false,
+            verify_duplicates: false,
+            rebuild_index: false,
+            log_file: None,
+            log_level: LogLevel::Info,
+            missing_date: MissingDatePolicy::Skip,
+            template: default_template(),
+        };
+        let provider = TestProvider::with_date(None);
+        let mut sink = FailingSink;
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.summary.status, RunStatus::PartialError);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.run_errors), (0, 2));
+        assert!(result.report_write_error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests_run_errors {
+    use super::tests_support::*;
+    use super::*;
+    use crate::index::{ensure_state_dir, index_path, state_dir};
+    use crate::report::{ItemStatus, RunStatus};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// tempdir root with `root/card/a.jpg` (b"hi") and a created `root/Events`.
+    fn scenario() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempdir().unwrap();
+        let (source, dest) = (dir.path().join("card"), dir.path().join("Events"));
+        write_file(&source, "a.jpg", b"hi");
+        fs::create_dir(&dest).unwrap();
+        (dir, source, dest)
+    }
+
+    /// Prepare `opts` with `provider`, execute, and return the result with its sink.
+    fn run(opts: &RunOptions, provider: &TestProvider) -> (RunResult, CollectSink) {
+        let prepared = prepared(opts, provider);
+        let cancel = AtomicBool::new(false);
+        let mut sink = CollectSink::new();
+        let result = execute(&prepared, provider, &mut sink, &cancel);
+        (result, sink)
+    }
+
+    fn locked_dir(parent: &Path, name: &str, file: &str) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(file), b"h").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        dir
+    }
+
+    fn state_names(dest: &Path) -> Vec<String> {
+        fs::read_dir(state_dir(dest)).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn assert_single_error(sink: &CollectSink, code: &str) {
+        assert_eq!(sink.run_errors.len(), 1);
+        assert_eq!(sink.run_errors[0].code, code);
+    }
+
+    #[test]
+    fn corrupt_index_fails_and_rebuild_recovers() {
+        let (_dir, source, dest) = scenario();
+        ensure_state_dir(&dest).unwrap();
+        fs::write(index_path(&dest), b"garbage").unwrap();
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.summary.status, RunStatus::PartialError);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.run_errors), (0, 0, 1));
+        assert_single_error(&sink, "INDEX_CORRUPT");
+        assert!(!dest.join("2012").exists());
+        let mut opts2 = opts.clone();
+        opts2.rebuild_index = true;
+        let (result2, _sink2) = run(&opts2, &provider);
+        assert_eq!((result2.exit_code(), result2.summary.status), (0, RunStatus::Completed));
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.scanned, c2.transferred, c2.run_errors), (1, 1, 0));
+        assert_eq!(state_names(&dest).iter().filter(|n| n.starts_with("index.sqlite3.corrupt.")).count(), 1);
+    }
+
+    #[test]
+    fn dry_run_corrupt_index_fails_or_rebuilds_in_memory() {
+        let (_dir, source, dest) = scenario();
+        ensure_state_dir(&dest).unwrap();
+        fs::write(index_path(&dest), b"garbage").unwrap();
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, true);
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.summary.counters.run_errors, 1);
+        assert_single_error(&sink, "INDEX_CORRUPT");
+        assert_eq!(fs::read(index_path(&dest)).unwrap(), b"garbage");
+        let mut opts2 = opts.clone();
+        opts2.rebuild_index = true;
+        let (result2, _sink2) = run(&opts2, &provider);
+        assert_eq!((result2.exit_code(), result2.summary.status), (0, RunStatus::Completed));
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.would_transfer, c2.transferred), (1, 0));
+        assert_eq!(fs::read(index_path(&dest)).unwrap(), b"garbage");
+        assert_eq!(state_names(&dest), vec!["index.sqlite3"]);
+    }
+
+    #[test]
+    fn destination_inventory_incomplete_aborts() {
+        let (_dir, source, dest) = scenario();
+        let locked = locked_dir(&dest, "locked", "x.jpg");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let (result, sink) = run(&opts, &provider);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((result.exit_code(), result.summary.status), (1, RunStatus::PartialError));
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.run_errors), (0, 0, 1));
+        assert_single_error(&sink, "DESTINATION_INVENTORY_INCOMPLETE");
+        assert!(!dest.join("2012").exists());
+    }
+
+    #[test]
+    fn source_traversal_error_continues_with_reachable_files() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "ok.jpg", b"ok");
+        let locked = locked_dir(&source, "locked", "hidden.jpg");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let (result, sink) = run(&opts, &provider);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((result.exit_code(), result.summary.status), (1, RunStatus::PartialError));
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.failed, c.run_errors), (1, 1, 0, 1));
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source, PathBuf::from("ok.jpg"));
+        assert!(matches!(sink.items[0].status, ItemStatus::Transferred { .. }));
+        assert_single_error(&sink, "SOURCE_TRAVERSAL_ERROR");
+    }
+}
+
+#[cfg(test)]
+mod tests_media_edges {
+    use super::*;
+    use super::tests_support::*;
+    use crate::config::MissingDatePolicy;
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
+    use crate::report::{ItemStatus, RunStatus};
+    use crate::template::NameTemplate;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    fn run(opts: &RunOptions, provider: &TestProvider, cancel: &AtomicBool) -> (RunResult, CollectSink) {
+        let prepared = prepared(opts, provider);
+        let mut sink = CollectSink::new();
+        (execute(&prepared, provider, &mut sink, cancel), sink)
+    }
+
+    #[test]
+    fn missing_date_policy_skip_then_mtime_utc() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.png", b"aa");
+        write_file(&source, "b.jpg", b"bb");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(None);
+        let opts = options(&source, &dest, false);
+        let cancel = AtomicBool::new(false);
+        let (result, sink) = run(&opts, &provider, &cancel);
+        assert_eq!((result.exit_code(), result.summary.status), (0, RunStatus::Completed));
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.missing_date, c.transferred), (2, 2, 0));
+        assert_eq!(sink.items.len(), 2);
+        assert!(sink.items.iter().all(|r| r.status == ItemStatus::MissingDate));
+        assert!(!dest.join("2012").exists());
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1347176171); // 2012-09-09 07:36:11 UTC
+        for name in ["a.png", "b.jpg"] {
+            std::fs::File::options().write(true).open(source.join(name)).unwrap().set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+        }
+        let mut opts2 = opts.clone();
+        opts2.missing_date = MissingDatePolicy::Mtime;
+        let (result2, sink2) = run(&opts2, &provider, &cancel);
+        assert_eq!((result2.exit_code(), result2.summary.status), (0, RunStatus::Completed));
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.scanned, c2.transferred, c2.missing_date), (2, 2, 0));
+        assert_eq!(sink2.items[0].status, ItemStatus::Transferred { target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.png".into(), provenance: DateProvenance::MtimeUtc });
+        assert_eq!(sink2.items[1].status, ItemStatus::Transferred { target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into(), provenance: DateProvenance::MtimeUtc });
+    }
+
+    #[test]
+    fn provider_failure_and_invalid_media() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        write_file(&source, "b.jpg", b"bb");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "a.jpg" {
+                Err(MetadataError::ProviderFailed { path: p.display().to_string(), message: "boom".into() })
+            } else {
+                Ok(RawMetadata { file_type: Some("TXT".into()), ..Default::default() })
+            }
+        }));
+        let opts = options(&source, &dest, false);
+        let cancel = AtomicBool::new(false);
+        let (result, sink) = run(&opts, &provider, &cancel);
+        assert_eq!((result.exit_code(), result.summary.status), (1, RunStatus::PartialError));
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.transferred, c.run_errors), (2, 2, 0, 0));
+        assert_eq!(sink.items.len(), 2);
+        assert!(matches!(&sink.items[0], ItemRecord { source, status: ItemStatus::Failed { code, .. }, .. } if source == Path::new("a.jpg") && code == "METADATA_FAILED"));
+        assert!(matches!(&sink.items[1], ItemRecord { source, status: ItemStatus::Failed { code, .. }, .. } if source == Path::new("b.jpg") && code == "INVALID_MEDIA"));
+    }
+
+    #[test]
+    fn render_too_long_is_item_error() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, false);
+        opts.template = NameTemplate::new(&"a".repeat(256), ".{ext}").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (result, sink) = run(&opts, &provider, &cancel);
+        assert_eq!((result.exit_code(), result.summary.status), (1, RunStatus::PartialError));
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed), (1, 1));
+        assert!(matches!(&sink.items[0].status, ItemStatus::Failed { code, .. } if code == "TARGET_PATH_TOO_LONG"));
+        assert!(!dest.join("2012").exists());
+    }
+
+    #[test]
+    fn unsafe_parent_symlink_fails_in_real_and_dry_run() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        fs::create_dir_all(dest.join("real")).unwrap();
+        symlink(dest.join("real"), dest.join("2012")).unwrap();
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let cancel = AtomicBool::new(false);
+        let (result, sink) = run(&opts, &provider, &cancel);
+        assert_eq!(result.exit_code(), 1);
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.transferred), (1, 1, 0));
+        assert!(matches!(&sink.items[0].status, ItemStatus::Failed { code, .. } if code == "UNSAFE_TARGET_PARENT"));
+        assert_eq!(fs::read_dir(dest.join("real")).unwrap().count(), 0);
+        let mut opts2 = opts.clone();
+        opts2.dry_run = true;
+        let (result2, sink2) = run(&opts2, &provider, &cancel);
+        assert_eq!(result2.exit_code(), 1);
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.scanned, c2.failed, c2.would_transfer), (1, 1, 0));
+        assert!(matches!(&sink2.items[0].status, ItemStatus::Failed { code, .. } if code == "UNSAFE_TARGET_PARENT"));
+    }
+
+    #[test]
+    fn source_mutated_during_metadata_is_detected() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"orig");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+            let _ = std::fs::write(p, b"mutated-content");
+            Ok(raw_for(p, Some("2012:09:09 07:36:11")))
+        }));
+        let opts = options(&source, &dest, false);
+        let cancel = AtomicBool::new(false);
+        let (result, sink) = run(&opts, &provider, &cancel);
+        assert_eq!((result.exit_code(), result.summary.status), (1, RunStatus::PartialError));
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.transferred), (1, 1, 0));
+        assert!(matches!(&sink.items[0].status, ItemStatus::Failed { code, .. } if code == "SOURCE_CHANGED"));
+        assert!(!dest.join("2012").exists());
+    }
+}
