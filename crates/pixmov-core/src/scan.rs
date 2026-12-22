@@ -189,7 +189,9 @@ pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>,
         .into_iter()
         .filter_entry(|e| {
             !(e.depth() == 1
-                && e.file_name().to_string_lossy().eq_ignore_ascii_case(".pixmov"))
+                && e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(".pixmov"))
         })
     {
         let entry = match result {
@@ -250,8 +252,13 @@ mod tests_source {
 
     fn sig(mtime_sec: i64, mtime_nsec: i64) -> FileSignature {
         FileSignature {
-            size_bytes: 0, device_id: 0, file_id: 0, mtime_sec, mtime_nsec,
-            ctime_sec: 0, ctime_nsec: 0,
+            size_bytes: 0,
+            device_id: 0,
+            file_id: 0,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec: 0,
+            ctime_nsec: 0,
         }
     }
 
@@ -265,10 +272,14 @@ mod tests_source {
         assert!((0..1_000_000_000).contains(&s.mtime_nsec));
         assert!((0..1_000_000_000).contains(&s.ctime_nsec));
         assert!(s.modified_system_time().is_some());
-        assert_eq!(sig(1, 500_000_000).modified_system_time(),
-            Some(UNIX_EPOCH + Duration::new(1, 500_000_000)));
-        assert_eq!(sig(-1, 500_000_000).modified_system_time(),
-            Some(UNIX_EPOCH - Duration::from_millis(500)));
+        assert_eq!(
+            sig(1, 500_000_000).modified_system_time(),
+            Some(UNIX_EPOCH + Duration::new(1, 500_000_000))
+        );
+        assert_eq!(
+            sig(-1, 500_000_000).modified_system_time(),
+            Some(UNIX_EPOCH - Duration::from_millis(500))
+        );
         assert_eq!(sig(0, 1_000_000_000).modified_system_time(), None);
         assert_eq!(sig(i64::MIN, 0).modified_system_time(), None);
     }
@@ -299,18 +310,27 @@ mod tests_source {
         symlink("upper.MP4", root.join("a/link.jpg")).unwrap();
         symlink(".", root.join("loop")).unwrap();
         let inv = scan_source(root);
-        assert!(inv.traversal_errors.is_empty(), "{:?}", inv.traversal_errors);
-        let got: Vec<(&str, SourceEntryKind)> = inv.entries.iter()
+        assert!(
+            inv.traversal_errors.is_empty(),
+            "{:?}",
+            inv.traversal_errors
+        );
+        let got: Vec<(&str, SourceEntryKind)> = inv
+            .entries
+            .iter()
             .map(|e| (e.relative_path.to_str().unwrap(), e.kind.clone()))
             .collect();
-        assert_eq!(got, vec![
-            ("a/link.jpg", SourceEntryKind::Special),
-            ("a/upper.MP4", SourceEntryKind::Media(MediaKind::Video)),
-            ("b/z.jpg", SourceEntryKind::Media(MediaKind::Photo)),
-            ("loop", SourceEntryKind::Special),
-            ("notes.txt", SourceEntryKind::Unsupported),
-            ("sub/inner.tiff", SourceEntryKind::Media(MediaKind::Photo)),
-        ]);
+        assert_eq!(
+            got,
+            vec![
+                ("a/link.jpg", SourceEntryKind::Special),
+                ("a/upper.MP4", SourceEntryKind::Media(MediaKind::Video)),
+                ("b/z.jpg", SourceEntryKind::Media(MediaKind::Photo)),
+                ("loop", SourceEntryKind::Special),
+                ("notes.txt", SourceEntryKind::Unsupported),
+                ("sub/inner.tiff", SourceEntryKind::Media(MediaKind::Photo)),
+            ]
+        );
     }
 
     #[test]
@@ -325,8 +345,11 @@ mod tests_source {
         let inv = scan_source(root);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!inv.traversal_errors.is_empty());
-        assert!(inv.entries.iter().any(|e| e.relative_path == Path::new("ok.jpg")
-            && e.kind == SourceEntryKind::Media(MediaKind::Photo)));
+        assert!(inv
+            .entries
+            .iter()
+            .any(|e| e.relative_path == Path::new("ok.jpg")
+                && e.kind == SourceEntryKind::Media(MediaKind::Photo)));
     }
 
     #[test]

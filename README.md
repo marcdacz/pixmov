@@ -1,0 +1,451 @@
+# Pixmov
+
+Pixmov is a standalone, copy-first, rsync-inspired Rust CLI for importing photos
+and videos from camera cards and folders into an organized destination library.
+It recursively discovers supported media, derives destination paths from
+embedded capture dates, skips content-identical duplicates using a
+destination-local SQLite/BLAKE3 fingerprint index, copies unique files through
+verified staging with no-clobber publication, and prints an itemized summary.
+
+The transfer engine lives in the reusable `pixmov-core` library crate; the
+`pixmov` binary (`pixmov-cli`) is a thin command-line wrapper. Source originals
+are never modified, moved, or deleted.
+
+## Build and install
+
+Target platform: macOS on Apple Silicon (the filesystem behavior was validated
+on APFS, case-insensitive, macOS 27.3.1 arm64).
+
+Prerequisites:
+
+- Rust 2021 toolchain (`rustc`/`cargo`; developed with Rust 1.100.1).
+- [ExifTool](https://exiftool.org/) on `PATH` (validated with 13.68). Required
+  for real imports and dry runs; `--help` and `--version` do not require it.
+- Optional for regenerating/probing fixtures: `ffmpeg`/`ffprobe`, macOS
+  `sips`, Python 3.
+
+```sh
+source "$HOME/.cargo/env"          # if rustup is not already on PATH
+cargo build --workspace --release
+./target/release/pixmov --help
+```
+
+Run directly with `cargo run -p pixmov-cli -- <SOURCE> <DESTINATION> [OPTIONS]`.
+
+## Usage
+
+```text
+pixmov <SOURCE> <DESTINATION> [OPTIONS]
+```
+
+```sh
+# Preview everything without writing to the destination
+pixmov ./camera-card /Volumes/Photos/Events --dry-run --verbose
+
+# Import and write an itemized report
+pixmov ./camera-card /Volumes/Photos/Events --log-file ./import-2026-12-22.log
+
+# Use a configuration file
+pixmov ./camera-card /Volumes/Photos/Events --config ./pixmov.conf
+
+# Override folder and filename patterns independently
+pixmov ./camera-card /Volumes/Photos/Events \
+  --folder-format '{YYYY}/{MM}_{MMM}' \
+  --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}'
+
+# Reconstruct the destination index from existing files
+pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
+```
+
+What a run does:
+
+1. Validates arguments, configuration, source directory, destination path, log
+   path and metadata provider. Resolves actual roots and rejects identical or
+   nested source/destination trees.
+2. On a real run, acquires the destination lock, creates the destination and
+   all missing parent directories, opens `<DESTINATION>/.pixmov/index.sqlite3`,
+   and reconciles the index with one recursive destination metadata scan.
+3. Recursively discovers source entries without following symbolic links, in
+   stable relative-path order. Skips unsupported files and special entries.
+4. Checks for content duplicates (size, then full BLAKE3-256) before attempting
+   date extraction. Duplicate sources are skipped and reported with the existing
+   destination path.
+5. Reads capture metadata, applies the naming template, resolves collisions,
+   and copies each unique file to a temporary file in its target folder,
+   verifies the staged bytes, preserves the source modification time, and
+   publishes with an atomic no-replace hard link.
+6. Updates the index immediately after publication and finishes with a summary
+   even for partial failures.
+
+### Options
+
+| Argument | Behavior |
+| --- | --- |
+| `SOURCE` | Existing readable directory, recursively traversed. |
+| `DESTINATION` | Destination directory. A real run creates it and missing parents automatically, even when no media is eligible. Generated media folders are created as needed. |
+| `-n`, `--dry-run` | Plan the import without destination, index or media writes. A requested log file is still written (its parent directory must already exist). |
+| `-v`, `--verbose` | Print one line per item and include index diagnostics and timings. Otherwise print failures and the summary. |
+| `--log-file <PATH>` | Write a filtered itemized UTF-8 report to a new file. No implicit report file is created. |
+| `--log-level <info\|skipped\|error\|issues>` | Override the report filter from configuration. Default `info`. Invalid values fail before any writes. |
+| `--verify-duplicates` | Byte-compare matching digest candidates before skipping (strict mode). Default trusts a full BLAKE3-256 digest plus revalidated file signatures. |
+| `--rebuild-index` | Clear cached fingerprints and rebuild them from the destination contents. With `--dry-run`, rebuild only in memory. |
+| `--config <PATH>` | Read the named configuration file (conventional name `pixmov.conf`). Built-in defaults apply when omitted. |
+| `--template <PATTERN>` | Override the complete folder and filename template. Mutually exclusive with `--folder-format`/`--file-format`. |
+| `--folder-format <PATTERN>` | Override only the relative folder pattern. Use `.` to place files directly in the destination root. |
+| `--file-format <PATTERN>` | Override only the filename pattern, which must end in `.{ext}`. |
+| `--missing-date <skip\|mtime>` | Override the missing-date policy. |
+| `-h`, `--help` | Display complete usage, configuration values, naming tokens and examples without traversing or requiring ExifTool. |
+| `-V`, `--version` | Display `pixmov 0.1.0` without traversing. |
+
+Explicit CLI values override the configuration file, which overrides built-in
+defaults. Paths with spaces or Unicode work as normal quoted shell arguments.
+Invalid or unknown options, configuration keys/values, date policies, template
+syntax or log levels fail with exit status `2` before any media writes.
+
+### Exit status
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Completed, including expected skips and empty sources. |
+| `1` | Operational failure: inaccessible files, invalid/corrupt media, failed copies, incomplete inventory, index/report failures. Prior committed copies remain usable. |
+| `2` | Invalid arguments or configuration, invalid/overlapping roots, unsafe log path, or missing required metadata dependency (ExifTool). |
+| `130` | Interrupted by Ctrl+C. Stops before the next item, discards any uncommitted staged copy, and emits a partial summary when possible. |
+
+## Configuration
+
+Create an optional `pixmov.conf` using simple TOML-compatible `key = "value"`
+entries and `#` comments:
+
+```toml
+# pixmov.conf
+template = "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
+missing_date = "skip"
+log_level = "info"
+```
+
+| Key | Allowed values | Default |
+| --- | --- | --- |
+| `template` | Complete folder + filename template | `{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}` |
+| `missing_date` | `skip`, `mtime` | `skip` |
+| `log_level` | `info`, `skipped`, `error`, `issues` | `info` |
+
+Unknown keys, malformed syntax, non-string values and invalid values fail
+before any media or log file is created. The conventional filename is
+`pixmov.conf`, but `--config` accepts any path regardless of extension.
+
+## Naming templates
+
+Templates are always relative to `DESTINATION`. Braces identify tokens; literal
+text, spaces and separators are preserved.
+
+| Token | Value for a September 9, 2012 07:36:11 capture |
+| --- | --- |
+| `{YYYY}` | `2012` |
+| `{MM}` | `09` (month) |
+| `{MMM}` | `Sep` (fixed English abbreviations `Jan`..`Dec`) |
+| `{DD}` | `09` |
+| `{HH}` | `07` (24-hour) |
+| `{mm}` | `36` (minute) |
+| `{ss}` | `11` |
+| `{ext}` | Lowercase original extension, e.g. `jpg` |
+
+The default template renders that capture as:
+
+```text
+/Events/2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
+```
+
+A simple custom example:
+`--folder-format '{YYYY}/{MM}_{MMM}' --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}'`
+yields `/Events/2012/09_Sep/2012-09-09 07.36.11.jpg`.
+
+Rules and validation:
+
+- The complete template (or config `template`) is split at its final `/` into
+  folder and filename patterns; a template without `/` uses the destination
+  root.
+- `--folder-format` and `--file-format` independently replace the corresponding
+  pattern; both are mutually exclusive with `--template`.
+- Folder patterns may contain `/` separators. Filename patterns must be a
+  single filename without separators and must end in `.{ext}`. No format
+  conversion occurs.
+- `--folder-format .` normalizes to the destination root.
+- Absolute paths, empty segments, `.`/`..` traversal segments, unknown tokens,
+  unbalanced braces, control characters, the reserved top-level `.pixmov`
+  directory and over-long components/paths are rejected or reported as item
+  errors for rendered targets.
+- Missing dates use the configured policy below; no current timestamp is ever
+  substituted.
+
+## Supported media and capture dates
+
+Extensions are matched case-insensitively on the final extension:
+
+- **Photos:** `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`
+- **Videos:** `mov`, `mp4`, `m4v`
+
+Other files (including XMP sidecars) are reported as unsupported. Live Photo
+pairs are treated as independent files. A file selected by extension that
+ExifTool identifies as a different/invalid media type is a per-file error.
+
+Capture date precedence and reported provenance:
+
+| Media | First | Second | Third |
+| --- | --- | --- | --- |
+| Photo | EXIF `DateTimeOriginal` (+ `OffsetTimeOriginal`) → `exif-original` | XMP `DateTimeOriginal` → `xmp-original` | EXIF `CreateDate` → `exif-createdate` |
+| Video | QuickTime `Keys:CreationDate` → `quicktime-keys` | `UserData:DateTimeOriginal` → `quicktime-userdata` | Movie header `QuickTime:CreateDate` → `quicktime-unzoned` |
+
+- Dates with an explicit offset keep the recorded local date/time when naming.
+- QuickTime dates without a zone are preserved as wall time and reported as
+  `quicktime-unzoned`; host timezone conversion is not applied.
+- Missing, zero (`0000:00:00 00:00:00`), invalid and placeholder dates
+  (year 0, `1970-01-01 00:00:00`, `1904-01-01 00:00:00`) are excluded and the
+  next field is tried. Fractions of seconds are truncated by the default
+  template.
+- If every field is absent/invalid: `missing_date = "skip"` (default) skips the
+  file and counts it under `missing_date`; `missing_date = "mtime"` uses the
+  source modification time represented in UTC and reports `mtime-utc`.
+- Provider failures (missing ExifTool, unreadable file, malformed JSON, invalid
+  media) are operational per-item failures, not missing dates.
+
+## Duplicate detection, collisions and the SQLite cache
+
+A duplicate is any regular supported media file with identical content,
+regardless of its name, folder or metadata-derived target. Identity ignores
+source device paths and is not filename-based.
+
+- The index lives at `<DESTINATION>/.pixmov/index.sqlite3` (SQLite rollback
+  journal mode, `user_version = 1`) with one `media_files` table keyed by native
+  relative-path bytes and a composite `media_files_size_hash` index on
+  `(size_bytes, blake3)`. The reserved `.pixmov` directory is excluded from
+  media discovery.
+- Each invocation performs one recursive destination metadata scan. Unchanged
+  file signatures (device, inode, size, mtime, ctime) reuse cached digests;
+  changed signatures invalidate cached digests; newly seen files are inserted
+  with `NULL` digests; stale paths are removed only after a complete scan. An
+  incomplete destination scan aborts before any transfer; rollback keeps the
+  previous committed index state.
+- Duplicate lookup starts with a size-only probe. If no same-size destination
+  row exists, the source is not hashed until its copy streams to disk. If a
+  same-size row exists, the source is hashed once and cached matching digests
+  are checked first. On a digest miss, only previously uncached (`NULL`)
+  destination candidates of that size are hashed and cached; known different
+  digests are never rehashed. Hashing stops at the first valid match. New copies
+  are hashed while streaming and verified again from the staged file.
+- Default matching trusts equal size + full 256-bit BLAKE3 digest after
+  revalidating current file signatures, so warm duplicate lookups read zero
+  unchanged destination payload bytes. `--verify-duplicates` additionally
+  streams a byte-for-byte comparison of matching candidates and revalidates
+  both signatures after reading. Hash collisions are never reported as
+  duplicates in strict mode.
+- Dry runs use a read-only snapshot of cached rows copied into an in-memory
+  index plus virtual entries for files planned in this run. They never create
+  or modify `.pixmov`, the SQLite database, journals or sidecars. If the cache
+  cannot be read consistently (for example a pending journal), a temporary
+  in-memory index is built from the destination filesystem.
+- Collisions: when a desired filename is already occupied by different content
+  or any directory entry (including directories/symlinks, and case variants on
+  case-insensitive filesystems), the smallest available suffix `__2`, `__3`, …
+  is inserted immediately before the extension. Publication uses a hard link
+  and never replaces an existing entry; if a path becomes occupied mid-publish,
+  Pixmov checks whether the new occupant is itself a duplicate before retrying
+  with the next suffix.
+- `--rebuild-index` clears cached rows and reinserts them from destination
+  contents in one transaction; no media is removed. For a corrupt SQLite index,
+  a normal run fails with `INDEX_CORRUPT` and the retry hint; a real
+  `--rebuild-index` run moves the corrupt database (and journal, if present) to
+  a unique `.pixmov/index.sqlite3.corrupt.<timestamp>` backup and creates a
+  fresh index. Unknown/newer schema versions are refused and never modified,
+  even with `--rebuild-index`.
+
+Expected diagnostics available in verbose output and reports: destination paths
+inspected, cached digests reused, destination digests newly computed, source
+bytes read for preflight hashing, destination bytes read for duplicate hashing,
+strict comparison bytes, copy verification bytes, and timings for index refresh,
+duplicate detection, metadata extraction and transfer.
+
+## Safe transfers and locking
+
+- One writing invocation per destination root is coordinated with an advisory
+  lock at `<DESTINATION>/.pixmov/lock`. A second writer fails with
+  `DESTINATION_LOCKED` (exit 1). Dry runs take no lock. Locks release on process
+  termination. Unsafe `.pixmov` state (symlinks, non-directory entries,
+  unexpected files) is rejected.
+- Each unique file is copied into a uniquely named
+  `.pixmov-stage-*.tmp` file in its target directory using a bounded streaming
+  buffer, hashed with BLAKE3 while copying, checked against the source signature
+  before and after reads (and against any preflight digest), assigned the source
+  mtime, flushed and fsynced, then re-read to verify its digest and length.
+- Publication is `link(staged, target)` (atomic no-replace) followed by removing
+  the staged name and syncing the target directory. If hard-link publication is
+  unsupported the item fails safely. Handled failures and cancellation remove
+  the staged file; a forced kill may leave a clearly identifiable non-media
+  `.pixmov-stage-*.tmp` artifact that is never treated as completed media or
+  deleted ambiguously. A retry skips already published duplicates.
+- Generated target parents are created one component at a time; any existing
+  symlink or non-directory target parent is rejected as `UNSAFE_TARGET_PARENT`.
+  Source mutation during duplicate checking, metadata extraction or copying
+  fails the item with `SOURCE_CHANGED`; changed duplicate candidates fail or are
+  recomputed before acceptance.
+- File permissions, birthtime, ACLs, xattrs, hard-link topology and empty source
+  directories are outside the copy contract. No transcoding or metadata
+  rewriting occurs.
+
+## Reporting and log levels
+
+Terminal output is independent of the report level. `--verbose` prints one
+line per item plus summary and diagnostics; without it, only failures and the
+summary are printed. Error lines are always printed to stderr. The summary is
+printed even for partial failures and handled interruptions:
+
+```text
+Status: completed
+Scanned: 7  Transferred: 3  Would transfer: 0
+Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 17000  Bytes planned: 0
+Elapsed: 0.012s
+```
+
+| Counter | Meaning |
+| --- | --- |
+| `scanned` | Completed classifications of source non-directory entries, including skips and per-entry errors. |
+| `transferred` | New files fully published (real run only). |
+| `would_transfer` | New files scheduled (dry run only). |
+| `duplicates` | Supported files skipped for verified matching content. |
+| `unsupported` | Regular files with unlisted extensions. |
+| `missing_date` | Unique media skipped because no valid date was available. |
+| `special` | Symlinks and non-regular entries skipped. |
+| `failed` | Individual source entries whose processing failed. |
+| `run_errors` | Failures without an individual source entry (traversal, incomplete inventory, index, lock, report writing). |
+| `bytes_transferred` | Payload bytes of files fully published this run. |
+| `bytes_planned` | Payload bytes of files scheduled by a dry run. |
+
+`scanned = transferred + would_transfer + duplicates + unsupported +
+missing_date + special + failed`. `run_errors` is separate. Status is
+`completed`, `partial-error`, or `interrupted`; exit codes are `0`, `1`, `130`.
+
+Item lines (console in verbose mode and in reports):
+
+```text
+COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
+PLAN a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
+SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
+SKIP notes.txt [unsupported]
+SKIP unknown.png [missing-date]
+SKIP link [special]
+ERROR b/IMG_0002.jpg [METADATA_FAILED] <message>
+RUN ERROR [INDEX_CORRUPT] <message>
+```
+
+`PLAN` is the dry-run counterpart of `COPY`. Paths and messages escape
+backslashes, line breaks, tabs and control characters (`\n`, `\t`, `\xNN`);
+invalid UTF-8 bytes in paths are escaped byte-by-byte.
+
+`--log-file <PATH>` creates a new file (never overwrites) and streams report
+records as outcomes occur. The header records mode (`real`/`dry-run`), log
+level, start time and roots; the footer records end time, complete summary and
+index diagnostics regardless of filter. The report is filtered only by
+`log_level`/`--log-level`:
+
+| Level | Transfers / plans | Skips | File and run errors |
+| --- | --- | --- | --- |
+| `info` (default) | Yes | Yes | Yes |
+| `skipped` | No | Yes | No |
+| `error` | No | No | Yes |
+| `issues` | No | Yes | Yes |
+
+A log path must lie outside the source, point to a previously nonexistent file,
+and must not be inside the destination with a supported media extension or
+anywhere under the destination's reserved `.pixmov` directory. A real run
+creates missing log parent directories; a dry run requires the parent to exist
+and creates no directories. A report write failure stops processing and exits
+with status `1`; the partial report is not a completed log.
+
+## Tests, coverage and validation
+
+```sh
+source "$HOME/.cargo/env"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+
+# Unit-test-only coverage gate (production lines; excludes integration tests)
+cargo llvm-cov clean --workspace
+cargo llvm-cov --workspace --lib --bins --fail-under-lines 90
+cargo llvm-cov report --html
+```
+
+The coverage gate requires `cargo-llvm-cov` and matching LLVM tools
+(`rustup component add llvm-tools-preview`). Unit tests live inside the core/CLI
+modules and run deterministically without ExifTool. Integration tests under
+`crates/pixmov-cli/tests/` invoke the compiled binary and require ExifTool plus
+the synthetic fixtures under `probe/fixtures/` and `probe/section8/` (regenerate
+them with `python3 probe/generate_fixtures.py` and
+`python3 probe/generate_section8.py`; requires `ffmpeg`, macOS `sips` and
+`exiftool`).
+
+The large-collection benchmark (`python3 probe/benchmark.py`) builds a 100,000
+file nested destination, exercises cold/warm index reconciliation, digest cache
+population, warm default duplicate lookup (zero destination payload reads) and
+strict duplicate verification with a 64 MiB synthetic video, and writes
+evidence to `evidence/pm-01e/benchmark.txt`.
+
+## Troubleshooting
+
+- **`error [METADATA_UNAVAILABLE]` / exit 2** — ExifTool is missing from `PATH`.
+  Install it (`brew install exiftool`) and retry. `--help`/`--version` work
+  without ExifTool.
+- **`error [OVERLAPPING_ROOTS]` / exit 2** — source and destination are the
+  same directory or one is nested inside the other. Choose a destination outside
+  the source tree.
+- **`RUN ERROR [INDEX_CORRUPT]` / exit 1** — the destination index is unreadable.
+  Retry with `--rebuild-index` to back up the corrupt database and rebuild from
+  existing media. Media files are never removed.
+- **`RUN ERROR [INDEX_SCHEMA_UNSUPPORTED]`** — the index was written by a newer
+  incompatible Pixmov; it is left untouched. Use a compatible version or
+  restore a compatible index.
+- **`RUN ERROR [DESTINATION_LOCKED]`** — another Pixmov writer is using the same
+  destination. Wait for it to finish (or clear a stale process) and retry.
+- **`LOG_PARENT_MISSING` / `LOG_EXISTS` / `LOG_INSIDE_SOURCE` /
+  `LOG_RESERVED_PATH` / `LOG_MEDIA_EXTENSION`** — choose a new log file outside
+  the source, not under `DESTINATION/.pixmov`, and not a media extension inside
+  the destination; dry runs need the log parent directory to already exist.
+- **`ERROR ... [METADATA_FAILED]` / `[INVALID_MEDIA]`** — ExifTool could not read
+  the file or reported a type that disagrees with its extension. Check the file
+  is intact and uses a supported container; corrupt media is reported per item
+  while other files continue.
+- **`ERROR ... [SOURCE_CHANGED]` / `[CANDIDATE_CHANGED]`** — a source or
+  destination duplicate candidate changed while it was being read. Retry once
+  the file is stable.
+- **`ERROR ... [UNSAFE_TARGET_PARENT]`** — an existing folder along the generated
+  target path is a symlink or non-directory. Remove or replace it; Pixmov never
+  follows such parents during publication.
+- **Item reported `[missing-date]`** — no valid embedded capture date exists.
+  Use `missing_date = "mtime"` / `--missing-date mtime` for UTC mtime fallback,
+  or fix metadata in the source.
+- **Files skipped as `[duplicate]` unexpectedly** — duplicates are based on full
+  content, not names. Use `--dry-run --verbose` to see the existing path; only
+  files with different bytes are copied.
+
+## Scope and limitations
+
+- Copy-only: no source deletion, move mode, destination synchronization or
+  deletion.
+- Single sequential walker/transfer loop; no parallel hashing/copying.
+- macOS Apple Silicon / APFS validated. Case-insensitive collision behavior is
+  detected from the destination filesystem; other filesystems and cross-platform
+  packaging are not part of this release.
+- Bounded, explicitly listed formats and the ExifTool subprocess metadata
+  provider; no native metadata parser yet.
+- No perceptual/fuzzy deduplication, persistent source digest caching, sampled
+  fingerprints, sidecar grouping, Live Photo pairing or extra RAW formats.
+- One writer per destination (`DESTINATION/.pixmov/lock`). External changes
+  between runs are reconciled; concurrent external changes during a run and
+  concurrent ancestor/descendant destination runs are outside the supported
+  consistency model, though publication remains no-clobber.
+- File permissions, birthtime, ACLs, xattrs, hard-link topology and empty
+  directory mirroring are not preserved.
+- Pixierge application integration is intentionally out of scope for this
+  standalone tool.

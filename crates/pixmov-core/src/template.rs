@@ -29,8 +29,9 @@ pub enum TemplateError {
     ReservedPath,
 }
 
-const MONTH_NAMES: [&str; 12] =
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
@@ -39,7 +40,16 @@ enum Part {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Token { Year, Month, MonthAbbr, Day, Hour, Minute, Second, Ext }
+enum Token {
+    Year,
+    Month,
+    MonthAbbr,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Ext,
+}
 
 impl Token {
     fn render(self, date: &CaptureDate, ext_lower: &str) -> String {
@@ -81,11 +91,18 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Part>, TemplateError> {
                 let mut name = String::new();
                 let mut closed = false;
                 for c in chars.by_ref() {
-                    if c == '}' { closed = true; break; }
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
                     name.push(c);
                 }
-                if !closed { return Err(TemplateError::UnbalancedBraces); }
-                if !literal.is_empty() { parts.push(Part::Literal(std::mem::take(&mut literal))); }
+                if !closed {
+                    return Err(TemplateError::UnbalancedBraces);
+                }
+                if !literal.is_empty() {
+                    parts.push(Part::Literal(std::mem::take(&mut literal)));
+                }
                 parts.push(Part::Token(parse_token(&name)?));
             }
             '}' => return Err(TemplateError::UnbalancedBraces),
@@ -93,7 +110,9 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Part>, TemplateError> {
             c => literal.push(c),
         }
     }
-    if !literal.is_empty() { parts.push(Part::Literal(literal)); }
+    if !literal.is_empty() {
+        parts.push(Part::Literal(literal));
+    }
     Ok(parts)
 }
 
@@ -149,9 +168,15 @@ impl NameTemplate {
         } else {
             let mut segments = Vec::new();
             for segment in folder_pattern.split('/') {
-                if segment.is_empty() { return Err(TemplateError::EmptySegment); }
-                if segment == "." || segment == ".." { return Err(TemplateError::DotSegment); }
-                if segment.eq_ignore_ascii_case(".pixmov") { return Err(TemplateError::ReservedPath); }
+                if segment.is_empty() {
+                    return Err(TemplateError::EmptySegment);
+                }
+                if segment == "." || segment == ".." {
+                    return Err(TemplateError::DotSegment);
+                }
+                if segment.eq_ignore_ascii_case(".pixmov") {
+                    return Err(TemplateError::ReservedPath);
+                }
                 segments.push(parse_pattern(segment)?);
             }
             segments
@@ -172,25 +197,37 @@ impl NameTemplate {
     }
 
     /// Raw folder pattern; an empty string means the destination root.
-    pub fn folder_pattern(&self) -> &str { &self.folder_pattern }
+    pub fn folder_pattern(&self) -> &str {
+        &self.folder_pattern
+    }
 
     /// Raw file pattern; it always ends in `.{ext}`.
-    pub fn file_pattern(&self) -> &str { &self.file_pattern }
+    pub fn file_pattern(&self) -> &str {
+        &self.file_pattern
+    }
 
     /// Render a relative path (folder segments then filename) for `date`.
     pub fn render(&self, date: &CaptureDate, ext: &str) -> Result<PathBuf, TemplateError> {
         let ext_lower = ext.to_ascii_lowercase();
-        let segments: Vec<String> = self.folder.iter().map(|p| render_parts(p, date, &ext_lower)).collect();
+        let segments: Vec<String> = self
+            .folder
+            .iter()
+            .map(|p| render_parts(p, date, &ext_lower))
+            .collect();
         let filename = render_parts(&self.file, date, &ext_lower);
         validate_rendered(&filename, true)?;
-        segments.iter().try_for_each(|s| validate_rendered(s, false))?;
-        if segments.first().is_some_and(|s| s.eq_ignore_ascii_case(".pixmov")) {
+        segments
+            .iter()
+            .try_for_each(|s| validate_rendered(s, false))?;
+        if segments
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".pixmov"))
+        {
             return Err(TemplateError::ReservedPath);
         }
         // Joined bytes: component bytes plus one separator per folder segment.
-        let total = segments.iter().map(String::len).sum::<usize>()
-            + segments.len()
-            + filename.len();
+        let total =
+            segments.iter().map(String::len).sum::<usize>() + segments.len() + filename.len();
         if total > 1024 {
             return Err(TemplateError::TargetPathTooLong);
         }
@@ -219,7 +256,8 @@ mod tests_validate {
 
     #[test]
     fn new_accepts_valid_patterns() {
-        let t = NameTemplate::new("{YYYY}/{MM}_{MMM}", "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}").unwrap();
+        let t = NameTemplate::new("{YYYY}/{MM}_{MMM}", "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}")
+            .unwrap();
         assert_eq!(t.folder_pattern(), "{YYYY}/{MM}_{MMM}");
         assert_eq!(t.file_pattern(), "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}");
     }
@@ -245,13 +283,34 @@ mod tests_validate {
         assert_eq!(folder_err("a/").unwrap_err(), TemplateError::EmptySegment);
         assert_eq!(folder_err("a/./b").unwrap_err(), TemplateError::DotSegment);
         assert_eq!(folder_err("..").unwrap_err(), TemplateError::DotSegment);
-        assert_eq!(folder_err(".pixmov").unwrap_err(), TemplateError::ReservedPath);
-        assert_eq!(folder_err(".PIXMOV").unwrap_err(), TemplateError::ReservedPath);
-        assert_eq!(folder_err("{FOO}").unwrap_err(), TemplateError::UnknownToken("FOO".into()));
-        assert_eq!(folder_err("{}").unwrap_err(), TemplateError::UnknownToken("".into()));
-        assert_eq!(folder_err("{YYYY").unwrap_err(), TemplateError::UnbalancedBraces);
-        assert_eq!(folder_err("a}Y").unwrap_err(), TemplateError::UnbalancedBraces);
-        assert_eq!(folder_err("a\u{1}b").unwrap_err(), TemplateError::InvalidCharacter);
+        assert_eq!(
+            folder_err(".pixmov").unwrap_err(),
+            TemplateError::ReservedPath
+        );
+        assert_eq!(
+            folder_err(".PIXMOV").unwrap_err(),
+            TemplateError::ReservedPath
+        );
+        assert_eq!(
+            folder_err("{FOO}").unwrap_err(),
+            TemplateError::UnknownToken("FOO".into())
+        );
+        assert_eq!(
+            folder_err("{}").unwrap_err(),
+            TemplateError::UnknownToken("".into())
+        );
+        assert_eq!(
+            folder_err("{YYYY").unwrap_err(),
+            TemplateError::UnbalancedBraces
+        );
+        assert_eq!(
+            folder_err("a}Y").unwrap_err(),
+            TemplateError::UnbalancedBraces
+        );
+        assert_eq!(
+            folder_err("a\u{1}b").unwrap_err(),
+            TemplateError::InvalidCharacter
+        );
     }
 
     #[test]
@@ -261,7 +320,10 @@ mod tests_validate {
         assert_eq!(bad("a\\b.{ext}"), TemplateError::FilenameSeparator);
         assert_eq!(bad("name.jpg"), TemplateError::MissingExtSuffix);
         assert_eq!(bad("{YYYY}.{ext"), TemplateError::UnbalancedBraces);
-        assert_eq!(bad("{BAD}.{ext}"), TemplateError::UnknownToken("BAD".into()));
+        assert_eq!(
+            bad("{BAD}.{ext}"),
+            TemplateError::UnknownToken("BAD".into())
+        );
         assert_eq!(bad("x\u{7f}.{ext}"), TemplateError::InvalidCharacter);
     }
 
@@ -281,7 +343,10 @@ mod tests_render {
 
     fn date(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> CaptureDate {
         CaptureDate {
-            datetime: chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, mi, s).unwrap(),
+            datetime: chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, mi, s)
+                .unwrap(),
             offset: None,
             provenance: crate::metadata::DateProvenance::ExifOriginal,
         }
@@ -294,7 +359,10 @@ mod tests_render {
     fn default_patterns_render_with_lowercased_ext() {
         let t = NameTemplate::new(DEFAULT_FOLDER, DEFAULT_FILE).unwrap();
         let got = t.render(&date(2012, 9, 9, 7, 36, 11), "JPG").unwrap();
-        assert_eq!(got, PathBuf::from("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg"));
+        assert_eq!(
+            got,
+            PathBuf::from("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg")
+        );
     }
 
     #[test]
@@ -313,10 +381,14 @@ mod tests_render {
 
     #[test]
     fn month_abbreviations() {
-        let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let names = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
         let t = NameTemplate::new("", "{MMM}.{ext}").unwrap();
         for (i, name) in names.iter().enumerate() {
-            let got = t.render(&date(2012, i as u32 + 1, 9, 0, 0, 0), "txt").unwrap();
+            let got = t
+                .render(&date(2012, i as u32 + 1, 9, 0, 0, 0), "txt")
+                .unwrap();
             assert_eq!(got, PathBuf::from(format!("{}.txt", name)));
         }
     }
@@ -325,29 +397,54 @@ mod tests_render {
     fn leap_day_renders() {
         let t = NameTemplate::new(DEFAULT_FOLDER, DEFAULT_FILE).unwrap();
         let got = t.render(&date(2016, 2, 29, 23, 59, 59), "dng").unwrap();
-        assert!(got.to_string_lossy().contains("2016/02_Feb/2016-02-29/2016-02-29 23.59.59.dng"));
+        assert!(got
+            .to_string_lossy()
+            .contains("2016/02_Feb/2016-02-29/2016-02-29 23.59.59.dng"));
     }
 
     #[test]
     fn reserved_paths() {
-        assert_eq!(NameTemplate::new(".pixmov", "{YYYY}.{ext}").unwrap_err(), TemplateError::ReservedPath);
+        assert_eq!(
+            NameTemplate::new(".pixmov", "{YYYY}.{ext}").unwrap_err(),
+            TemplateError::ReservedPath
+        );
         let t = NameTemplate::new(".{ext}", "{YYYY}.{ext}").unwrap();
-        assert_eq!(t.render(&date(2012, 9, 9, 7, 36, 11), "pixmov").unwrap_err(), TemplateError::ReservedPath);
+        assert_eq!(
+            t.render(&date(2012, 9, 9, 7, 36, 11), "pixmov")
+                .unwrap_err(),
+            TemplateError::ReservedPath
+        );
         let t = NameTemplate::new("", "{YYYY}.{ext}").unwrap();
-        assert_eq!(t.render(&date(2012, 9, 9, 7, 36, 11), "pixmov").unwrap(), PathBuf::from("2012.pixmov"));
+        assert_eq!(
+            t.render(&date(2012, 9, 9, 7, 36, 11), "pixmov").unwrap(),
+            PathBuf::from("2012.pixmov")
+        );
     }
 
     #[test]
     fn too_long_paths_rejected() {
         // 256-char folder segment: new() accepts it, render() rejects the component.
         let t = NameTemplate::new(&"a".repeat(256), "{YYYY}.{ext}").unwrap();
-        assert_eq!(t.render(&date(2012, 9, 9, 7, 36, 11), "jpg").unwrap_err(), TemplateError::TargetPathTooLong);
+        assert_eq!(
+            t.render(&date(2012, 9, 9, 7, 36, 11), "jpg").unwrap_err(),
+            TemplateError::TargetPathTooLong
+        );
         // 200 'x' literal plus a 60-char extension pushes the filename past 255 bytes.
         let t = NameTemplate::new("", &format!("{}.{{ext}}", "x".repeat(200))).unwrap();
-        assert_eq!(t.render(&date(2012, 9, 9, 7, 36, 11), &"t".repeat(60)).unwrap_err(), TemplateError::TargetPathTooLong);
+        assert_eq!(
+            t.render(&date(2012, 9, 9, 7, 36, 11), &"t".repeat(60))
+                .unwrap_err(),
+            TemplateError::TargetPathTooLong
+        );
         // Eleven 100-char segments total more than 1024 bytes joined.
-        let folder = (0..11).map(|_| "b".repeat(100)).collect::<Vec<_>>().join("/");
+        let folder = (0..11)
+            .map(|_| "b".repeat(100))
+            .collect::<Vec<_>>()
+            .join("/");
         let t = NameTemplate::new(&folder, "{YYYY}.{ext}").unwrap();
-        assert_eq!(t.render(&date(2012, 9, 9, 7, 36, 11), "txt").unwrap_err(), TemplateError::TargetPathTooLong);
+        assert_eq!(
+            t.render(&date(2012, 9, 9, 7, 36, 11), "txt").unwrap_err(),
+            TemplateError::TargetPathTooLong
+        );
     }
 }

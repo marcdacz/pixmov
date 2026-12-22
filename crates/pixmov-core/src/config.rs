@@ -215,8 +215,7 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
 
 /// Load and parse the configuration file at `path`.
 pub fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
-    let text =
-        fs::read_to_string(path).map_err(|err| ConfigError::Read(err.to_string()))?;
+    let text = fs::read_to_string(path).map_err(|err| ConfigError::Read(err.to_string()))?;
     parse_config_str(&text)
 }
 
@@ -237,7 +236,10 @@ pub fn resolve_settings(
         return Err(ConfigError::ConflictingTemplateOptions);
     }
 
-    let base = overrides.template.as_deref().unwrap_or(config.template.as_str());
+    let base = overrides
+        .template
+        .as_deref()
+        .unwrap_or(config.template.as_str());
     let (mut folder, mut file) = split_template(base);
 
     if let Some(folder_format) = overrides.folder_format.as_deref() {
@@ -263,10 +265,7 @@ pub fn resolve_settings(
 /// A template without `/` yields `("", template)`.
 pub fn split_template(template: &str) -> (String, String) {
     match template.rfind('/') {
-        Some(idx) => (
-            template[..idx].to_string(),
-            template[idx + 1..].to_string(),
-        ),
+        Some(idx) => (template[..idx].to_string(), template[idx + 1..].to_string()),
         None => (String::new(), template.to_string()),
     }
 }
@@ -440,7 +439,10 @@ log_level = \"issues\"
             parse_config_str("# nothing here\n").unwrap(),
             ConfigFile::default()
         );
-        assert_eq!(parse_config_str("\n\n   \n").unwrap(), ConfigFile::default());
+        assert_eq!(
+            parse_config_str("\n\n   \n").unwrap(),
+            ConfigFile::default()
+        );
     }
 
     #[test]
@@ -488,7 +490,12 @@ template = \"x.ext\" # trailing comment
 
     #[test]
     fn parse_config_invalid_syntax() {
-        for bad in ["this is not toml", "template = ", "[unclosed", "template = \"unterminated"] {
+        for bad in [
+            "this is not toml",
+            "template = ",
+            "[unclosed",
+            "template = \"unterminated",
+        ] {
             assert!(
                 matches!(parse_config_str(bad), Err(ConfigError::Syntax(_))),
                 "input: {bad:?}"
@@ -531,7 +538,9 @@ template = \"x.ext\" # trailing comment
 
         let err = load_config_file(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Read(_)));
-        assert!(err.to_string().starts_with("Could not read configuration file:"));
+        assert!(err
+            .to_string()
+            .starts_with("Could not read configuration file:"));
     }
 
     #[test]
@@ -550,10 +559,7 @@ template = \"x.ext\" # trailing comment
     fn resolve_defaults() {
         let settings =
             resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
-        assert_eq!(
-            settings.folder_format,
-            "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}"
-        );
+        assert_eq!(settings.folder_format, "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}");
         assert_eq!(
             settings.file_format,
             "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
@@ -601,10 +607,7 @@ template = \"x.ext\" # trailing comment
         };
 
         let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
-        assert_eq!(
-            settings.folder_format,
-            "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}"
-        );
+        assert_eq!(settings.folder_format, "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}");
         assert_eq!(settings.file_format, "out.ext");
     }
 

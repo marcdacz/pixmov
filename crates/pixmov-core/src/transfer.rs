@@ -133,11 +133,7 @@ impl NameReservations {
     /// (checked with [`fs::symlink_metadata`], so directories and symlinks
     /// count as occupied). Returns the chosen relative path and records it
     /// as reserved.
-    pub fn reserve_target(
-        &mut self,
-        dest_root: &Path,
-        wanted: &Path,
-    ) -> std::io::Result<PathBuf> {
+    pub fn reserve_target(&mut self, dest_root: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
         for n in 1..=u32::MAX {
             let candidate = if n == 1 {
                 wanted.to_path_buf()
@@ -202,10 +198,7 @@ pub fn validate_relative_target(relative: &Path) -> Result<(), TransferError> {
 /// Returns the deepest existing-or-created parent directory. Uses
 /// [`fs::symlink_metadata`] per component so a symlinked intermediate
 /// directory is rejected instead of followed.
-pub fn prepare_target_parent(
-    dest_root: &Path,
-    relative: &Path,
-) -> Result<PathBuf, TransferError> {
+pub fn prepare_target_parent(dest_root: &Path, relative: &Path) -> Result<PathBuf, TransferError> {
     validate_relative_target(relative)?;
     let mut cur = dest_root.to_path_buf();
     if let Some(parent) = relative.parent() {
@@ -318,9 +311,9 @@ pub fn verify_staged_file(
 pub fn publish_no_clobber(stage_path: &Path, target_path: &Path) -> Result<(), TransferError> {
     match fs::hard_link(stage_path, target_path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            Err(TransferError::TargetExists(target_path.display().to_string()))
-        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(TransferError::TargetExists(
+            target_path.display().to_string(),
+        )),
         Err(e) if matches!(e.raw_os_error(), Some(1) | Some(45) | Some(95)) => {
             Err(TransferError::PublishUnsupported(e.to_string()))
         }
@@ -414,9 +407,18 @@ mod tests_names {
 
     #[test]
     fn collision_suffixes() {
-        assert_eq!(with_collision_suffix(Path::new("2012/09/name.jpg"), 2), Path::new("2012/09/name__2.jpg"));
-        assert_eq!(with_collision_suffix(Path::new("folder/a.tar.gz"), 3), Path::new("folder/a.tar__3.gz"));
-        assert_eq!(with_collision_suffix(Path::new("noext"), 2), Path::new("noext__2"));
+        assert_eq!(
+            with_collision_suffix(Path::new("2012/09/name.jpg"), 2),
+            Path::new("2012/09/name__2.jpg")
+        );
+        assert_eq!(
+            with_collision_suffix(Path::new("folder/a.tar.gz"), 3),
+            Path::new("folder/a.tar__3.gz")
+        );
+        assert_eq!(
+            with_collision_suffix(Path::new("noext"), 2),
+            Path::new("noext__2")
+        );
     }
 
     #[test]
@@ -426,10 +428,21 @@ mod tests_names {
         fs::write(dest.join("a.jpg"), b"x").unwrap();
         let entries = vec![DestinationEntry {
             relative_path: "a.jpg".into(),
-            signature: FileSignature { size_bytes: 1, device_id: 1, file_id: 2, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0 },
+            signature: FileSignature {
+                size_bytes: 1,
+                device_id: 1,
+                file_id: 2,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                ctime_sec: 0,
+                ctime_nsec: 0,
+            },
         }];
         assert!(detect_case_insensitive(dest, &entries));
-        assert_eq!(detect_case_insensitive(dest, &[]), cfg!(target_os = "macos"));
+        assert_eq!(
+            detect_case_insensitive(dest, &[]),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
@@ -443,22 +456,52 @@ mod tests_names {
         symlink(dest.join("a.jpg"), dest.join("link.jpg")).unwrap();
 
         let mut r = NameReservations::new(true);
-        assert_eq!(r.reserve_target(dest, Path::new("a.jpg")).unwrap(), Path::new("a__2.jpg"));
-        assert_eq!(r.reserve_target(dest, Path::new("a.jpg")).unwrap(), Path::new("a__3.jpg"));
-        assert_eq!(r.reserve_target(dest, Path::new("b.jpg")).unwrap(), Path::new("b__3.jpg"));
-        assert_eq!(r.reserve_target(dest, Path::new("link.jpg")).unwrap(), Path::new("link__2.jpg"));
-        assert_eq!(r.reserve_target(dest, Path::new("C.jpg")).unwrap(), Path::new("C.jpg"));
-        assert_eq!(r.reserve_target(dest, Path::new("c.jpg")).unwrap(), Path::new("c__2.jpg"));
+        assert_eq!(
+            r.reserve_target(dest, Path::new("a.jpg")).unwrap(),
+            Path::new("a__2.jpg")
+        );
+        assert_eq!(
+            r.reserve_target(dest, Path::new("a.jpg")).unwrap(),
+            Path::new("a__3.jpg")
+        );
+        assert_eq!(
+            r.reserve_target(dest, Path::new("b.jpg")).unwrap(),
+            Path::new("b__3.jpg")
+        );
+        assert_eq!(
+            r.reserve_target(dest, Path::new("link.jpg")).unwrap(),
+            Path::new("link__2.jpg")
+        );
+        assert_eq!(
+            r.reserve_target(dest, Path::new("C.jpg")).unwrap(),
+            Path::new("C.jpg")
+        );
+        assert_eq!(
+            r.reserve_target(dest, Path::new("c.jpg")).unwrap(),
+            Path::new("c__2.jpg")
+        );
 
         let mut r2 = NameReservations::new(false);
-        assert_eq!(r2.reserve_target(dest, Path::new("C.jpg")).unwrap(), Path::new("C.jpg"));
-        assert_eq!(r2.reserve_target(dest, Path::new("c.jpg")).unwrap(), Path::new("c.jpg"));
+        assert_eq!(
+            r2.reserve_target(dest, Path::new("C.jpg")).unwrap(),
+            Path::new("C.jpg")
+        );
+        assert_eq!(
+            r2.reserve_target(dest, Path::new("c.jpg")).unwrap(),
+            Path::new("c.jpg")
+        );
     }
 
     #[test]
     fn relative_target_validation() {
         assert!(validate_relative_target(Path::new("2012/09/a.jpg")).is_ok());
-        for bad in ["", "../x.jpg", "/abs/x.jpg", ".pixmov/x.jpg", ".PIXMOV/x.jpg"] {
+        for bad in [
+            "",
+            "../x.jpg",
+            "/abs/x.jpg",
+            ".pixmov/x.jpg",
+            ".PIXMOV/x.jpg",
+        ] {
             assert!(matches!(
                 validate_relative_target(Path::new(bad)),
                 Err(TransferError::UnsafeTargetParent(_))
@@ -504,9 +547,17 @@ mod tests_primitives {
     use super::*;
     use std::io::ErrorKind;
 
-    struct ChunkReader { data: Vec<u8>, pos: usize, interrupted: bool }
-    struct ShortWriter { out: Vec<u8> }
-    struct FailingWriter { written: usize }
+    struct ChunkReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupted: bool,
+    }
+    struct ShortWriter {
+        out: Vec<u8>,
+    }
+    struct FailingWriter {
+        written: usize,
+    }
     struct FailingReader;
 
     impl Read for ChunkReader {
@@ -531,7 +582,9 @@ mod tests_primitives {
             self.out.extend_from_slice(&buf[..n]);
             Ok(n)
         }
-        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     impl Write for FailingWriter {
@@ -543,7 +596,9 @@ mod tests_primitives {
             self.written += n;
             Ok(n)
         }
-        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     impl Read for FailingReader {
@@ -555,14 +610,22 @@ mod tests_primitives {
     #[test]
     fn copy_writer_handles_short_reads_interrupt_and_short_writes() {
         let data = b"abcdefghijklmnopqrstuvwxyz";
-        let mut reader = ChunkReader { data: data.to_vec(), pos: 0, interrupted: false };
+        let mut reader = ChunkReader {
+            data: data.to_vec(),
+            pos: 0,
+            interrupted: false,
+        };
         let mut writer = ShortWriter { out: Vec::new() };
         let (digest, size) = copy_source_to_writer(&mut reader, &mut writer).unwrap();
         assert_eq!(size, 26);
         assert_eq!(digest, *blake3::hash(data).as_bytes());
         assert_eq!(writer.out, data);
 
-        let mut reader2 = ChunkReader { data: data.to_vec(), pos: 0, interrupted: false };
+        let mut reader2 = ChunkReader {
+            data: data.to_vec(),
+            pos: 0,
+            interrupted: false,
+        };
         let mut fw = FailingWriter { written: 0 };
         assert!(copy_source_to_writer(&mut reader2, &mut fw).is_err());
 
@@ -627,11 +690,22 @@ mod tests_pipeline {
     use tempfile::tempdir;
 
     fn dummy_sig() -> FileSignature {
-        FileSignature { size_bytes: 1, device_id: 1, file_id: 2, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0 }
+        FileSignature {
+            size_bytes: 1,
+            device_id: 1,
+            file_id: 2,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        }
     }
 
     fn dir_names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         names
     }
@@ -641,7 +715,8 @@ mod tests_pipeline {
         let tmp = tempdir().unwrap();
         let src_dir = tmp.path().join("src");
         let dest = tmp.path().join("dest");
-        fs::create_dir(&src_dir).unwrap(); fs::create_dir(&dest).unwrap();
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dest).unwrap();
         let src = src_dir.join("pic.jpg");
         fs::write(&src, b"hello world").unwrap();
         let sig = signature_of_regular_file(&src).unwrap();
@@ -650,9 +725,18 @@ mod tests_pipeline {
         let target = parent.join("pic.jpg");
         let mut diag = IndexDiagnostics::default();
         let result = copy_file_verified(&src, &parent, &target, &sig, Some(&d), &mut diag).unwrap();
-        assert_eq!(result, CopyResult { digest: d, size_bytes: 11 });
+        assert_eq!(
+            result,
+            CopyResult {
+                digest: d,
+                size_bytes: 11
+            }
+        );
         assert_eq!(fs::read(&target).unwrap(), b"hello world");
-        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), sig.modified_system_time().unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().modified().unwrap(),
+            sig.modified_system_time().unwrap()
+        );
         assert_eq!(dir_names(&parent), vec!["pic.jpg".to_string()]);
         assert_eq!(diag.copy_verify_bytes_read, 11);
         assert_eq!(fs::read(&src).unwrap(), b"hello world");
@@ -661,13 +745,16 @@ mod tests_pipeline {
     #[test]
     fn preflight_digest_mismatch_fails_and_cleans_stage() {
         let tmp = tempdir().unwrap();
-        let src = tmp.path().join("src.bin"); let dest = tmp.path().join("dest");
-        fs::write(&src, b"hello").unwrap(); fs::create_dir(&dest).unwrap();
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("dest");
+        fs::write(&src, b"hello").unwrap();
+        fs::create_dir(&dest).unwrap();
         let sig = signature_of_regular_file(&src).unwrap();
         let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
         let target = parent.join("x.bin");
         let mut diag = IndexDiagnostics::default();
-        let e = copy_file_verified(&src, &parent, &target, &sig, Some(&[0u8; 32]), &mut diag).unwrap_err();
+        let e = copy_file_verified(&src, &parent, &target, &sig, Some(&[0u8; 32]), &mut diag)
+            .unwrap_err();
         assert!(matches!(e, TransferError::SourceChanged(_)));
         assert!(!target.exists());
         assert!(dir_names(&parent).is_empty());
@@ -677,7 +764,8 @@ mod tests_pipeline {
     #[test]
     fn existing_target_not_overwritten_and_stage_cleaned() {
         let tmp = tempdir().unwrap();
-        let src = tmp.path().join("src.bin"); let dest = tmp.path().join("dest");
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("dest");
         fs::write(&src, b"newdata").unwrap();
         fs::create_dir(&dest).unwrap();
         let sig = signature_of_regular_file(&src).unwrap();
@@ -695,7 +783,8 @@ mod tests_pipeline {
     #[test]
     fn changed_source_before_copy_fails() {
         let tmp = tempdir().unwrap();
-        let src = tmp.path().join("src.bin"); let dest = tmp.path().join("dest");
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("dest");
         fs::write(&src, b"aaaa").unwrap();
         fs::create_dir(&dest).unwrap();
         let sig = signature_of_regular_file(&src).unwrap();
@@ -717,7 +806,15 @@ mod tests_pipeline {
         let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
         let target = parent.join("x.bin");
         let mut diag = IndexDiagnostics::default();
-        let e = copy_file_verified(&tmp.path().join("missing.bin"), &parent, &target, &dummy_sig(), None, &mut diag).unwrap_err();
+        let e = copy_file_verified(
+            &tmp.path().join("missing.bin"),
+            &parent,
+            &target,
+            &dummy_sig(),
+            None,
+            &mut diag,
+        )
+        .unwrap_err();
         assert!(matches!(e, TransferError::Io(_)));
     }
 }

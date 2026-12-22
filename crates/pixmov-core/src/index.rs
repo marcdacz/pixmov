@@ -22,11 +22,15 @@ pub const SCHEMA_VERSION: i64 = 1;
 pub enum IndexError {
     #[error("Could not read destination fingerprint index.\nRetry with --rebuild-index to reconstruct it from existing media.")]
     Corrupt,
-    #[error("Destination fingerprint index uses unsupported schema version {0}. Refusing to modify it.")]
+    #[error(
+        "Destination fingerprint index uses unsupported schema version {0}. Refusing to modify it."
+    )]
     UnsupportedSchema(i64),
     #[error("Destination fingerprint index is busy or locked by another process.")]
     Busy,
-    #[error("Another pixmov process is writing to this destination. Wait for it to finish and retry.")]
+    #[error(
+        "Another pixmov process is writing to this destination. Wait for it to finish and retry."
+    )]
     Locked,
     #[error("Unsafe reserved state directory entry: {0}")]
     UnsafeState(String),
@@ -56,9 +60,8 @@ impl IndexError {
             Some(rusqlite::ErrorCode::DatabaseBusy) | Some(rusqlite::ErrorCode::DatabaseLocked) => {
                 IndexError::Busy
             }
-            Some(rusqlite::ErrorCode::DatabaseCorrupt) | Some(rusqlite::ErrorCode::NotADatabase) => {
-                IndexError::Corrupt
-            }
+            Some(rusqlite::ErrorCode::DatabaseCorrupt)
+            | Some(rusqlite::ErrorCode::NotADatabase) => IndexError::Corrupt,
             _ => IndexError::Sqlite(err.to_string()),
         }
     }
@@ -128,7 +131,9 @@ pub fn validate_state_dir(dest: &Path) -> Result<(), IndexError> {
         let entry = entry.map_err(io_error)?;
         let file_type = entry.file_type().map_err(io_error)?;
         if file_type.is_symlink() || !file_type.is_file() {
-            return Err(IndexError::UnsafeState(entry.file_name().to_string_lossy().into_owned()));
+            return Err(IndexError::UnsafeState(
+                entry.file_name().to_string_lossy().into_owned(),
+            ));
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let allowed = name == LOCK_FILE_NAME
@@ -355,8 +360,11 @@ impl Index {
 
 /// Create the schema in an empty connection and stamp `user_version`.
 fn init_schema(conn: &Connection) -> Result<(), IndexError> {
-    let tx = conn.unchecked_transaction().map_err(IndexError::map_sqlite)?;
-    tx.execute_batch(CREATE_SCHEMA_SQL).map_err(IndexError::map_sqlite)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(IndexError::map_sqlite)?;
+    tx.execute_batch(CREATE_SCHEMA_SQL)
+        .map_err(IndexError::map_sqlite)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(IndexError::map_sqlite)?;
     tx.commit().map_err(IndexError::map_sqlite)?;
@@ -374,7 +382,9 @@ fn inspect_schema(conn: &Connection) -> Result<bool, IndexError> {
     }
     if version == 0 {
         let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )
             .map_err(IndexError::map_sqlite)?;
         let names = stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -415,7 +425,10 @@ fn inspect_schema(conn: &Connection) -> Result<bool, IndexError> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(IndexError::map_sqlite)?;
     if columns.len() != V1_COLUMNS.len()
-        || columns.iter().zip(V1_COLUMNS).any(|(got, want)| got != want)
+        || columns
+            .iter()
+            .zip(V1_COLUMNS)
+            .any(|(got, want)| got != want)
     {
         Err(IndexError::Corrupt)
     } else {
@@ -548,8 +561,17 @@ fn copy_index_rows(src: &Connection) -> Result<Index, IndexError> {
             )
             .map_err(IndexError::map_sqlite)?;
         for row in rows {
-            let (path_bytes, size, device, file, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3) =
-                row.map_err(IndexError::map_sqlite)?;
+            let (
+                path_bytes,
+                size,
+                device,
+                file,
+                mtime_sec,
+                mtime_nsec,
+                ctime_sec,
+                ctime_nsec,
+                blake3,
+            ) = row.map_err(IndexError::map_sqlite)?;
             let Ok(device_id) = device.parse::<u64>() else {
                 continue;
             };
@@ -606,7 +628,8 @@ impl Index {
         let mut stats = RefreshStats::default();
         let tx = self.conn.transaction().map_err(IndexError::map_sqlite)?;
         if clear_first {
-            tx.execute("DELETE FROM media_files", []).map_err(IndexError::map_sqlite)?;
+            tx.execute("DELETE FROM media_files", [])
+                .map_err(IndexError::map_sqlite)?;
         }
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS seen_paths (relative_path BLOB PRIMARY KEY); \
@@ -645,22 +668,21 @@ impl Index {
                     .execute(params![&blob[..]])
                     .map_err(IndexError::map_sqlite)?;
                 let sig = &entry.signature;
-                let existing: Option<ExistingRowTuple> =
-                    select_existing
-                        .query_row(params![&blob[..]], |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                                row.get(6)?,
-                                row.get(7)?,
-                            ))
-                        })
-                        .optional()
-                        .map_err(IndexError::map_sqlite)?;
+                let existing: Option<ExistingRowTuple> = select_existing
+                    .query_row(params![&blob[..]], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(IndexError::map_sqlite)?;
                 match existing {
                     None => {
                         insert_new
@@ -677,7 +699,16 @@ impl Index {
                             .map_err(IndexError::map_sqlite)?;
                         stats.inserted += 1;
                     }
-                    Some((device_id, file_id, size_bytes, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3)) => {
+                    Some((
+                        device_id,
+                        file_id,
+                        size_bytes,
+                        mtime_sec,
+                        mtime_nsec,
+                        ctime_sec,
+                        ctime_nsec,
+                        blake3,
+                    )) => {
                         let same = device_id == sig.device_id.to_string()
                             && file_id == sig.file_id.to_string()
                             && size_bytes == sig.size_bytes as i64
@@ -746,17 +777,33 @@ INSERT INTO media_files (relative_path, size_bytes, device_id, file_id, mtime_se
  ctime_nsec = excluded.ctime_nsec, blake3 = excluded.blake3";
 
 /// Column layout of a `media_files` row fetched from the index.
-type IndexRowTuple = (Vec<u8>, i64, String, String, i64, i64, i64, i64, Option<Vec<u8>>);
+type IndexRowTuple = (
+    Vec<u8>,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+);
 
 /// Convert a fetched row tuple into an [`IndexRow`]. Negative sizes,
 /// non-canonical identifiers, or a wrong-length digest mean corruption.
 fn index_row_from_tuple(row: IndexRowTuple) -> Result<IndexRow, IndexError> {
     let (path, size, device, file, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3) = row;
     let size = u64::try_from(size).map_err(|_| IndexError::Corrupt)?;
-    let Ok(device_id) = device.parse::<u64>() else { return Err(IndexError::Corrupt) };
-    let Ok(file_id) = file.parse::<u64>() else { return Err(IndexError::Corrupt) };
+    let Ok(device_id) = device.parse::<u64>() else {
+        return Err(IndexError::Corrupt);
+    };
+    let Ok(file_id) = file.parse::<u64>() else {
+        return Err(IndexError::Corrupt);
+    };
     let digest = match blake3 {
-        Some(bytes) => Some(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| IndexError::Corrupt)?),
+        Some(bytes) => {
+            Some(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| IndexError::Corrupt)?)
+        }
         None => None,
     };
     Ok(IndexRow {
@@ -796,7 +843,9 @@ impl Index {
 
     /// Whether any indexed file has exactly `size_bytes` bytes.
     pub fn has_size(&self, size_bytes: u64) -> Result<bool, IndexError> {
-        let Ok(size) = i64::try_from(size_bytes) else { return Ok(false) };
+        let Ok(size) = i64::try_from(size_bytes) else {
+            return Ok(false);
+        };
         let found: Option<i64> = self
             .conn
             .query_row(
@@ -816,14 +865,21 @@ impl Index {
         size_bytes: u64,
         digest: &[u8; 32],
     ) -> Result<Vec<PathBuf>, IndexError> {
-        let Ok(size) = i64::try_from(size_bytes) else { return Ok(Vec::new()) };
-        self.sorted_paths_where("size_bytes = ?1 AND blake3 = ?2", params![size, &digest[..]])
+        let Ok(size) = i64::try_from(size_bytes) else {
+            return Ok(Vec::new());
+        };
+        self.sorted_paths_where(
+            "size_bytes = ?1 AND blake3 = ?2",
+            params![size, &digest[..]],
+        )
     }
 
     /// Indexed paths whose size matches `size_bytes` but which have no cached
     /// digest yet, sorted by native path bytes.
     pub fn paths_uncached_for_size(&self, size_bytes: u64) -> Result<Vec<PathBuf>, IndexError> {
-        let Ok(size) = i64::try_from(size_bytes) else { return Ok(Vec::new()) };
+        let Ok(size) = i64::try_from(size_bytes) else {
+            return Ok(Vec::new());
+        };
         self.sorted_paths_where("size_bytes = ?1 AND blake3 IS NULL", params![size])
     }
 
@@ -838,8 +894,15 @@ impl Index {
                 params![&blob[..]],
                 |row| {
                     Ok((
-                        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
-                        row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
                     ))
                 },
             )
@@ -864,16 +927,24 @@ impl Index {
                          mtime_sec = ?4, mtime_nsec = ?5, ctime_sec = ?6, ctime_nsec = ?7, \
                          blake3 = NULL WHERE relative_path = ?8",
                         params![
-                            sig.size_bytes as i64, sig.device_id.to_string(),
-                            sig.file_id.to_string(), sig.mtime_sec, sig.mtime_nsec,
-                            sig.ctime_sec, sig.ctime_nsec, &blob[..],
+                            sig.size_bytes as i64,
+                            sig.device_id.to_string(),
+                            sig.file_id.to_string(),
+                            sig.mtime_sec,
+                            sig.mtime_nsec,
+                            sig.ctime_sec,
+                            sig.ctime_nsec,
+                            &blob[..],
                         ],
                     )
                     .map_err(IndexError::map_sqlite)?;
             }
             None => {
                 self.conn
-                    .execute("DELETE FROM media_files WHERE relative_path = ?1", params![&blob[..]])
+                    .execute(
+                        "DELETE FROM media_files WHERE relative_path = ?1",
+                        params![&blob[..]],
+                    )
                     .map_err(IndexError::map_sqlite)?;
             }
         }
@@ -893,10 +964,15 @@ impl Index {
             .execute(
                 CACHE_DIGEST_UPSERT_SQL,
                 params![
-                    &blob[..], signature.size_bytes as i64,
-                    signature.device_id.to_string(), signature.file_id.to_string(),
-                    signature.mtime_sec, signature.mtime_nsec,
-                    signature.ctime_sec, signature.ctime_nsec, &digest[..],
+                    &blob[..],
+                    signature.size_bytes as i64,
+                    signature.device_id.to_string(),
+                    signature.file_id.to_string(),
+                    signature.mtime_sec,
+                    signature.mtime_nsec,
+                    signature.ctime_sec,
+                    signature.ctime_nsec,
+                    &digest[..],
                 ],
             )
             .map_err(IndexError::map_sqlite)?;
@@ -913,15 +989,22 @@ impl Index {
         }
         let tx = self.conn.transaction().map_err(IndexError::map_sqlite)?;
         {
-            let mut upsert = tx.prepare(CACHE_DIGEST_UPSERT_SQL).map_err(IndexError::map_sqlite)?;
+            let mut upsert = tx
+                .prepare(CACHE_DIGEST_UPSERT_SQL)
+                .map_err(IndexError::map_sqlite)?;
             for (path, sig, digest) in updates {
                 let blob = relative_to_blob(path);
                 upsert
                     .execute(params![
-                        &blob[..], sig.size_bytes as i64,
-                        sig.device_id.to_string(), sig.file_id.to_string(),
-                        sig.mtime_sec, sig.mtime_nsec,
-                        sig.ctime_sec, sig.ctime_nsec, &digest[..],
+                        &blob[..],
+                        sig.size_bytes as i64,
+                        sig.device_id.to_string(),
+                        sig.file_id.to_string(),
+                        sig.mtime_sec,
+                        sig.mtime_nsec,
+                        sig.ctime_sec,
+                        sig.ctime_nsec,
+                        &digest[..],
                     ])
                     .map_err(IndexError::map_sqlite)?;
             }
@@ -962,14 +1045,23 @@ mod tests_state {
     #[test]
     fn error_codes_and_map_sqlite() {
         assert_eq!(IndexError::Corrupt.code(), "INDEX_CORRUPT");
-        assert_eq!(IndexError::UnsupportedSchema(2).code(), "INDEX_SCHEMA_UNSUPPORTED");
+        assert_eq!(
+            IndexError::UnsupportedSchema(2).code(),
+            "INDEX_SCHEMA_UNSUPPORTED"
+        );
         assert_eq!(IndexError::Busy.code(), "INDEX_BUSY");
         assert_eq!(IndexError::Locked.code(), "DESTINATION_LOCKED");
-        assert_eq!(IndexError::UnsafeState("x".to_owned()).code(), "STATE_DIR_UNSAFE");
+        assert_eq!(
+            IndexError::UnsafeState("x".to_owned()).code(),
+            "STATE_DIR_UNSAFE"
+        );
         assert_eq!(IndexError::Io("x".to_owned()).code(), "INDEX_IO");
         assert_eq!(IndexError::Sqlite("x".to_owned()).code(), "INDEX_ERROR");
         let map = |c: i32| {
-            IndexError::map_sqlite(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(c), None))
+            IndexError::map_sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(c),
+                None,
+            ))
         };
         assert!(matches!(map(5), IndexError::Busy));
         assert!(matches!(map(6), IndexError::Busy));
@@ -985,28 +1077,52 @@ mod tests_state {
         assert!(validate_state_dir(dest).is_ok());
         fs::create_dir(state_dir(dest)).unwrap();
         assert!(validate_state_dir(dest).is_ok());
-        for name in [LOCK_FILE_NAME, INDEX_FILE_NAME, "index.sqlite3-journal", "index.sqlite3.corrupt.123"] {
+        for name in [
+            LOCK_FILE_NAME,
+            INDEX_FILE_NAME,
+            "index.sqlite3-journal",
+            "index.sqlite3.corrupt.123",
+        ] {
             fs::write(state_dir(dest).join(name), b"").unwrap();
         }
         assert!(validate_state_dir(dest).is_ok());
         fs::write(state_dir(dest).join("other"), b"").unwrap();
-        assert!(matches!(validate_state_dir(dest), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            validate_state_dir(dest),
+            Err(IndexError::UnsafeState(_))
+        ));
         fs::remove_file(state_dir(dest).join("other")).unwrap();
         fs::create_dir(state_dir(dest).join("sub")).unwrap();
-        assert!(matches!(validate_state_dir(dest), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            validate_state_dir(dest),
+            Err(IndexError::UnsafeState(_))
+        ));
         fs::remove_dir(state_dir(dest).join("sub")).unwrap();
-        symlink(state_dir(dest).join(INDEX_FILE_NAME), state_dir(dest).join("link")).unwrap();
-        assert!(matches!(validate_state_dir(dest), Err(IndexError::UnsafeState(_))));
+        symlink(
+            state_dir(dest).join(INDEX_FILE_NAME),
+            state_dir(dest).join("link"),
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_state_dir(dest),
+            Err(IndexError::UnsafeState(_))
+        ));
 
         let tmp2 = tempfile::tempdir().unwrap();
         fs::write(state_dir(tmp2.path()), b"").unwrap();
-        assert!(matches!(validate_state_dir(tmp2.path()), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            validate_state_dir(tmp2.path()),
+            Err(IndexError::UnsafeState(_))
+        ));
 
         let tmp3 = tempfile::tempdir().unwrap();
         let real = tmp3.path().join("real");
         fs::create_dir(&real).unwrap();
         symlink(&real, state_dir(tmp3.path())).unwrap();
-        assert!(matches!(validate_state_dir(tmp3.path()), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            validate_state_dir(tmp3.path()),
+            Err(IndexError::UnsafeState(_))
+        ));
     }
 
     #[test]
@@ -1019,13 +1135,19 @@ mod tests_state {
 
         let tmp2 = tempfile::tempdir().unwrap();
         fs::write(state_dir(tmp2.path()), b"").unwrap();
-        assert!(matches!(ensure_state_dir(tmp2.path()), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            ensure_state_dir(tmp2.path()),
+            Err(IndexError::UnsafeState(_))
+        ));
 
         let tmp3 = tempfile::tempdir().unwrap();
         let real = tmp3.path().join("real");
         fs::create_dir(&real).unwrap();
         symlink(&real, state_dir(tmp3.path())).unwrap();
-        assert!(matches!(ensure_state_dir(tmp3.path()), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            ensure_state_dir(tmp3.path()),
+            Err(IndexError::UnsafeState(_))
+        ));
     }
 }
 
@@ -1053,13 +1175,19 @@ mod tests_lock {
 
         let tmp = tempfile::tempdir().unwrap();
         symlink(other.path(), state_dir(tmp.path())).unwrap();
-        assert!(matches!(acquire_lock(tmp.path()), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            acquire_lock(tmp.path()),
+            Err(IndexError::UnsafeState(_))
+        ));
 
         let tmp2 = tempfile::tempdir().unwrap();
         let dir = state_dir(tmp2.path());
         fs::create_dir(&dir).unwrap();
         symlink(other.path(), dir.join(LOCK_FILE_NAME)).unwrap();
-        assert!(matches!(acquire_lock(tmp2.path()), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            acquire_lock(tmp2.path()),
+            Err(IndexError::UnsafeState(_))
+        ));
     }
 }
 
@@ -1069,7 +1197,8 @@ mod tests_open {
 
     fn raw_user_version(path: &Path) -> i64 {
         let conn = Connection::open(path).unwrap();
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -1087,20 +1216,42 @@ mod tests_open {
         let idx = Index::open_persistent(dest, false).unwrap();
         assert!(!idx.is_in_memory());
         assert_eq!(idx.path(), Some(index_path(dest).as_path()));
-        assert!(index_path(dest).is_file() && state_dir(dest).is_dir() && !lock_path(dest).exists());
+        assert!(
+            index_path(dest).is_file() && state_dir(dest).is_dir() && !lock_path(dest).exists()
+        );
         assert_eq!(idx.count_rows().unwrap(), 0);
         drop(idx);
         assert_eq!(raw_user_version(&index_path(dest)), SCHEMA_VERSION);
         let conn = Connection::open(index_path(dest)).unwrap();
-        let table: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='media_files'", [], |row| row.get(0)).unwrap();
+        let table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='media_files'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         let hash_index: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='media_files_size_hash'", [], |row| row.get(0)).unwrap();
         assert_eq!(table, 1);
         assert_eq!(hash_index, 1);
         let mut stmt = conn.prepare("PRAGMA table_info(media_files)").unwrap();
-        let columns = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert_eq!(columns, V1_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>());
-        drop(stmt); drop(conn);
-        assert_eq!(Index::open_persistent(dest, false).unwrap().count_rows().unwrap(), 0);
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            V1_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
+        );
+        drop(stmt);
+        drop(conn);
+        assert_eq!(
+            Index::open_persistent(dest, false)
+                .unwrap()
+                .count_rows()
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1124,12 +1275,19 @@ mod tests_open {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         drop(conn);
         for rebuild in [false, true] {
-            assert!(matches!(Index::open_persistent(dest, rebuild), Err(IndexError::UnsupportedSchema(2))));
+            assert!(matches!(
+                Index::open_persistent(dest, rebuild),
+                Err(IndexError::UnsupportedSchema(2))
+            ));
         }
         assert!(index_path(dest).exists());
-        let names: Vec<String> = fs::read_dir(state_dir(dest)).unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        assert!(names.iter().all(|n| !n.starts_with("index.sqlite3.corrupt.")));
+        let names: Vec<String> = fs::read_dir(state_dir(dest))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|n| !n.starts_with("index.sqlite3.corrupt.")));
         assert!(validate_state_dir(dest).is_ok());
     }
 
@@ -1139,10 +1297,14 @@ mod tests_open {
         let dest = tmp.path();
         ensure_state_dir(dest).unwrap();
         let conn = Connection::open(index_path(dest)).unwrap();
-        conn.execute_batch("CREATE TABLE media_files (x INTEGER); PRAGMA user_version = 1;").unwrap();
+        conn.execute_batch("CREATE TABLE media_files (x INTEGER); PRAGMA user_version = 1;")
+            .unwrap();
         drop(conn);
         let before = fs::read(index_path(dest)).unwrap();
-        assert!(matches!(Index::open_persistent(dest, false), Err(IndexError::Corrupt)));
+        assert!(matches!(
+            Index::open_persistent(dest, false),
+            Err(IndexError::Corrupt)
+        ));
         assert_eq!(fs::read(index_path(dest)).unwrap(), before);
     }
 
@@ -1153,15 +1315,27 @@ mod tests_open {
         ensure_state_dir(dest).unwrap();
         let original = b"this is not a sqlite database".to_vec();
         fs::write(index_path(dest), &original).unwrap();
-        assert!(matches!(Index::open_persistent(dest, false), Err(IndexError::Corrupt)));
+        assert!(matches!(
+            Index::open_persistent(dest, false),
+            Err(IndexError::Corrupt)
+        ));
         assert_eq!(fs::read(index_path(dest)).unwrap(), original);
         let idx = Index::open_persistent(dest, true).unwrap();
         assert_eq!(idx.count_rows().unwrap(), 0);
         drop(idx);
         assert_eq!(raw_user_version(&index_path(dest)), 1);
-        let backups: Vec<PathBuf> = fs::read_dir(state_dir(dest)).unwrap()
-            .filter_map(Result::ok).map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("index.sqlite3.corrupt.")).collect();
+        let backups: Vec<PathBuf> = fs::read_dir(state_dir(dest))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("index.sqlite3.corrupt.")
+            })
+            .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), original);
         assert!(validate_state_dir(dest).is_ok());
@@ -1173,28 +1347,79 @@ mod tests_reconcile {
     use super::*;
 
     fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature { size_bytes: size, device_id: 1, file_id: 2, mtime_sec: mtime, mtime_nsec: 0, ctime_sec: ctime, ctime_nsec: 0 }
+        FileSignature {
+            size_bytes: size,
+            device_id: 1,
+            file_id: 2,
+            mtime_sec: mtime,
+            mtime_nsec: 0,
+            ctime_sec: ctime,
+            ctime_nsec: 0,
+        }
     }
 
     fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
-        crate::scan::DestinationEntry { relative_path: PathBuf::from(path), signature: s }
+        crate::scan::DestinationEntry {
+            relative_path: PathBuf::from(path),
+            signature: s,
+        }
     }
 
     #[test]
     fn reconcile_inserts_reuses_invalidates_removes() {
         let mut idx = Index::open_in_memory().unwrap();
-        let entries = vec![entry("a.jpg", sig(100, 1, 3)), entry("b.jpg", sig(200, 2, 4))];
+        let entries = vec![
+            entry("a.jpg", sig(100, 1, 3)),
+            entry("b.jpg", sig(200, 2, 4)),
+        ];
         let stats = idx.reconcile(&entries, false).unwrap();
-        assert_eq!(stats, RefreshStats { inspected: 2, inserted: 2, invalidated: 0, removed: 0, cached_digests_reused: 0 });
+        assert_eq!(
+            stats,
+            RefreshStats {
+                inspected: 2,
+                inserted: 2,
+                invalidated: 0,
+                removed: 0,
+                cached_digests_reused: 0
+            }
+        );
         assert_eq!(idx.count_rows().unwrap(), 2);
-        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32]).unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32])
+            .unwrap();
         let stats = idx.reconcile(&entries, false).unwrap();
-        assert_eq!(stats, RefreshStats { inspected: 2, inserted: 0, invalidated: 0, removed: 0, cached_digests_reused: 1 });
-        let entries = vec![entry("a.jpg", sig(100, 1, 9)), entry("c.jpg", sig(300, 5, 6))];
+        assert_eq!(
+            stats,
+            RefreshStats {
+                inspected: 2,
+                inserted: 0,
+                invalidated: 0,
+                removed: 0,
+                cached_digests_reused: 1
+            }
+        );
+        let entries = vec![
+            entry("a.jpg", sig(100, 1, 9)),
+            entry("c.jpg", sig(300, 5, 6)),
+        ];
         let stats = idx.reconcile(&entries, false).unwrap();
-        assert_eq!(stats, RefreshStats { inspected: 2, inserted: 1, invalidated: 1, removed: 1, cached_digests_reused: 0 });
+        assert_eq!(
+            stats,
+            RefreshStats {
+                inspected: 2,
+                inserted: 1,
+                invalidated: 1,
+                removed: 1,
+                cached_digests_reused: 0
+            }
+        );
         assert_eq!(idx.count_rows().unwrap(), 2);
-        assert_eq!(idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap().digest, None);
+        assert_eq!(
+            idx.row_for_path(Path::new("a.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            None
+        );
         assert!(idx.row_for_path(Path::new("b.jpg")).unwrap().is_none());
         assert!(idx.row_for_path(Path::new("c.jpg")).unwrap().is_some());
     }
@@ -1202,11 +1427,25 @@ mod tests_reconcile {
     #[test]
     fn clear_first_discards_rows_and_digests() {
         let mut idx = Index::open_in_memory().unwrap();
-        let stats = idx.reconcile(&[entry("a.jpg", sig(1, 1, 1))], false).unwrap();
+        let stats = idx
+            .reconcile(&[entry("a.jpg", sig(1, 1, 1))], false)
+            .unwrap();
         assert_eq!(stats.inserted, 1);
-        idx.cache_digest(Path::new("a.jpg"), &sig(1, 1, 1), &[7u8; 32]).unwrap();
-        let stats = idx.reconcile(&[entry("x.jpg", sig(2, 2, 2))], true).unwrap();
-        assert_eq!(stats, RefreshStats { inspected: 1, inserted: 1, invalidated: 0, removed: 0, cached_digests_reused: 0 });
+        idx.cache_digest(Path::new("a.jpg"), &sig(1, 1, 1), &[7u8; 32])
+            .unwrap();
+        let stats = idx
+            .reconcile(&[entry("x.jpg", sig(2, 2, 2))], true)
+            .unwrap();
+        assert_eq!(
+            stats,
+            RefreshStats {
+                inspected: 1,
+                inserted: 1,
+                invalidated: 0,
+                removed: 0,
+                cached_digests_reused: 0
+            }
+        );
         assert_eq!(idx.count_rows().unwrap(), 1);
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
         assert_eq!(row.digest, None);
@@ -1217,15 +1456,45 @@ mod tests_reconcile {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path();
         let mut idx = Index::open_persistent(dest, false).unwrap();
-        idx.reconcile(&[entry("a.jpg", sig(5, 5, 5))], false).unwrap();
-        idx.cache_digest(Path::new("a.jpg"), &sig(5, 5, 5), &[9u8; 32]).unwrap();
+        idx.reconcile(&[entry("a.jpg", sig(5, 5, 5))], false)
+            .unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(5, 5, 5), &[9u8; 32])
+            .unwrap();
         drop(idx);
         let mut idx2 = Index::open_persistent(dest, true).unwrap();
-        let stats = idx2.refresh_destination(&[entry("a.jpg", sig(5, 5, 5))]).unwrap();
-        assert_eq!(stats, RefreshStats { inspected: 1, inserted: 1, invalidated: 0, removed: 0, cached_digests_reused: 0 });
-        assert_eq!(idx2.row_for_path(Path::new("a.jpg")).unwrap().unwrap().digest, None);
-        let stats2 = idx2.refresh_destination(&[entry("a.jpg", sig(5, 5, 5))]).unwrap();
-        assert_eq!(stats2, RefreshStats { inspected: 1, inserted: 0, invalidated: 0, removed: 0, cached_digests_reused: 0 });
+        let stats = idx2
+            .refresh_destination(&[entry("a.jpg", sig(5, 5, 5))])
+            .unwrap();
+        assert_eq!(
+            stats,
+            RefreshStats {
+                inspected: 1,
+                inserted: 1,
+                invalidated: 0,
+                removed: 0,
+                cached_digests_reused: 0
+            }
+        );
+        assert_eq!(
+            idx2.row_for_path(Path::new("a.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            None
+        );
+        let stats2 = idx2
+            .refresh_destination(&[entry("a.jpg", sig(5, 5, 5))])
+            .unwrap();
+        assert_eq!(
+            stats2,
+            RefreshStats {
+                inspected: 1,
+                inserted: 0,
+                invalidated: 0,
+                removed: 0,
+                cached_digests_reused: 0
+            }
+        );
         drop(idx2);
         assert!(validate_state_dir(dest).is_ok());
     }
@@ -1236,47 +1505,89 @@ mod tests_queries {
     use super::*;
 
     fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature { size_bytes: size, device_id: 1, file_id: 2, mtime_sec: mtime, mtime_nsec: 0, ctime_sec: ctime, ctime_nsec: 0 }
+        FileSignature {
+            size_bytes: size,
+            device_id: 1,
+            file_id: 2,
+            mtime_sec: mtime,
+            mtime_nsec: 0,
+            ctime_sec: ctime,
+            ctime_nsec: 0,
+        }
     }
 
     fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
-        crate::scan::DestinationEntry { relative_path: PathBuf::from(path), signature: s }
+        crate::scan::DestinationEntry {
+            relative_path: PathBuf::from(path),
+            signature: s,
+        }
     }
 
     #[test]
     fn lookups_and_digest_cache() {
         let mut idx = Index::open_in_memory().unwrap();
-        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32]).unwrap();
-        idx.cache_digest(Path::new("b.jpg"), &sig(100, 2, 3), &[2u8; 32]).unwrap();
-        idx.cache_digest(Path::new("c.jpg"), &sig(100, 3, 3), &[1u8; 32]).unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32])
+            .unwrap();
+        idx.cache_digest(Path::new("b.jpg"), &sig(100, 2, 3), &[2u8; 32])
+            .unwrap();
+        idx.cache_digest(Path::new("c.jpg"), &sig(100, 3, 3), &[1u8; 32])
+            .unwrap();
         assert!(idx.has_size(100).unwrap());
         assert!(!idx.has_size(99).unwrap());
         assert!(!idx.has_size(u64::MAX).unwrap());
-        assert_eq!(idx.paths_with_digest(100, &[1u8; 32]).unwrap(), vec![PathBuf::from("a.jpg"), PathBuf::from("c.jpg")]);
+        assert_eq!(
+            idx.paths_with_digest(100, &[1u8; 32]).unwrap(),
+            vec![PathBuf::from("a.jpg"), PathBuf::from("c.jpg")]
+        );
         assert!(idx.paths_with_digest(100, &[3u8; 32]).unwrap().is_empty());
-        assert!(idx.paths_with_digest(u64::MAX, &[1u8; 32]).unwrap().is_empty());
+        assert!(idx
+            .paths_with_digest(u64::MAX, &[1u8; 32])
+            .unwrap()
+            .is_empty());
         assert!(idx.paths_uncached_for_size(100).unwrap().is_empty());
-        idx.reconcile(&[entry("d.jpg", sig(100, 4, 4)), entry("e.jpg", sig(200, 5, 5))], false).unwrap();
-        assert_eq!(idx.paths_uncached_for_size(100).unwrap(), vec![PathBuf::from("d.jpg")]);
-        assert_eq!(idx.paths_uncached_for_size(200).unwrap(), vec![PathBuf::from("e.jpg")]);
+        idx.reconcile(
+            &[
+                entry("d.jpg", sig(100, 4, 4)),
+                entry("e.jpg", sig(200, 5, 5)),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            idx.paths_uncached_for_size(100).unwrap(),
+            vec![PathBuf::from("d.jpg")]
+        );
+        assert_eq!(
+            idx.paths_uncached_for_size(200).unwrap(),
+            vec![PathBuf::from("e.jpg")]
+        );
         assert!(idx.paths_uncached_for_size(300).unwrap().is_empty());
     }
 
     #[test]
     fn row_upsert_invalidate_and_counts() {
         let mut idx = Index::open_in_memory().unwrap();
-        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32]).unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32])
+            .unwrap();
         let row = idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap();
         assert_eq!(row.signature, sig(100, 1, 3));
         assert_eq!(row.digest, Some([1u8; 32]));
         assert_eq!(row.relative_path, PathBuf::from("a.jpg"));
         assert!(idx.row_for_path(Path::new("missing")).unwrap().is_none());
-        idx.invalidate(Path::new("a.jpg"), Some(&sig(100, 9, 9))).unwrap();
+        idx.invalidate(Path::new("a.jpg"), Some(&sig(100, 9, 9)))
+            .unwrap();
         let row = idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap();
         assert_eq!(row.signature, sig(100, 9, 9));
         assert_eq!(row.digest, None);
-        idx.cache_digest(Path::new("a.jpg"), &sig(100, 10, 10), &[7u8; 32]).unwrap();
-        assert_eq!(idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap().digest, Some([7u8; 32]));
+        idx.cache_digest(Path::new("a.jpg"), &sig(100, 10, 10), &[7u8; 32])
+            .unwrap();
+        assert_eq!(
+            idx.row_for_path(Path::new("a.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            Some([7u8; 32])
+        );
         idx.invalidate(Path::new("missing"), None).unwrap();
         assert_eq!(idx.count_rows().unwrap(), 1);
     }
@@ -1292,8 +1603,20 @@ mod tests_queries {
         ])
         .unwrap();
         assert_eq!(idx.count_rows().unwrap(), 2);
-        assert_eq!(idx.row_for_path(Path::new("p1.jpg")).unwrap().unwrap().digest, Some([4u8; 32]));
-        assert_eq!(idx.row_for_path(Path::new("p2.jpg")).unwrap().unwrap().digest, Some([5u8; 32]));
+        assert_eq!(
+            idx.row_for_path(Path::new("p1.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            Some([4u8; 32])
+        );
+        assert_eq!(
+            idx.row_for_path(Path::new("p2.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            Some([5u8; 32])
+        );
     }
 
     #[test]
@@ -1305,7 +1628,10 @@ mod tests_queries {
                 params![&b"bad.jpg"[..]],
             )
             .unwrap();
-        assert!(matches!(idx.row_for_path(Path::new("bad.jpg")), Err(IndexError::Corrupt)));
+        assert!(matches!(
+            idx.row_for_path(Path::new("bad.jpg")),
+            Err(IndexError::Corrupt)
+        ));
     }
 
     #[test]
@@ -1315,7 +1641,10 @@ mod tests_queries {
             "SELECT relative_path FROM media_files WHERE size_bytes = ?1 AND blake3 = ?2",
             "SELECT relative_path FROM media_files WHERE size_bytes = ?1 AND blake3 IS NULL",
         ] {
-            let mut stmt = idx.conn().prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut stmt = idx
+                .conn()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
             let args: &[&dyn rusqlite::ToSql] = if sql.contains("?2") {
                 &[&0i64, &&[0u8][..]]
             } else {
@@ -1339,18 +1668,37 @@ mod tests_dry_run {
     use std::os::unix::fs::symlink;
 
     fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature { size_bytes: size, device_id: 1, file_id: 2, mtime_sec: mtime, mtime_nsec: 0, ctime_sec: ctime, ctime_nsec: 0 }
+        FileSignature {
+            size_bytes: size,
+            device_id: 1,
+            file_id: 2,
+            mtime_sec: mtime,
+            mtime_nsec: 0,
+            ctime_sec: ctime,
+            ctime_nsec: 0,
+        }
     }
 
     fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
-        crate::scan::DestinationEntry { relative_path: PathBuf::from(path), signature: s }
+        crate::scan::DestinationEntry {
+            relative_path: PathBuf::from(path),
+            signature: s,
+        }
     }
 
     fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         let mut out = BTreeMap::new();
-        for e in fs::read_dir(dir).ok().into_iter().flatten().filter_map(Result::ok) {
+        for e in fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+        {
             if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                out.insert(e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap());
+                out.insert(
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                );
             }
         }
         out
@@ -1371,15 +1719,34 @@ mod tests_dry_run {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path();
         let mut idx = Index::open_persistent(dest, false).unwrap();
-        idx.reconcile(&[entry("a.jpg", sig(10, 1, 1)), entry("b.jpg", sig(20, 2, 2))], false).unwrap();
-        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 1), &[1u8; 32]).unwrap();
+        idx.reconcile(
+            &[entry("a.jpg", sig(10, 1, 1)), entry("b.jpg", sig(20, 2, 2))],
+            false,
+        )
+        .unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 1), &[1u8; 32])
+            .unwrap();
         drop(idx);
         let before = snapshot(&state_dir(dest));
         let idx2 = open_for_dry_run(dest, false).unwrap();
         assert!(idx2.is_in_memory());
         assert_eq!(idx2.count_rows().unwrap(), 2);
-        assert_eq!(idx2.row_for_path(Path::new("a.jpg")).unwrap().unwrap(), IndexRow { relative_path: PathBuf::from("a.jpg"), signature: sig(10, 1, 1), digest: Some([1u8; 32]) });
-        assert_eq!(idx2.row_for_path(Path::new("b.jpg")).unwrap().unwrap(), IndexRow { relative_path: PathBuf::from("b.jpg"), signature: sig(20, 2, 2), digest: None });
+        assert_eq!(
+            idx2.row_for_path(Path::new("a.jpg")).unwrap().unwrap(),
+            IndexRow {
+                relative_path: PathBuf::from("a.jpg"),
+                signature: sig(10, 1, 1),
+                digest: Some([1u8; 32])
+            }
+        );
+        assert_eq!(
+            idx2.row_for_path(Path::new("b.jpg")).unwrap().unwrap(),
+            IndexRow {
+                relative_path: PathBuf::from("b.jpg"),
+                signature: sig(20, 2, 2),
+                digest: None
+            }
+        );
         assert_eq!(snapshot(&state_dir(dest)), before);
         drop(idx2);
         let idx3 = open_for_dry_run(dest, true).unwrap();
@@ -1393,7 +1760,8 @@ mod tests_dry_run {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path();
         let mut idx = Index::open_persistent(dest, false).unwrap();
-        idx.reconcile(&[entry("a.jpg", sig(10, 1, 1))], false).unwrap();
+        idx.reconcile(&[entry("a.jpg", sig(10, 1, 1))], false)
+            .unwrap();
         drop(idx);
         fs::write(state_dir(dest).join("index.sqlite3-journal"), b"pending").unwrap();
         let before = snapshot(&state_dir(dest));
@@ -1410,7 +1778,10 @@ mod tests_dry_run {
         ensure_state_dir(dest).unwrap();
         fs::write(index_path(dest), b"garbage data").unwrap();
         let before = snapshot(&state_dir(dest));
-        assert!(matches!(open_for_dry_run(dest, false), Err(IndexError::Corrupt)));
+        assert!(matches!(
+            open_for_dry_run(dest, false),
+            Err(IndexError::Corrupt)
+        ));
         let idx = open_for_dry_run(dest, true).unwrap();
         assert!(idx.is_in_memory());
         assert_eq!(idx.count_rows().unwrap(), 0);
@@ -1425,14 +1796,23 @@ mod tests_dry_run {
         let conn = Connection::open(index_path(dest)).unwrap();
         conn.pragma_update(None, "user_version", 2).unwrap();
         drop(conn);
-        assert!(matches!(open_for_dry_run(dest, false), Err(IndexError::UnsupportedSchema(2))));
-        assert!(matches!(open_for_dry_run(dest, true), Err(IndexError::UnsupportedSchema(2))));
+        assert!(matches!(
+            open_for_dry_run(dest, false),
+            Err(IndexError::UnsupportedSchema(2))
+        ));
+        assert!(matches!(
+            open_for_dry_run(dest, true),
+            Err(IndexError::UnsupportedSchema(2))
+        ));
         let tmp2 = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let dest2 = tmp2.path().join("dest2");
         fs::create_dir(&dest2).unwrap();
         symlink(other.path(), state_dir(&dest2)).unwrap();
-        assert!(matches!(open_for_dry_run(&dest2, false), Err(IndexError::UnsafeState(_))));
+        assert!(matches!(
+            open_for_dry_run(&dest2, false),
+            Err(IndexError::UnsafeState(_))
+        ));
     }
 
     #[test]

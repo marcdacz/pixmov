@@ -15,9 +15,15 @@ use crate::metadata::DateProvenance;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemStatus {
     /// The file was copied to `target`.
-    Transferred { target: PathBuf, provenance: DateProvenance },
+    Transferred {
+        target: PathBuf,
+        provenance: DateProvenance,
+    },
     /// The file would be copied to `target` (planned, not yet executed).
-    WouldTransfer { target: PathBuf, provenance: DateProvenance },
+    WouldTransfer {
+        target: PathBuf,
+        provenance: DateProvenance,
+    },
     /// An identical file already exists at `existing`.
     Duplicate { existing: PathBuf },
     /// The file type is not supported.
@@ -432,7 +438,9 @@ pub fn format_report_header(header: &ReportHeader<'_>) -> String {
 pub fn format_report_footer(summary: &RunSummary) -> String {
     format!(
         "End: {}\n{}\n{}",
-        summary.finished_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        summary
+            .finished_at
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
         summary.format_summary(),
         summary.format_diagnostics()
     )
@@ -444,7 +452,11 @@ mod tests_items {
     use std::ffi::OsStr;
 
     fn item(source: &str, status: ItemStatus) -> ItemRecord {
-        ItemRecord { source: source.into(), status, size_bytes: 7 }
+        ItemRecord {
+            source: source.into(),
+            status,
+            size_bytes: 7,
+        }
     }
 
     #[test]
@@ -466,19 +478,64 @@ mod tests_items {
     #[test]
     fn format_line_for_each_status() {
         let cases: [(ItemRecord, &str); 8] = [
-            (item("src/IMG.JPG", ItemStatus::Transferred { target: "2012/09_Sep/a.jpg".into(), provenance: DateProvenance::ExifOriginal }),
-             "COPY src/IMG.JPG -> 2012/09_Sep/a.jpg [exif-original]"),
-            (item("src/clip.MOV", ItemStatus::WouldTransfer { target: "x.jpg".into(), provenance: DateProvenance::QuicktimeKeys }),
-             "PLAN src/clip.MOV -> x.jpg [quicktime-keys]"),
-            (item("b/old.mp4", ItemStatus::Duplicate { existing: "misc/archived.mp4".into() }),
-             "SKIP b/old.mp4 [duplicate] -> misc/archived.mp4"),
-            (item("notes.txt", ItemStatus::Unsupported), "SKIP notes.txt [unsupported]"),
-            (item("unknown.png", ItemStatus::MissingDate), "SKIP unknown.png [missing-date]"),
+            (
+                item(
+                    "src/IMG.JPG",
+                    ItemStatus::Transferred {
+                        target: "2012/09_Sep/a.jpg".into(),
+                        provenance: DateProvenance::ExifOriginal,
+                    },
+                ),
+                "COPY src/IMG.JPG -> 2012/09_Sep/a.jpg [exif-original]",
+            ),
+            (
+                item(
+                    "src/clip.MOV",
+                    ItemStatus::WouldTransfer {
+                        target: "x.jpg".into(),
+                        provenance: DateProvenance::QuicktimeKeys,
+                    },
+                ),
+                "PLAN src/clip.MOV -> x.jpg [quicktime-keys]",
+            ),
+            (
+                item(
+                    "b/old.mp4",
+                    ItemStatus::Duplicate {
+                        existing: "misc/archived.mp4".into(),
+                    },
+                ),
+                "SKIP b/old.mp4 [duplicate] -> misc/archived.mp4",
+            ),
+            (
+                item("notes.txt", ItemStatus::Unsupported),
+                "SKIP notes.txt [unsupported]",
+            ),
+            (
+                item("unknown.png", ItemStatus::MissingDate),
+                "SKIP unknown.png [missing-date]",
+            ),
             (item("link", ItemStatus::Special), "SKIP link [special]"),
-            (item("b/x.jpg", ItemStatus::Failed { code: "COPY_FAILED".into(), message: "disk\tfull".into() }),
-             "ERROR b/x.jpg [COPY_FAILED] disk\\tfull"),
-            (item("b\nx.jpg", ItemStatus::Failed { code: "E".into(), message: "m".into() }),
-             "ERROR b\\nx.jpg [E] m"),
+            (
+                item(
+                    "b/x.jpg",
+                    ItemStatus::Failed {
+                        code: "COPY_FAILED".into(),
+                        message: "disk\tfull".into(),
+                    },
+                ),
+                "ERROR b/x.jpg [COPY_FAILED] disk\\tfull",
+            ),
+            (
+                item(
+                    "b\nx.jpg",
+                    ItemStatus::Failed {
+                        code: "E".into(),
+                        message: "m".into(),
+                    },
+                ),
+                "ERROR b\\nx.jpg [E] m",
+            ),
         ];
         for (rec, expected) in cases {
             assert_eq!(rec.format_line(), expected);
@@ -487,16 +544,56 @@ mod tests_items {
 
     #[test]
     fn allowed_by_matrix_across_levels() {
-        let levels = [LogLevel::Info, LogLevel::Skipped, LogLevel::Error, LogLevel::Issues];
+        let levels = [
+            LogLevel::Info,
+            LogLevel::Skipped,
+            LogLevel::Error,
+            LogLevel::Issues,
+        ];
         let cases: [(ItemRecord, [bool; 4]); 5] = [
-            (item("a", ItemStatus::Transferred { target: "t".into(), provenance: DateProvenance::ExifOriginal }),
-             [true, false, false, false]),
-            (item("a", ItemStatus::WouldTransfer { target: "t".into(), provenance: DateProvenance::QuicktimeKeys }),
-             [true, false, false, false]),
-            (item("a", ItemStatus::Duplicate { existing: "e".into() }), [true, true, false, true]),
-            (item("a", ItemStatus::MissingDate), [true, true, false, true]),
-            (item("a", ItemStatus::Failed { code: "C".into(), message: "m".into() }),
-             [true, false, true, true]),
+            (
+                item(
+                    "a",
+                    ItemStatus::Transferred {
+                        target: "t".into(),
+                        provenance: DateProvenance::ExifOriginal,
+                    },
+                ),
+                [true, false, false, false],
+            ),
+            (
+                item(
+                    "a",
+                    ItemStatus::WouldTransfer {
+                        target: "t".into(),
+                        provenance: DateProvenance::QuicktimeKeys,
+                    },
+                ),
+                [true, false, false, false],
+            ),
+            (
+                item(
+                    "a",
+                    ItemStatus::Duplicate {
+                        existing: "e".into(),
+                    },
+                ),
+                [true, true, false, true],
+            ),
+            (
+                item("a", ItemStatus::MissingDate),
+                [true, true, false, true],
+            ),
+            (
+                item(
+                    "a",
+                    ItemStatus::Failed {
+                        code: "C".into(),
+                        message: "m".into(),
+                    },
+                ),
+                [true, false, true, true],
+            ),
         ];
         for (rec, want) in cases {
             for (i, level) in levels.iter().enumerate() {
@@ -507,7 +604,10 @@ mod tests_items {
 
     #[test]
     fn run_error_record_line_and_levels() {
-        let err = RunErrorRecord { code: "FATAL".into(), message: "bad\tpath".into() };
+        let err = RunErrorRecord {
+            code: "FATAL".into(),
+            message: "bad\tpath".into(),
+        };
         assert_eq!(err.format_line(), "RUN ERROR [FATAL] bad\\tpath");
         assert!(err.allowed_by(LogLevel::Info));
         assert!(err.allowed_by(LogLevel::Error));
@@ -521,30 +621,73 @@ mod tests_summary {
     use super::*;
 
     fn ts() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-22T09:42:12Z").unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339("2026-12-22T09:42:12Z")
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     fn summary(status: RunStatus) -> RunSummary {
-        RunSummary { status, dry_run: false, counters: RunCounters::default(),
-            diagnostics: IndexDiagnostics::default(), timings: Timings::default(),
-            started_at: ts(), finished_at: ts() }
+        RunSummary {
+            status,
+            dry_run: false,
+            counters: RunCounters::default(),
+            diagnostics: IndexDiagnostics::default(),
+            timings: Timings::default(),
+            started_at: ts(),
+            finished_at: ts(),
+        }
     }
 
     #[test]
     fn record_item_and_run_error_counters() {
         let mut c = RunCounters::default();
-        c.record_item(&ItemStatus::Transferred { target: "t".into(), provenance: DateProvenance::ExifOriginal }, 1000);
-        c.record_item(&ItemStatus::WouldTransfer { target: "t".into(), provenance: DateProvenance::QuicktimeKeys }, 500);
-        c.record_item(&ItemStatus::Duplicate { existing: "e".into() }, 0);
+        c.record_item(
+            &ItemStatus::Transferred {
+                target: "t".into(),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            1000,
+        );
+        c.record_item(
+            &ItemStatus::WouldTransfer {
+                target: "t".into(),
+                provenance: DateProvenance::QuicktimeKeys,
+            },
+            500,
+        );
+        c.record_item(
+            &ItemStatus::Duplicate {
+                existing: "e".into(),
+            },
+            0,
+        );
         c.record_item(&ItemStatus::Unsupported, 0);
         c.record_item(&ItemStatus::MissingDate, 0);
         c.record_item(&ItemStatus::Special, 0);
-        c.record_item(&ItemStatus::Failed { code: "C".into(), message: "m".into() }, 0);
+        c.record_item(
+            &ItemStatus::Failed {
+                code: "C".into(),
+                message: "m".into(),
+            },
+            0,
+        );
         c.record_run_error();
-        assert_eq!(c, RunCounters {
-            scanned: 7, transferred: 1, would_transfer: 1, duplicates: 1, unsupported: 1,
-            missing_date: 1, special: 1, failed: 1, run_errors: 1, bytes_transferred: 1000, bytes_planned: 500,
-        });
+        assert_eq!(
+            c,
+            RunCounters {
+                scanned: 7,
+                transferred: 1,
+                would_transfer: 1,
+                duplicates: 1,
+                unsupported: 1,
+                missing_date: 1,
+                special: 1,
+                failed: 1,
+                run_errors: 1,
+                bytes_transferred: 1000,
+                bytes_planned: 500,
+            }
+        );
         assert!(c.arithmetic_valid());
         c.duplicates += 1;
         assert!(!c.arithmetic_valid());
@@ -563,8 +706,15 @@ mod tests_summary {
     #[test]
     fn format_summary_exact() {
         let mut s = summary(RunStatus::Completed);
-        s.counters = RunCounters { scanned: 7, transferred: 3, duplicates: 2, unsupported: 1,
-            missing_date: 1, bytes_transferred: 17000, ..RunCounters::default() };
+        s.counters = RunCounters {
+            scanned: 7,
+            transferred: 3,
+            duplicates: 2,
+            unsupported: 1,
+            missing_date: 1,
+            bytes_transferred: 17000,
+            ..RunCounters::default()
+        };
         s.timings.total = Duration::from_millis(12);
         assert_eq!(
             s.format_summary(),
@@ -578,18 +728,37 @@ mod tests_summary {
     #[test]
     fn format_diagnostics_exact() {
         let mut s = summary(RunStatus::Completed);
-        s.diagnostics = IndexDiagnostics { destination_paths_inspected: 1, cached_digests_reused: 2,
-            destination_digests_computed: 3, source_hash_bytes_read: 4, destination_hash_bytes_read: 5,
-            strict_compare_bytes_read: 6, copy_verify_bytes_read: 7 };
-        s.timings = Timings { index_refresh: Duration::from_millis(1), duplicate_detection: Duration::from_millis(2),
-            metadata_extraction: Duration::from_millis(3), transfer: Duration::from_millis(4), ..Timings::default() };
+        s.diagnostics = IndexDiagnostics {
+            destination_paths_inspected: 1,
+            cached_digests_reused: 2,
+            destination_digests_computed: 3,
+            source_hash_bytes_read: 4,
+            destination_hash_bytes_read: 5,
+            strict_compare_bytes_read: 6,
+            copy_verify_bytes_read: 7,
+        };
+        s.timings = Timings {
+            index_refresh: Duration::from_millis(1),
+            duplicate_detection: Duration::from_millis(2),
+            metadata_extraction: Duration::from_millis(3),
+            transfer: Duration::from_millis(4),
+            ..Timings::default()
+        };
         let expected = [
-            "Index diagnostics", "Destination media paths inspected: 1", "Cached digests reused during refresh: 2",
-            "Destination digests newly computed: 3", "Source payload bytes read for preflight hashing: 4",
-            "Destination payload bytes read for duplicate hashing: 5", "Strict comparison bytes read from destination: 6",
-            "New copy verification bytes read: 7", "Elapsed (index refresh): 0.001s", "Elapsed (duplicate detection): 0.002s",
-            "Elapsed (metadata extraction): 0.003s", "Elapsed (transfer): 0.004s",
-        ].join("\n");
+            "Index diagnostics",
+            "Destination media paths inspected: 1",
+            "Cached digests reused during refresh: 2",
+            "Destination digests newly computed: 3",
+            "Source payload bytes read for preflight hashing: 4",
+            "Destination payload bytes read for duplicate hashing: 5",
+            "Strict comparison bytes read from destination: 6",
+            "New copy verification bytes read: 7",
+            "Elapsed (index refresh): 0.001s",
+            "Elapsed (duplicate detection): 0.002s",
+            "Elapsed (metadata extraction): 0.003s",
+            "Elapsed (transfer): 0.004s",
+        ]
+        .join("\n");
         assert_eq!(s.format_diagnostics(), expected);
     }
 
@@ -597,10 +766,19 @@ mod tests_summary {
     fn report_header_modes_and_footer() {
         for (dry_run, mode) in [(false, "real"), (true, "dry-run")] {
             let got = format_report_header(&ReportHeader {
-                dry_run, log_level: LogLevel::Info, start_time: ts(),
-                source: Path::new("src\nline"), destination: Path::new("dst") });
-            assert_eq!(got, format!("Pixmov report\n{mode}\nLog level: info\nStart: 2026-12-22T09:42:12Z\n\
-                    Source: src\\nline\nDestination: dst"));
+                dry_run,
+                log_level: LogLevel::Info,
+                start_time: ts(),
+                source: Path::new("src\nline"),
+                destination: Path::new("dst"),
+            });
+            assert_eq!(
+                got,
+                format!(
+                    "Pixmov report\n{mode}\nLog level: info\nStart: 2026-12-22T09:42:12Z\n\
+                    Source: src\\nline\nDestination: dst"
+                )
+            );
         }
         let footer = format_report_footer(&summary(RunStatus::Completed));
         assert!(footer.starts_with("End: 2026-12-22T09:42:12Z"));

@@ -170,7 +170,9 @@ fn io_err(e: std::io::Error) -> DuplicateError {
 
 fn is_safe_relative(relative: &Path) -> bool {
     !relative.as_os_str().is_empty()
-        && relative.components().all(|c| matches!(c, Component::Normal(_)))
+        && relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn check_source_unchanged(path: &Path, expected: &FileSignature) -> Result<(), DuplicateError> {
@@ -222,9 +224,8 @@ fn verify_candidate_match(
         let cmp = compare_files(source_path, candidate_abs).map_err(io_err)?;
         diagnostics.strict_compare_bytes_read += cmp.destination_bytes_read;
         check_source_unchanged(source_path, source_signature)?;
-        let after = signature_of_regular_file(candidate_abs).map_err(|e| {
-            DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e))
-        })?;
+        let after = signature_of_regular_file(candidate_abs)
+            .map_err(|e| DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e)))?;
         if after != *candidate_sig {
             return Err(DuplicateError::CandidateChanged(
                 candidate_abs.display().to_string(),
@@ -232,9 +233,8 @@ fn verify_candidate_match(
         }
         Ok(cmp.equal)
     } else {
-        let after = signature_of_regular_file(candidate_abs).map_err(|e| {
-            DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e))
-        })?;
+        let after = signature_of_regular_file(candidate_abs)
+            .map_err(|e| DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e)))?;
         if after != *candidate_sig {
             return Err(DuplicateError::CandidateChanged(
                 candidate_abs.display().to_string(),
@@ -321,9 +321,8 @@ pub fn check_duplicate(
             let (digest, bytes) = hash_file(&candidate_abs).map_err(io_err)?;
             diagnostics.destination_hash_bytes_read += bytes;
             diagnostics.destination_digests_computed += 1;
-            let after = signature_of_regular_file(&candidate_abs).map_err(|e| {
-                DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e))
-            })?;
+            let after = signature_of_regular_file(&candidate_abs)
+                .map_err(|e| DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e)))?;
             if after != current_sig {
                 return Err(DuplicateError::CandidateChanged(
                     candidate_abs.display().to_string(),
@@ -373,9 +372,8 @@ pub fn check_duplicate(
         let (candidate_digest, bytes) = hash_file(&candidate_abs).map_err(io_err)?;
         diagnostics.destination_hash_bytes_read += bytes;
         diagnostics.destination_digests_computed += 1;
-        let after = signature_of_regular_file(&candidate_abs).map_err(|e| {
-            DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e))
-        })?;
+        let after = signature_of_regular_file(&candidate_abs)
+            .map_err(|e| DuplicateError::Io(format!("{}: {}", candidate_abs.display(), e)))?;
         if after != current_sig {
             return Err(DuplicateError::CandidateChanged(
                 candidate_abs.display().to_string(),
@@ -500,7 +498,12 @@ mod tests_lookup {
 
         let outcome =
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Unique { preflight_digest: None });
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: None
+            }
+        );
         assert_eq!(diag.source_hash_bytes_read, 0);
         assert_eq!(diag.destination_hash_bytes_read, 0);
         assert_eq!(diag.destination_digests_computed, 0);
@@ -517,8 +520,13 @@ mod tests_lookup {
         idx.reconcile(&crate::scan::scan_destination(dest.path()).unwrap(), false)
             .unwrap();
         let d = *blake3::hash(b"hello world").as_bytes();
-        let stored_sig = idx.row_for_path(Path::new("stored/x.jpg")).unwrap().unwrap().signature;
-        idx.cache_digest(Path::new("stored/x.jpg"), &stored_sig, &d).unwrap();
+        let stored_sig = idx
+            .row_for_path(Path::new("stored/x.jpg"))
+            .unwrap()
+            .unwrap()
+            .signature;
+        idx.cache_digest(Path::new("stored/x.jpg"), &stored_sig, &d)
+            .unwrap();
 
         let srcdir = tempdir().unwrap();
         let source = srcdir.path().join("s.jpg");
@@ -530,7 +538,9 @@ mod tests_lookup {
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
         assert_eq!(
             outcome,
-            DuplicateOutcome::Duplicate { existing: PathBuf::from("stored/x.jpg") }
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("stored/x.jpg")
+            }
         );
         assert_eq!(diag.source_hash_bytes_read, 11);
         assert_eq!(diag.destination_hash_bytes_read, 0);
@@ -542,7 +552,9 @@ mod tests_lookup {
             check_duplicate(dest.path(), &source, &sig, &mut idx, true, &mut diag2).unwrap();
         assert_eq!(
             outcome2,
-            DuplicateOutcome::Duplicate { existing: PathBuf::from("stored/x.jpg") }
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("stored/x.jpg")
+            }
         );
         assert_eq!(diag2.strict_compare_bytes_read, 11);
         assert_eq!(diag2.destination_hash_bytes_read, 0);
@@ -567,13 +579,20 @@ mod tests_lookup {
             ctime_sec: 1,
             ctime_nsec: 0,
         };
-        idx.cache_digest(Path::new("bad/../x.jpg"), &fake, &d).unwrap();
-        idx.cache_digest(Path::new("gone/x.jpg"), &fake, &d).unwrap();
+        idx.cache_digest(Path::new("bad/../x.jpg"), &fake, &d)
+            .unwrap();
+        idx.cache_digest(Path::new("gone/x.jpg"), &fake, &d)
+            .unwrap();
 
         let mut diag = IndexDiagnostics::default();
         let outcome =
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Unique { preflight_digest: Some(d) });
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(d)
+            }
+        );
         assert_eq!(idx.count_rows().unwrap(), 0);
         assert_eq!(diag.source_hash_bytes_read, 3);
     }
@@ -603,9 +622,14 @@ mod tests_cold {
         let sig = signature_of_regular_file(&source).unwrap();
         let mut diag = IndexDiagnostics::default();
 
-        let outcome = check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag)
-            .unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Duplicate { existing: PathBuf::from("b.jpg") });
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("b.jpg")
+            }
+        );
         assert_eq!(diag.source_hash_bytes_read, 4);
         assert_eq!(diag.destination_hash_bytes_read, 8);
         assert_eq!(diag.destination_digests_computed, 2);
@@ -635,9 +659,14 @@ mod tests_cold {
         let d = *blake3::hash(b"zzzz").as_bytes();
 
         let mut diag = IndexDiagnostics::default();
-        let outcome = check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag)
-            .unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Unique { preflight_digest: Some(d) });
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(d)
+            }
+        );
         assert_eq!(diag.destination_hash_bytes_read, 8);
         assert_eq!(diag.destination_digests_computed, 2);
         let row_a = idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap();
@@ -646,9 +675,14 @@ mod tests_cold {
         assert_eq!(row_b.digest, Some(*blake3::hash(b"bbbb").as_bytes()));
 
         let mut diag2 = IndexDiagnostics::default();
-        let outcome2 = check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag2)
-            .unwrap();
-        assert_eq!(outcome2, DuplicateOutcome::Unique { preflight_digest: Some(d) });
+        let outcome2 =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag2).unwrap();
+        assert_eq!(
+            outcome2,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(d)
+            }
+        );
         assert_eq!(diag2.source_hash_bytes_read, 4);
         assert_eq!(diag2.destination_hash_bytes_read, 0);
         assert_eq!(diag2.destination_digests_computed, 0);
@@ -670,12 +704,15 @@ mod tests_stale {
         let dest = tempdir().unwrap();
         fs::write(dest.path().join("x.jpg"), b"old!").unwrap();
         let mut idx = Index::open_in_memory().unwrap();
-        idx.reconcile(&scan_destination(dest.path()).unwrap(), false).unwrap();
+        idx.reconcile(&scan_destination(dest.path()).unwrap(), false)
+            .unwrap();
         let d_old = *blake3::hash(b"old!").as_bytes();
         let old_row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
-        idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_old).unwrap();
+        idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_old)
+            .unwrap();
         fs::write(dest.path().join("x.jpg"), b"new!").unwrap();
-        idx.refresh_destination(&scan_destination(dest.path()).unwrap()).unwrap();
+        idx.refresh_destination(&scan_destination(dest.path()).unwrap())
+            .unwrap();
         let new_sig = signature_of_regular_file(&dest.path().join("x.jpg")).unwrap();
         assert_ne!(new_sig, old_row.signature);
         let srcdir = tempdir().unwrap();
@@ -685,7 +722,12 @@ mod tests_stale {
         let mut diag = IndexDiagnostics::default();
         let outcome =
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Duplicate { existing: PathBuf::from("x.jpg") });
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("x.jpg")
+            }
+        );
         assert_eq!(diag.destination_hash_bytes_read, 4);
         assert_eq!(diag.destination_digests_computed, 1);
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
@@ -698,12 +740,15 @@ mod tests_stale {
         let dest = tempdir().unwrap();
         fs::write(dest.path().join("x.jpg"), b"old!").unwrap();
         let mut idx = Index::open_in_memory().unwrap();
-        idx.reconcile(&scan_destination(dest.path()).unwrap(), false).unwrap();
+        idx.reconcile(&scan_destination(dest.path()).unwrap(), false)
+            .unwrap();
         let d_old = *blake3::hash(b"old!").as_bytes();
         let old_row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
-        idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_old).unwrap();
+        idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_old)
+            .unwrap();
         fs::write(dest.path().join("x.jpg"), b"zzz!").unwrap();
-        idx.refresh_destination(&scan_destination(dest.path()).unwrap()).unwrap();
+        idx.refresh_destination(&scan_destination(dest.path()).unwrap())
+            .unwrap();
         let srcdir = tempdir().unwrap();
         let source = srcdir.path().join("s.jpg");
         fs::write(&source, b"new!").unwrap();
@@ -713,13 +758,18 @@ mod tests_stale {
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
         assert_eq!(
             outcome,
-            DuplicateOutcome::Unique { preflight_digest: Some(*blake3::hash(b"new!").as_bytes()) }
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(*blake3::hash(b"new!").as_bytes())
+            }
         );
         assert_eq!(diag.destination_hash_bytes_read, 4);
         assert_eq!(diag.destination_digests_computed, 1);
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
         assert_eq!(row.digest, Some(*blake3::hash(b"zzz!").as_bytes()));
-        assert_eq!(row.signature, signature_of_regular_file(&dest.path().join("x.jpg")).unwrap());
+        assert_eq!(
+            row.signature,
+            signature_of_regular_file(&dest.path().join("x.jpg")).unwrap()
+        );
     }
 
     #[test]
@@ -727,10 +777,12 @@ mod tests_stale {
         let dest = tempdir().unwrap();
         fs::write(dest.path().join("x.jpg"), b"new!").unwrap();
         let mut idx = Index::open_in_memory().unwrap();
-        idx.reconcile(&scan_destination(dest.path()).unwrap(), false).unwrap();
+        idx.reconcile(&scan_destination(dest.path()).unwrap(), false)
+            .unwrap();
         let d_new = *blake3::hash(b"new!").as_bytes();
         let old_row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
-        idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_new).unwrap();
+        idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_new)
+            .unwrap();
         fs::write(dest.path().join("x.jpg"), b"old!").unwrap();
         let new_sig = signature_of_regular_file(&dest.path().join("x.jpg")).unwrap();
         assert_ne!(new_sig, old_row.signature);
@@ -741,7 +793,12 @@ mod tests_stale {
         let mut diag = IndexDiagnostics::default();
         let outcome =
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Unique { preflight_digest: Some(d_new) });
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(d_new)
+            }
+        );
         assert_eq!(diag.destination_hash_bytes_read, 4);
         assert_eq!(diag.destination_digests_computed, 1);
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
@@ -754,10 +811,12 @@ mod tests_stale {
         let dest = tempdir().unwrap();
         fs::write(dest.path().join("x.jpg"), b"abcd").unwrap();
         let mut idx = Index::open_in_memory().unwrap();
-        idx.reconcile(&scan_destination(dest.path()).unwrap(), false).unwrap();
+        idx.reconcile(&scan_destination(dest.path()).unwrap(), false)
+            .unwrap();
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
         let d_src = *blake3::hash(b"zzzz").as_bytes();
-        idx.cache_digest(Path::new("x.jpg"), &row.signature, &d_src).unwrap();
+        idx.cache_digest(Path::new("x.jpg"), &row.signature, &d_src)
+            .unwrap();
         let srcdir = tempdir().unwrap();
         let source = srcdir.path().join("s.jpg");
         fs::write(&source, b"zzzz").unwrap();
@@ -765,7 +824,12 @@ mod tests_stale {
         let mut diag = IndexDiagnostics::default();
         let outcome =
             check_duplicate(dest.path(), &source, &sig, &mut idx, true, &mut diag).unwrap();
-        assert_eq!(outcome, DuplicateOutcome::Unique { preflight_digest: Some(d_src) });
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(d_src)
+            }
+        );
         assert_eq!(diag.strict_compare_bytes_read, 4);
         assert_eq!(diag.destination_hash_bytes_read, 0);
         assert_eq!(diag.destination_digests_computed, 0);
@@ -785,7 +849,8 @@ mod tests_virtual {
     fn virtual_entry_digest_match_is_authoritative() {
         let mut idx = Index::open_in_memory().unwrap();
         let d = *blake3::hash(b"abc").as_bytes();
-        idx.cache_digest(Path::new("2012/planned.jpg"), &virtual_signature(3), &d).unwrap();
+        idx.cache_digest(Path::new("2012/planned.jpg"), &virtual_signature(3), &d)
+            .unwrap();
 
         let srcdir = tempdir().unwrap();
         let source = srcdir.path().join("s.jpg");
@@ -798,7 +863,9 @@ mod tests_virtual {
             check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
         assert_eq!(
             outcome,
-            DuplicateOutcome::Duplicate { existing: PathBuf::from("2012/planned.jpg") }
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("2012/planned.jpg")
+            }
         );
         assert_eq!(diag.source_hash_bytes_read, 3);
         assert_eq!(diag.destination_hash_bytes_read, 0);
@@ -808,7 +875,9 @@ mod tests_virtual {
             check_duplicate(dest.path(), &source, &sig, &mut idx, true, &mut diag2).unwrap();
         assert_eq!(
             outcome2,
-            DuplicateOutcome::Duplicate { existing: PathBuf::from("2012/planned.jpg") }
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("2012/planned.jpg")
+            }
         );
         assert_eq!(diag2.strict_compare_bytes_read, 0);
     }

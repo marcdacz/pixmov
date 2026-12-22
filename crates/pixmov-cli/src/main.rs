@@ -7,15 +7,15 @@ use pixmov_core::config::{
 use pixmov_core::engine::RunOptions;
 use pixmov_core::template::NameTemplate;
 
-use std::fs::File;
-use std::io::{self, Write};
 use pixmov_core::engine::EventSink;
+use pixmov_core::engine::{execute, open_report_file, validate_setup};
+use pixmov_core::metadata::ExifToolProvider;
 use pixmov_core::report::{
     format_report_footer, ItemRecord, ItemStatus, RunErrorRecord, RunSummary,
 };
-use pixmov_core::engine::{execute, open_report_file, validate_setup};
-use pixmov_core::metadata::ExifToolProvider;
 use pixmov_core::report::{format_report_header, ReportHeader};
+use std::fs::File;
+use std::io::{self, Write};
 
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,31 +121,79 @@ EXAMPLES
     after_help = AFTER_HELP
 )]
 struct Cli {
-    #[arg(value_name = "SOURCE", help = "Existing readable source directory, recursively traversed")]
+    #[arg(
+        value_name = "SOURCE",
+        help = "Existing readable source directory, recursively traversed"
+    )]
     source: std::path::PathBuf,
-    #[arg(value_name = "DESTINATION", help = "Destination directory (created with missing parents on a real run)")]
+    #[arg(
+        value_name = "DESTINATION",
+        help = "Destination directory (created with missing parents on a real run)"
+    )]
     destination: std::path::PathBuf,
-    #[arg(short = 'n', long = "dry-run", help = "Plan imports without destination, index or media writes")]
+    #[arg(
+        short = 'n',
+        long = "dry-run",
+        help = "Plan imports without destination, index or media writes"
+    )]
     dry_run: bool,
-    #[arg(short = 'v', long = "verbose", help = "Print one line per item and the summary")]
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        help = "Print one line per item and the summary"
+    )]
     verbose: bool,
-    #[arg(long = "log-file", value_name = "PATH", help = "Write a filtered itemized UTF-8 report to a new file")]
+    #[arg(
+        long = "log-file",
+        value_name = "PATH",
+        help = "Write a filtered itemized UTF-8 report to a new file"
+    )]
     log_file: Option<std::path::PathBuf>,
-    #[arg(long = "log-level", value_name = "LEVEL", help = "Report log level: info, skipped, error, issues (default: info)")]
+    #[arg(
+        long = "log-level",
+        value_name = "LEVEL",
+        help = "Report log level: info, skipped, error, issues (default: info)"
+    )]
     log_level: Option<String>,
-    #[arg(long = "verify-duplicates", help = "Byte-compare matching digest candidates before skipping")]
+    #[arg(
+        long = "verify-duplicates",
+        help = "Byte-compare matching digest candidates before skipping"
+    )]
     verify_duplicates: bool,
-    #[arg(long = "rebuild-index", help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)")]
+    #[arg(
+        long = "rebuild-index",
+        help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)"
+    )]
     rebuild_index: bool,
-    #[arg(long = "config", value_name = "PATH", help = "Read configuration from PATH (conventional name: pixmov.conf)")]
+    #[arg(
+        long = "config",
+        value_name = "PATH",
+        help = "Read configuration from PATH (conventional name: pixmov.conf)"
+    )]
     config: Option<std::path::PathBuf>,
-    #[arg(long = "template", value_name = "PATTERN", help = "Override the complete folder and filename template")]
+    #[arg(
+        long = "template",
+        value_name = "PATTERN",
+        help = "Override the complete folder and filename template"
+    )]
     template: Option<String>,
-    #[arg(long = "folder-format", value_name = "PATTERN", help = "Override only the relative folder pattern (use . for destination root)")]
+    #[arg(
+        long = "folder-format",
+        value_name = "PATTERN",
+        help = "Override only the relative folder pattern (use . for destination root)"
+    )]
     folder_format: Option<String>,
-    #[arg(long = "file-format", value_name = "PATTERN", help = "Override only the filename pattern, including .{ext}")]
+    #[arg(
+        long = "file-format",
+        value_name = "PATTERN",
+        help = "Override only the filename pattern, including .{ext}"
+    )]
     file_format: Option<String>,
-    #[arg(long = "missing-date", value_name = "POLICY", help = "Missing capture date policy: skip (default) or mtime")]
+    #[arg(
+        long = "missing-date",
+        value_name = "POLICY",
+        help = "Missing capture date policy: skip (default) or mtime"
+    )]
     missing_date: Option<String>,
 }
 
@@ -159,7 +207,11 @@ struct CliFailure {
 
 impl CliFailure {
     fn new(code: &'static str, message: impl Into<String>, exit_code: i32) -> Self {
-        Self { code, message: message.into(), exit_code }
+        Self {
+            code,
+            message: message.into(),
+            exit_code,
+        }
     }
 }
 
@@ -180,8 +232,9 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         None => None,
     };
     let config = match &cli.config {
-        Some(path) => load_config_file(path)
-            .map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?,
+        Some(path) => {
+            load_config_file(path).map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?
+        }
         None => ConfigFile::default(),
     };
     let overrides = ConfigOverrides {
@@ -307,7 +360,10 @@ fn dispatch(
             destination: &prepared.destination_root,
         });
         if let Err(e) = writeln!(file, "{header}") {
-            let _ = writeln!(err, "error [REPORT_WRITE_FAILED] Could not write log file: {e}");
+            let _ = writeln!(
+                err,
+                "error [REPORT_WRITE_FAILED] Could not write log file: {e}"
+            );
             return 1;
         }
     }
@@ -388,7 +444,9 @@ mod tests_help_options {
     use tempfile::tempdir;
     struct DummyProvider;
     impl MetadataProvider for DummyProvider {
-        fn check_available(&self) -> Result<(), MetadataError> { Ok(()) }
+        fn check_available(&self) -> Result<(), MetadataError> {
+            Ok(())
+        }
         fn read_raw(&self, _path: &Path) -> Result<RawMetadata, MetadataError> {
             Ok(RawMetadata::default())
         }
@@ -396,9 +454,18 @@ mod tests_help_options {
     fn run(args: &[&str]) -> (i32, String, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run_with_args(args.iter().map(OsString::from).collect(), &DummyProvider,
-            &AtomicBool::new(false), &mut out, &mut err);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        let code = run_with_args(
+            args.iter().map(OsString::from).collect(),
+            &DummyProvider,
+            &AtomicBool::new(false),
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     }
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(args.iter().map(OsString::from)).expect("parse args")
@@ -409,11 +476,33 @@ mod tests_help_options {
         assert_eq!(code, 0);
         assert!(err.is_empty());
         for needle in [
-            "--dry-run", "--verbose", "--log-file", "--log-level", "--verify-duplicates",
-            "--rebuild-index", "--config", "--template", "--folder-format", "--file-format",
-            "--missing-date", "-n", "-v", "-h", "-V", "pixmov.conf", "missing_date",
-            "log_level", "{YYYY}", "{MMM}", "{ext}", "info", "skipped", "error", "issues",
-            "pixmov ./camera-card", "EXIT STATUS",
+            "--dry-run",
+            "--verbose",
+            "--log-file",
+            "--log-level",
+            "--verify-duplicates",
+            "--rebuild-index",
+            "--config",
+            "--template",
+            "--folder-format",
+            "--file-format",
+            "--missing-date",
+            "-n",
+            "-v",
+            "-h",
+            "-V",
+            "pixmov.conf",
+            "missing_date",
+            "log_level",
+            "{YYYY}",
+            "{MMM}",
+            "{ext}",
+            "info",
+            "skipped",
+            "error",
+            "issues",
+            "pixmov ./camera-card",
+            "EXIT STATUS",
         ] {
             assert!(out.contains(needle), "help output missing {needle:?}");
         }
@@ -436,24 +525,49 @@ mod tests_help_options {
     #[test]
     fn resolve_options_defaults_and_overrides() {
         let options = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
-        assert_eq!(options.template.folder_pattern(), "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}");
-        assert_eq!(options.template.file_pattern(), "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}");
+        assert_eq!(
+            options.template.folder_pattern(),
+            "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}"
+        );
+        assert_eq!(
+            options.template.file_pattern(),
+            "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
+        );
         assert_eq!(options.missing_date, MissingDatePolicy::Skip);
         assert_eq!(options.log_level, LogLevel::Info);
         assert!(!options.dry_run && !options.verify_duplicates && !options.rebuild_index);
         assert!(options.log_file.is_none());
         let options = resolve_options(&cli(&[
-            "pixmov", "src", "dst", "--dry-run", "--verbose", "--verify-duplicates",
-            "--rebuild-index", "--missing-date", "mtime", "--log-level", "issues",
-            "--folder-format", ".", "--file-format", "{YYYY}.{ext}",
-        ])).expect("overrides");
+            "pixmov",
+            "src",
+            "dst",
+            "--dry-run",
+            "--verbose",
+            "--verify-duplicates",
+            "--rebuild-index",
+            "--missing-date",
+            "mtime",
+            "--log-level",
+            "issues",
+            "--folder-format",
+            ".",
+            "--file-format",
+            "{YYYY}.{ext}",
+        ]))
+        .expect("overrides");
         assert!(options.dry_run && options.verify_duplicates && options.rebuild_index);
         assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(options.log_level, LogLevel::Issues);
         assert_eq!(options.template.folder_pattern(), "");
         assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
-        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--template", "{YYYY}.{ext}"]))
-            .expect("template");
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--template",
+            "{YYYY}.{ext}",
+        ]))
+        .expect("template");
         assert_eq!(options.template.folder_pattern(), "");
         assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
     }
@@ -470,19 +584,52 @@ mod tests_help_options {
         assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(options.log_level, LogLevel::Issues);
         let options = resolve_options(&cli(&[
-            "pixmov", "src", "dst", "--config", conf_arg,
-            "--missing-date", "skip", "--log-level", "error", "--folder-format", "{YYYY}",
-        ])).expect("CLI overrides config");
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_arg,
+            "--missing-date",
+            "skip",
+            "--log-level",
+            "error",
+            "--folder-format",
+            "{YYYY}",
+        ]))
+        .expect("CLI overrides config");
         assert_eq!(options.template.folder_pattern(), "{YYYY}");
         assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
         assert_eq!(options.missing_date, MissingDatePolicy::Skip);
         assert_eq!(options.log_level, LogLevel::Error);
         let cases: &[(&[&str], &str)] = &[
-            (&["pixmov", "src", "dst", "--template", "x", "--folder-format", "y"], "CONFIG_ERROR"),
-            (&["pixmov", "src", "dst", "--missing-date", "nope"], "INVALID_MISSING_DATE"),
-            (&["pixmov", "src", "dst", "--log-level", "loud"], "INVALID_LOG_LEVEL"),
-            (&["pixmov", "src", "dst", "--config", "missing.conf"], "CONFIG_ERROR"),
-            (&["pixmov", "src", "dst", "--file-format", "bad.jpg"], "INVALID_TEMPLATE"),
+            (
+                &[
+                    "pixmov",
+                    "src",
+                    "dst",
+                    "--template",
+                    "x",
+                    "--folder-format",
+                    "y",
+                ],
+                "CONFIG_ERROR",
+            ),
+            (
+                &["pixmov", "src", "dst", "--missing-date", "nope"],
+                "INVALID_MISSING_DATE",
+            ),
+            (
+                &["pixmov", "src", "dst", "--log-level", "loud"],
+                "INVALID_LOG_LEVEL",
+            ),
+            (
+                &["pixmov", "src", "dst", "--config", "missing.conf"],
+                "CONFIG_ERROR",
+            ),
+            (
+                &["pixmov", "src", "dst", "--file-format", "bad.jpg"],
+                "INVALID_TEMPLATE",
+            ),
         ];
         for (args, code) in cases {
             let failure = resolve_options(&cli(args)).expect_err(code);
@@ -491,8 +638,14 @@ mod tests_help_options {
         }
         let bad = dir.path().join("bad.conf");
         std::fs::write(&bad, "foo = 1\n").unwrap();
-        let failure = resolve_options(&cli(&["pixmov", "src", "dst", "--config", bad.to_str().unwrap()]))
-            .expect_err("unknown key");
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("unknown key");
         assert_eq!(failure.code, "CONFIG_ERROR");
         assert_eq!(failure.exit_code, 2);
     }
@@ -504,18 +657,31 @@ mod tests_flow {
     use chrono::{TimeZone, Utc};
     use pixmov_core::config::LogLevel;
     use pixmov_core::metadata::{DateProvenance, MetadataError, MetadataProvider, RawMetadata};
-    use pixmov_core::report::{IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord,
-        RunStatus, RunSummary, Timings};
+    use pixmov_core::report::{
+        IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunStatus,
+        RunSummary, Timings,
+    };
     use std::fs;
     use std::path::Path;
     use tempfile::tempdir;
 
     fn raw_ft(path: &Path) -> RawMetadata {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let file_type = match ext.as_str() {
-            "jpg" | "jpeg" => "JPEG", "png" => "PNG", "mp4" => "MP4", "mov" => "MOV", _ => "JPEG",
+            "jpg" | "jpeg" => "JPEG",
+            "png" => "PNG",
+            "mp4" => "MP4",
+            "mov" => "MOV",
+            _ => "JPEG",
         };
-        let mut raw = RawMetadata { file_type: Some(file_type.to_string()), ..RawMetadata::default() };
+        let mut raw = RawMetadata {
+            file_type: Some(file_type.to_string()),
+            ..RawMetadata::default()
+        };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if !name.starts_with("unknown") && !name.starts_with("old") {
             let date = "2012:09:09 07:36:11+08:00";
@@ -528,23 +694,41 @@ mod tests_flow {
     pub(super) struct FlowProvider;
 
     impl MetadataProvider for FlowProvider {
-        fn check_available(&self) -> Result<(), MetadataError> { Ok(()) }
-        fn read_raw(&self, path: &Path) -> Result<RawMetadata, MetadataError> { Ok(raw_ft(path)) }
+        fn check_available(&self) -> Result<(), MetadataError> {
+            Ok(())
+        }
+        fn read_raw(&self, path: &Path) -> Result<RawMetadata, MetadataError> {
+            Ok(raw_ft(path))
+        }
     }
 
-    pub(super) fn run(args: &[&str], provider: &dyn MetadataProvider, cancel: &AtomicBool) -> (i32, String, String) {
+    pub(super) fn run(
+        args: &[&str],
+        provider: &dyn MetadataProvider,
+        cancel: &AtomicBool,
+    ) -> (i32, String, String) {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_with_args(argv, provider, cancel, &mut out, &mut err);
-        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
     }
 
     fn summary_default() -> RunSummary {
         let ts = Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 12).unwrap();
-        RunSummary { status: RunStatus::Completed, dry_run: false, counters: RunCounters::default(),
-            diagnostics: IndexDiagnostics::default(), timings: Timings::default(),
-            started_at: ts, finished_at: ts }
+        RunSummary {
+            status: RunStatus::Completed,
+            dry_run: false,
+            counters: RunCounters::default(),
+            diagnostics: IndexDiagnostics::default(),
+            timings: Timings::default(),
+            started_at: ts,
+            finished_at: ts,
+        }
     }
 
     #[test]
@@ -555,17 +739,50 @@ mod tests_flow {
         let mut out = Vec::new();
         let mut err = Vec::new();
         {
-            let mut sink = CliSink { verbose: true, log_level: LogLevel::Skipped, log_file: Some(file),
-                out: &mut out, err: &mut err };
-            sink.on_item(&ItemRecord { source: "a.jpg".into(), size_bytes: 3, status: ItemStatus::Transferred {
-                target: "x.jpg".into(), provenance: DateProvenance::ExifOriginal } }).unwrap();
-            sink.on_item(&ItemRecord { source: "b.jpg".into(), size_bytes: 3,
-                status: ItemStatus::Duplicate { existing: "x.jpg".into() } }).unwrap();
-            sink.on_item(&ItemRecord { source: "n.txt".into(), size_bytes: 3,
-                status: ItemStatus::Unsupported }).unwrap();
-            sink.on_item(&ItemRecord { source: "c.jpg".into(), size_bytes: 1, status: ItemStatus::Failed {
-                code: "COPY_FAILED".into(), message: "boom".into() } }).unwrap();
-            sink.on_run_error(&RunErrorRecord { code: "RUN_X".into(), message: "bad".into() }).unwrap();
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Skipped,
+                log_file: Some(file),
+                out: &mut out,
+                err: &mut err,
+            };
+            sink.on_item(&ItemRecord {
+                source: "a.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::Transferred {
+                    target: "x.jpg".into(),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+            })
+            .unwrap();
+            sink.on_item(&ItemRecord {
+                source: "b.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::Duplicate {
+                    existing: "x.jpg".into(),
+                },
+            })
+            .unwrap();
+            sink.on_item(&ItemRecord {
+                source: "n.txt".into(),
+                size_bytes: 3,
+                status: ItemStatus::Unsupported,
+            })
+            .unwrap();
+            sink.on_item(&ItemRecord {
+                source: "c.jpg".into(),
+                size_bytes: 1,
+                status: ItemStatus::Failed {
+                    code: "COPY_FAILED".into(),
+                    message: "boom".into(),
+                },
+            })
+            .unwrap();
+            sink.on_run_error(&RunErrorRecord {
+                code: "RUN_X".into(),
+                message: "bad".into(),
+            })
+            .unwrap();
             sink.write_footer(&summary_default()).unwrap();
         }
         let text = fs::read_to_string(&log).unwrap();
@@ -586,20 +803,46 @@ mod tests_flow {
         let root = dir.path();
         let src = root.join("card");
         fs::create_dir(&src).unwrap();
-        let (code, out, err) = run(&["pixmov", src.to_str().unwrap(), src.join("archive").to_str().unwrap()],
-            &FlowProvider, &AtomicBool::new(false));
+        let (code, out, err) = run(
+            &[
+                "pixmov",
+                src.to_str().unwrap(),
+                src.join("archive").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
         assert_eq!(code, 2);
         assert!(out.is_empty());
         assert!(err.contains("error [OVERLAPPING_ROOTS]"));
         assert!(err.contains("Choose a destination outside the source tree."));
         let dest = root.join("Events");
         fs::create_dir(&dest).unwrap();
-        let (code, _, err) = run(&["pixmov", src.to_str().unwrap(), dest.to_str().unwrap(), "--log-file",
-            dest.join("x.JPG").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        let (code, _, err) = run(
+            &[
+                "pixmov",
+                src.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "--log-file",
+                dest.join("x.JPG").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
         assert_eq!(code, 2);
         assert!(err.contains("LOG_MEDIA_EXTENSION"));
-        let (code, _, err) = run(&["pixmov", src.to_str().unwrap(), dest.to_str().unwrap(), "--dry-run",
-            "--log-file", root.join("missing/run.log").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        let (code, _, err) = run(
+            &[
+                "pixmov",
+                src.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "--dry-run",
+                "--log-file",
+                root.join("missing/run.log").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
         assert_eq!(code, 2);
         assert!(err.contains("LOG_PARENT_MISSING"));
     }
@@ -616,39 +859,90 @@ mod tests_flow {
         fs::write(src.join("unknown.png"), b"F").unwrap();
         let dest = root.join("Events");
         let (src_arg, dest_arg) = (src.to_str().unwrap(), dest.to_str().unwrap());
-        let counted = |text: &str| text.lines().filter(|l| l.starts_with("PLAN ") || l.starts_with("SKIP ")
-            || l.starts_with("ERROR ")).count();
+        let counted = |text: &str| {
+            text.lines()
+                .filter(|l| {
+                    l.starts_with("PLAN ") || l.starts_with("SKIP ") || l.starts_with("ERROR ")
+                })
+                .count()
+        };
         for (level, expected) in [("info", 4), ("skipped", 3), ("error", 0), ("issues", 3)] {
             let log = root.join(format!("log-{level}.txt"));
-            let (code, out, err) = run(&["pixmov", src_arg, dest_arg, "--dry-run", "--log-file",
-                log.to_str().unwrap(), "--log-level", level], &FlowProvider, &AtomicBool::new(false));
+            let (code, out, err) = run(
+                &[
+                    "pixmov",
+                    src_arg,
+                    dest_arg,
+                    "--dry-run",
+                    "--log-file",
+                    log.to_str().unwrap(),
+                    "--log-level",
+                    level,
+                ],
+                &FlowProvider,
+                &AtomicBool::new(false),
+            );
             assert_eq!(code, 0, "level {level}: {err}");
             assert!(out.contains("Status: completed"));
             assert!(out.contains("Scanned: 4  Transferred: 0  Would transfer: 1"));
             assert!(out.contains("Bytes planned: 3"));
             let text = fs::read_to_string(&log).unwrap();
             assert_eq!(counted(&text), expected, "level {level}");
-            assert!(text.contains("Pixmov report\ndry-run\n") && text.contains(&format!("Log level: {level}")));
+            assert!(
+                text.contains("Pixmov report\ndry-run\n")
+                    && text.contains(&format!("Log level: {level}"))
+            );
             assert!(text.contains("End:") && text.contains("Index diagnostics"));
         }
         let conf = root.join("pixmov.conf");
         fs::write(&conf, "log_level = \"skipped\"\n").unwrap();
         let conf_arg = conf.to_str().unwrap();
-        let (code, _, err) = run(&["pixmov", src_arg, dest_arg, "--config", conf_arg, "--dry-run", "--log-file",
-            root.join("log-conf.txt").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        let (code, _, err) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--config",
+                conf_arg,
+                "--dry-run",
+                "--log-file",
+                root.join("log-conf.txt").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
         assert_eq!(code, 0, "{err}");
-        assert_eq!(counted(&fs::read_to_string(root.join("log-conf.txt")).unwrap()), 3);
-        let (code, _, err) = run(&["pixmov", src_arg, dest_arg, "--config", conf_arg, "--dry-run",
-            "--log-level", "info", "--log-file", root.join("log-conf2.txt").to_str().unwrap()],
-            &FlowProvider, &AtomicBool::new(false));
+        assert_eq!(
+            counted(&fs::read_to_string(root.join("log-conf.txt")).unwrap()),
+            3
+        );
+        let (code, _, err) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--config",
+                conf_arg,
+                "--dry-run",
+                "--log-level",
+                "info",
+                "--log-file",
+                root.join("log-conf2.txt").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
         assert_eq!(code, 0, "{err}");
-        assert_eq!(counted(&fs::read_to_string(root.join("log-conf2.txt")).unwrap()), 4);
+        assert_eq!(
+            counted(&fs::read_to_string(root.join("log-conf2.txt")).unwrap()),
+            4
+        );
     }
 }
 
 #[cfg(test)]
 mod tests_flow_more {
-    use super::tests_flow::{FlowProvider, run};
+    use super::tests_flow::{run, FlowProvider};
     use super::*;
     use chrono::{TimeZone, Utc};
     use pixmov_core::metadata::DateProvenance;
@@ -664,8 +958,12 @@ mod tests_flow_more {
     struct FailingWriter;
 
     impl Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> { Err(io::Error::other("writer down")) }
-        fn flush(&mut self) -> io::Result<()> { Err(io::Error::other("writer down")) }
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("writer down"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("writer down"))
+        }
     }
 
     #[test]
@@ -681,9 +979,21 @@ mod tests_flow_more {
         let mut out1 = Vec::new();
         let mut err1 = Vec::new();
         let code1 = run_with_args(
-            ["pixmov", src_arg, dest_arg, "--log-file", root.join("run1.log").to_str().unwrap()]
-                .iter().map(OsString::from).collect(),
-            &FlowProvider, &cancel, &mut out1, &mut err1);
+            [
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--log-file",
+                root.join("run1.log").to_str().unwrap(),
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+            &FlowProvider,
+            &cancel,
+            &mut out1,
+            &mut err1,
+        );
         assert_eq!(code1, 0);
         let out1 = String::from_utf8(out1).unwrap();
         let err1 = String::from_utf8(err1).unwrap();
@@ -695,17 +1005,39 @@ mod tests_flow_more {
         assert_eq!(fs::read(&copied).unwrap(), b"abc");
         let log1 = fs::read_to_string(root.join("run1.log")).unwrap();
         assert!(log1.contains("Pixmov report\nreal\n"));
-        assert!(log1.contains("COPY a.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]"));
+        assert!(log1.contains(
+            "COPY a.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]"
+        ));
         assert!(log1.contains("End:"));
         assert!(log1.contains("Scanned: 1  Transferred: 1"));
-        let (code2, out2, err2) = run(&["pixmov", src_arg, dest_arg, "--log-file",
-            root.join("run2.log").to_str().unwrap()], &FlowProvider, &AtomicBool::new(false));
+        let (code2, out2, err2) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--log-file",
+                root.join("run2.log").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
         assert_eq!(code2, 0, "{err2}");
         assert!(out2.contains("Duplicates: 1") && out2.contains("Transferred: 0"));
         let log2 = fs::read_to_string(root.join("run2.log")).unwrap();
-        assert!(log2.contains("SKIP a.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg"));
-        let (code3, out3, err3) = run(&["pixmov", src_arg, dest_arg, "--dry-run", "--log-file",
-            root.join("run3.log").to_str().unwrap()], &FlowProvider, &AtomicBool::new(true));
+        assert!(log2
+            .contains("SKIP a.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg"));
+        let (code3, out3, err3) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--dry-run",
+                "--log-file",
+                root.join("run3.log").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(true),
+        );
         assert_eq!(code3, 130, "{err3}");
         assert!(out3.contains("Status: interrupted") && out3.contains("Scanned: 0"));
         let log3 = fs::read_to_string(root.join("run3.log")).unwrap();
@@ -721,32 +1053,66 @@ mod tests_flow_more {
         let mut out = Vec::new();
         let mut err = Vec::new();
         {
-            let mut sink = CliSink { verbose: true, log_level: LogLevel::Info, log_file: Some(file),
-                out: &mut out, err: &mut err };
-            let rec = ItemRecord { source: "a.jpg".into(), size_bytes: 1, status: ItemStatus::Transferred {
-                target: "x.jpg".into(), provenance: DateProvenance::ExifOriginal } };
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: Some(file),
+                out: &mut out,
+                err: &mut err,
+            };
+            let rec = ItemRecord {
+                source: "a.jpg".into(),
+                size_bytes: 1,
+                status: ItemStatus::Transferred {
+                    target: "x.jpg".into(),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+            };
             assert!(sink.on_item(&rec).is_err());
-            let summary = RunSummary { status: RunStatus::Completed, dry_run: false,
-                counters: RunCounters::default(), diagnostics: IndexDiagnostics::default(),
+            let summary = RunSummary {
+                status: RunStatus::Completed,
+                dry_run: false,
+                counters: RunCounters::default(),
+                diagnostics: IndexDiagnostics::default(),
                 timings: Timings::default(),
                 started_at: Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 12).unwrap(),
-                finished_at: Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 13).unwrap() };
+                finished_at: Utc.with_ymd_and_hms(2026, 12, 22, 9, 42, 13).unwrap(),
+            };
             assert!(sink.write_footer(&summary).is_err());
         }
         let mut out2 = Vec::new();
         let mut err2 = Vec::new();
         let mut fw = FailingWriter;
         {
-            let mut sink = CliSink { verbose: true, log_level: LogLevel::Info, log_file: None,
-                out: &mut fw, err: &mut err2 };
-            let rec = ItemRecord { source: "a.jpg".into(), size_bytes: 0, status: ItemStatus::Unsupported };
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: None,
+                out: &mut fw,
+                err: &mut err2,
+            };
+            let rec = ItemRecord {
+                source: "a.jpg".into(),
+                size_bytes: 0,
+                status: ItemStatus::Unsupported,
+            };
             assert!(sink.on_item(&rec).is_err());
         }
         let mut fw2 = FailingWriter;
         {
-            let mut sink = CliSink { verbose: false, log_level: LogLevel::Info, log_file: None,
-                out: &mut out2, err: &mut fw2 };
-            assert!(sink.on_run_error(&RunErrorRecord { code: "X".into(), message: "m".into() }).is_err());
+            let mut sink = CliSink {
+                verbose: false,
+                log_level: LogLevel::Info,
+                log_file: None,
+                out: &mut out2,
+                err: &mut fw2,
+            };
+            assert!(sink
+                .on_run_error(&RunErrorRecord {
+                    code: "X".into(),
+                    message: "m".into()
+                })
+                .is_err());
         }
     }
 }

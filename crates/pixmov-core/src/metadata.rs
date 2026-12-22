@@ -185,10 +185,14 @@ pub fn parse_offset(input: &str) -> Option<chrono::FixedOffset> {
     let rest: String = chars.collect();
     let (hh, mm) = match rest.len() {
         2 => (rest.parse::<u32>().ok()?, 0),
-        4 => (rest[..2].parse::<u32>().ok()?, rest[2..].parse::<u32>().ok()?),
-        5 if rest.as_bytes()[2] == b':' => {
-            (rest[..2].parse::<u32>().ok()?, rest[3..].parse::<u32>().ok()?)
-        }
+        4 => (
+            rest[..2].parse::<u32>().ok()?,
+            rest[2..].parse::<u32>().ok()?,
+        ),
+        5 if rest.as_bytes()[2] == b':' => (
+            rest[..2].parse::<u32>().ok()?,
+            rest[3..].parse::<u32>().ok()?,
+        ),
         _ => return None,
     };
     if hh > 23 || mm > 59 {
@@ -207,7 +211,9 @@ pub fn parse_offset(input: &str) -> Option<chrono::FixedOffset> {
 /// and truncated. An optional timezone (`Z`/`z` or `±HH:MM`, `±HHMM`, `±HH`)
 /// may be attached directly to the time. Dates and times are validated
 /// strictly; any invalid or extra characters yield `None`.
-pub fn parse_date_time(input: &str) -> Option<(chrono::NaiveDateTime, Option<chrono::FixedOffset>)> {
+pub fn parse_date_time(
+    input: &str,
+) -> Option<(chrono::NaiveDateTime, Option<chrono::FixedOffset>)> {
     let s = input.trim();
     let b = s.as_bytes();
     if b.len() < 19 {
@@ -265,7 +271,15 @@ pub fn is_placeholder_date(dt: chrono::NaiveDateTime) -> bool {
         return true;
     }
     matches!(
-        (dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second(), dt.nanosecond()),
+        (
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            dt.nanosecond()
+        ),
         (1970, 1, 1, 0, 0, 0, 0) | (1904, 1, 1, 0, 0, 0, 0)
     )
 }
@@ -302,49 +316,56 @@ pub fn select_capture_date(
     policy: crate::config::MissingDatePolicy,
     mtime: Option<std::time::SystemTime>,
 ) -> Option<CaptureDate> {
-    let parsed: Option<(chrono::NaiveDateTime, Option<chrono::FixedOffset>, DateProvenance)> =
-        match kind {
-            MediaKind::Photo => [
-                (
-                    raw.exif_datetime_original.as_deref(),
-                    raw.exif_offset_time_original.as_deref(),
-                    DateProvenance::ExifOriginal,
-                ),
-                (
-                    raw.xmp_datetime_original.as_deref(),
-                    None,
-                    DateProvenance::XmpOriginal,
-                ),
-                (raw.exif_create_date.as_deref(), None, DateProvenance::ExifCreateDate),
-            ]
-            .into_iter()
-            .filter_map(|(value, hint, provenance)| {
-                let (datetime, offset) = parse_valid_date(value?, hint)?;
-                Some((datetime, offset, provenance))
-            })
-            .next(),
-            MediaKind::Video => [
-                (
-                    raw.quicktime_keys_creation_date.as_deref(),
-                    Some(DateProvenance::QuicktimeKeys),
-                ),
-                (
-                    raw.quicktime_userdata_datetime_original.as_deref(),
-                    Some(DateProvenance::QuicktimeUserdata),
-                ),
-                (raw.quicktime_create_date.as_deref(), None),
-            ]
-            .into_iter()
-            .filter_map(|(value, offset_prov)| {
-                let (datetime, offset) = parse_valid_date(value?, None)?;
-                let provenance = match offset_prov {
-                    Some(prov) if offset.is_some() => prov,
-                    _ => DateProvenance::QuicktimeUnzoned,
-                };
-                Some((datetime, offset, provenance))
-            })
-            .next(),
-        };
+    let parsed: Option<(
+        chrono::NaiveDateTime,
+        Option<chrono::FixedOffset>,
+        DateProvenance,
+    )> = match kind {
+        MediaKind::Photo => [
+            (
+                raw.exif_datetime_original.as_deref(),
+                raw.exif_offset_time_original.as_deref(),
+                DateProvenance::ExifOriginal,
+            ),
+            (
+                raw.xmp_datetime_original.as_deref(),
+                None,
+                DateProvenance::XmpOriginal,
+            ),
+            (
+                raw.exif_create_date.as_deref(),
+                None,
+                DateProvenance::ExifCreateDate,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(value, hint, provenance)| {
+            let (datetime, offset) = parse_valid_date(value?, hint)?;
+            Some((datetime, offset, provenance))
+        })
+        .next(),
+        MediaKind::Video => [
+            (
+                raw.quicktime_keys_creation_date.as_deref(),
+                Some(DateProvenance::QuicktimeKeys),
+            ),
+            (
+                raw.quicktime_userdata_datetime_original.as_deref(),
+                Some(DateProvenance::QuicktimeUserdata),
+            ),
+            (raw.quicktime_create_date.as_deref(), None),
+        ]
+        .into_iter()
+        .filter_map(|(value, offset_prov)| {
+            let (datetime, offset) = parse_valid_date(value?, None)?;
+            let provenance = match offset_prov {
+                Some(prov) if offset.is_some() => prov,
+                _ => DateProvenance::QuicktimeUnzoned,
+            };
+            Some((datetime, offset, provenance))
+        })
+        .next(),
+    };
 
     if let Some((datetime, offset, provenance)) = parsed {
         return Some(CaptureDate {
@@ -402,7 +423,10 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
 /// extension. A missing file type is [`MetadataError::MalformedOutput`]; a
 /// mismatch or an unrecognized/absent extension is
 /// [`MetadataError::InvalidMedia`].
-pub fn validate_media_format(path: &std::path::Path, raw: &RawMetadata) -> Result<(), MetadataError> {
+pub fn validate_media_format(
+    path: &std::path::Path,
+    raw: &RawMetadata,
+) -> Result<(), MetadataError> {
     let expected = match lowercase_extension(path).as_deref() {
         Some("jpg") | Some("jpeg") => "JPEG",
         Some("png") => "PNG",
@@ -562,7 +586,10 @@ mod tests_classify {
 
     #[test]
     fn lowercase_extension_cases() {
-        assert_eq!(lowercase_extension(Path::new("A/B.JPG")).as_deref(), Some("jpg"));
+        assert_eq!(
+            lowercase_extension(Path::new("A/B.JPG")).as_deref(),
+            Some("jpg")
+        );
         assert_eq!(lowercase_extension(Path::new("noext")), None);
     }
 
@@ -610,7 +637,10 @@ mod tests_dates {
         let (_, off) = parse_date_time("2012:09:09 07:36:11").expect("plain");
         assert_eq!(off, None);
         let (dt, off) = parse_date_time("2012-09-09T07:36:11.123456").expect("fraction");
-        assert_eq!((dt.hour(), dt.minute(), dt.second(), dt.nanosecond()), (7, 36, 11, 0));
+        assert_eq!(
+            (dt.hour(), dt.minute(), dt.second(), dt.nanosecond()),
+            (7, 36, 11, 0)
+        );
         assert_eq!(off, None);
         let (_, o) = parse_date_time("2013:04:05 06:07:08+09:00").expect("embedded offset");
         assert_eq!(o.unwrap().local_minus_utc(), 32400);
@@ -638,7 +668,8 @@ mod tests_dates {
         let d = |y: i32, mo: u32, day: u32, h: u32, mi: u32, s: u32| {
             chrono::NaiveDateTime::new(
                 chrono::NaiveDate::from_ymd_opt(y, mo, day).unwrap(),
-                chrono::NaiveTime::from_hms_opt(h, mi, s).unwrap())
+                chrono::NaiveTime::from_hms_opt(h, mi, s).unwrap(),
+            )
         };
         assert!(is_placeholder_date(d(1970, 1, 1, 0, 0, 0)));
         assert!(is_placeholder_date(d(1904, 1, 1, 0, 0, 0)));
@@ -679,7 +710,12 @@ mod tests_select {
         select_capture_date(kind, raw, MissingDatePolicy::Skip, None)
     }
 
-    fn photo(exif: Option<&str>, hint: Option<&str>, xmp: Option<&str>, create: Option<&str>) -> RawMetadata {
+    fn photo(
+        exif: Option<&str>,
+        hint: Option<&str>,
+        xmp: Option<&str>,
+        create: Option<&str>,
+    ) -> RawMetadata {
         RawMetadata {
             exif_datetime_original: exif.map(str::to_string),
             exif_offset_time_original: hint.map(str::to_string),
@@ -700,45 +736,167 @@ mod tests_select {
 
     #[test]
     fn photo_precedence_and_fallbacks() {
-        let got = select(MediaKind::Photo, &photo(Some("2012:09:09 07:36:11"), Some("+08:00"), Some("2013:04:05 06:07:08+09:00"), None)).unwrap();
-        assert_eq!((got.provenance, got.datetime, off(got.offset)),
-                   (DateProvenance::ExifOriginal, dt(2012, 9, 9, 7, 36, 11), Some(28800)));
-        let got = select(MediaKind::Photo, &photo(Some("2012:09:09 07:36:11+09:00"), Some("+08:00"), None, None)).unwrap();
-        assert_eq!((got.provenance, off(got.offset)), (DateProvenance::ExifOriginal, Some(32400)));
-        let got = select(MediaKind::Photo, &photo(Some("2012:99:99 99:99:99"), None, Some("2013:04:05 06:07:08+09:00"), Some("2011:01:02 03:04:05"))).unwrap();
-        assert_eq!((got.provenance, got.datetime, off(got.offset)),
-                   (DateProvenance::XmpOriginal, dt(2013, 4, 5, 6, 7, 8), Some(32400)));
-        let got = select(MediaKind::Photo, &photo(Some("2012:99:99 99:99:99"), None, Some("garbage"), Some("2011:01:02 03:04:05"))).unwrap();
-        assert_eq!((got.provenance, got.datetime, got.offset),
-                   (DateProvenance::ExifCreateDate, dt(2011, 1, 2, 3, 4, 5), None));
-        assert_eq!(select(MediaKind::Photo, &photo(Some("2012:99:99 99:99:99"), None, Some("garbage"), Some("0000:00:00 00:00:00"))), None);
+        let got = select(
+            MediaKind::Photo,
+            &photo(
+                Some("2012:09:09 07:36:11"),
+                Some("+08:00"),
+                Some("2013:04:05 06:07:08+09:00"),
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::ExifOriginal,
+                dt(2012, 9, 9, 7, 36, 11),
+                Some(28800)
+            )
+        );
+        let got = select(
+            MediaKind::Photo,
+            &photo(
+                Some("2012:09:09 07:36:11+09:00"),
+                Some("+08:00"),
+                None,
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::ExifOriginal, Some(32400))
+        );
+        let got = select(
+            MediaKind::Photo,
+            &photo(
+                Some("2012:99:99 99:99:99"),
+                None,
+                Some("2013:04:05 06:07:08+09:00"),
+                Some("2011:01:02 03:04:05"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::XmpOriginal,
+                dt(2013, 4, 5, 6, 7, 8),
+                Some(32400)
+            )
+        );
+        let got = select(
+            MediaKind::Photo,
+            &photo(
+                Some("2012:99:99 99:99:99"),
+                None,
+                Some("garbage"),
+                Some("2011:01:02 03:04:05"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, got.offset),
+            (
+                DateProvenance::ExifCreateDate,
+                dt(2011, 1, 2, 3, 4, 5),
+                None
+            )
+        );
+        assert_eq!(
+            select(
+                MediaKind::Photo,
+                &photo(
+                    Some("2012:99:99 99:99:99"),
+                    None,
+                    Some("garbage"),
+                    Some("0000:00:00 00:00:00")
+                )
+            ),
+            None
+        );
     }
 
     #[test]
     fn photo_missing_date_policy() {
         let empty = photo(None, None, None, None);
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let got = select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, Some(t)).unwrap();
-        assert_eq!((got.provenance, got.datetime, off(got.offset)),
-                   (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0)));
-        assert_eq!(select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, None), None);
+        let got = select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, Some(t))
+            .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0))
+        );
+        assert_eq!(
+            select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, None),
+            None
+        );
     }
 
     #[test]
     fn video_precedence_and_fallbacks() {
-        let got = select(MediaKind::Video, &video(Some("2012:09:09 07:36:11+08:00"), None, None)).unwrap();
-        assert_eq!((got.provenance, got.datetime, off(got.offset)),
-                   (DateProvenance::QuicktimeKeys, dt(2012, 9, 9, 7, 36, 11), Some(28800)));
-        let got = select(MediaKind::Video, &video(Some("2012:09:09 07:36:11"), None, None)).unwrap();
-        assert_eq!((got.provenance, off(got.offset)), (DateProvenance::QuicktimeUnzoned, None));
-        let got = select(MediaKind::Video, &video(Some("0000:00:00 00:00:00"), Some("2012:09:09 07:36:11+08:00"), None)).unwrap();
-        assert_eq!((got.provenance, got.datetime, off(got.offset)),
-                   (DateProvenance::QuicktimeUserdata, dt(2012, 9, 9, 7, 36, 11), Some(28800)));
-        let got = select(MediaKind::Video, &video(None, Some("2012:09:09 07:36:11"), None)).unwrap();
-        assert_eq!((got.provenance, off(got.offset)), (DateProvenance::QuicktimeUnzoned, None));
-        let got = select(MediaKind::Video, &video(None, None, Some("2012:09:09 07:36:11"))).unwrap();
-        assert_eq!((got.provenance, got.datetime, off(got.offset)),
-                   (DateProvenance::QuicktimeUnzoned, dt(2012, 9, 9, 7, 36, 11), None));
+        let got = select(
+            MediaKind::Video,
+            &video(Some("2012:09:09 07:36:11+08:00"), None, None),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::QuicktimeKeys,
+                dt(2012, 9, 9, 7, 36, 11),
+                Some(28800)
+            )
+        );
+        let got = select(
+            MediaKind::Video,
+            &video(Some("2012:09:09 07:36:11"), None, None),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::QuicktimeUnzoned, None)
+        );
+        let got = select(
+            MediaKind::Video,
+            &video(
+                Some("0000:00:00 00:00:00"),
+                Some("2012:09:09 07:36:11+08:00"),
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::QuicktimeUserdata,
+                dt(2012, 9, 9, 7, 36, 11),
+                Some(28800)
+            )
+        );
+        let got = select(
+            MediaKind::Video,
+            &video(None, Some("2012:09:09 07:36:11"), None),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::QuicktimeUnzoned, None)
+        );
+        let got = select(
+            MediaKind::Video,
+            &video(None, None, Some("2012:09:09 07:36:11")),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::QuicktimeUnzoned,
+                dt(2012, 9, 9, 7, 36, 11),
+                None
+            )
+        );
         assert_eq!(select(MediaKind::Video, &video(None, None, None)), None);
     }
 }
@@ -764,35 +922,69 @@ mod tests_json {
     fn parses_all_known_keys_ignores_unknown_and_non_string() {
         let raw = parse_exiftool_json(FULL).expect("full sample");
         assert_eq!(raw.file_type.as_deref(), Some("JPEG"));
-        assert_eq!(raw.exif_datetime_original.as_deref(), Some("2012:09:09 07:36:11"));
+        assert_eq!(
+            raw.exif_datetime_original.as_deref(),
+            Some("2012:09:09 07:36:11")
+        );
         assert_eq!(raw.exif_offset_time_original.as_deref(), Some("+08:00"));
         assert_eq!(raw.exif_create_date.as_deref(), Some("2011:01:02 03:04:05"));
-        assert_eq!(raw.xmp_datetime_original.as_deref(), Some("2013:04:05 06:07:08+09:00"));
-        assert_eq!(raw.quicktime_keys_creation_date.as_deref(), Some("2012:09:09 07:36:11+08:00"));
-        assert_eq!(raw.quicktime_userdata_datetime_original.as_deref(), Some("2012:09:09 07:36:11+08:00"));
-        assert_eq!(raw.quicktime_create_date.as_deref(), Some("2011:01:02 03:04:05"));
+        assert_eq!(
+            raw.xmp_datetime_original.as_deref(),
+            Some("2013:04:05 06:07:08+09:00")
+        );
+        assert_eq!(
+            raw.quicktime_keys_creation_date.as_deref(),
+            Some("2012:09:09 07:36:11+08:00")
+        );
+        assert_eq!(
+            raw.quicktime_userdata_datetime_original.as_deref(),
+            Some("2012:09:09 07:36:11+08:00")
+        );
+        assert_eq!(
+            raw.quicktime_create_date.as_deref(),
+            Some("2011:01:02 03:04:05")
+        );
     }
 
     #[test]
     fn parse_errors_are_malformed_output() {
         for bad in ["not json", "[]", "[{},{}]", "[42]", "{}"] {
-            assert!(matches!(parse_exiftool_json(bad), Err(MetadataError::MalformedOutput(_))), "input {bad:?}");
+            assert!(
+                matches!(
+                    parse_exiftool_json(bad),
+                    Err(MetadataError::MalformedOutput(_))
+                ),
+                "input {bad:?}"
+            );
         }
     }
 
     fn raw_with(file_type: Option<&str>) -> RawMetadata {
-        RawMetadata { file_type: file_type.map(str::to_string), ..Default::default() }
+        RawMetadata {
+            file_type: file_type.map(str::to_string),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn validate_media_format_accepts_correct_pairs() {
         for (name, ft) in [
-            ("a.jpg", "JPEG"), ("a.jpeg", "JPEG"), ("a.png", "PNG"),
-            ("a.heic", "HEIC"), ("a.heif", "HEIF"),
-            ("a.tif", "TIFF"), ("a.tiff", "TIFF"), ("a.dng", "DNG"),
-            ("a.mov", "MOV"), ("a.mp4", "MP4"), ("a.m4v", "M4V"),
+            ("a.jpg", "JPEG"),
+            ("a.jpeg", "JPEG"),
+            ("a.png", "PNG"),
+            ("a.heic", "HEIC"),
+            ("a.heif", "HEIF"),
+            ("a.tif", "TIFF"),
+            ("a.tiff", "TIFF"),
+            ("a.dng", "DNG"),
+            ("a.mov", "MOV"),
+            ("a.mp4", "MP4"),
+            ("a.m4v", "M4V"),
         ] {
-            assert!(validate_media_format(Path::new(name), &raw_with(Some(ft))).is_ok(), "{name}");
+            assert!(
+                validate_media_format(Path::new(name), &raw_with(Some(ft))).is_ok(),
+                "{name}"
+            );
         }
     }
 
@@ -802,11 +994,18 @@ mod tests_json {
             Err(MetadataError::InvalidMedia { detected, .. }) => assert_eq!(detected, "TXT"),
             other => panic!("expected InvalidMedia with TXT, got {other:?}"),
         }
-        assert!(matches!(validate_media_format(Path::new("a.jpg"), &raw_with(None)),
-                         Err(MetadataError::MalformedOutput(_))));
+        assert!(matches!(
+            validate_media_format(Path::new("a.jpg"), &raw_with(None)),
+            Err(MetadataError::MalformedOutput(_))
+        ));
         for p in ["noext", "a.txt", "a.gif"] {
-            assert!(matches!(validate_media_format(Path::new(p), &raw_with(Some("JPEG"))),
-                             Err(MetadataError::InvalidMedia { .. })), "path {p}");
+            assert!(
+                matches!(
+                    validate_media_format(Path::new(p), &raw_with(Some("JPEG"))),
+                    Err(MetadataError::InvalidMedia { .. })
+                ),
+                "path {p}"
+            );
         }
     }
 }
@@ -829,14 +1028,20 @@ mod tests_provider {
         let ok = script(dir.path(), "ok.sh", "echo 13.68");
         assert!(ExifToolProvider::with_binary(&ok).check_available().is_ok());
         let bad = script(dir.path(), "bad.sh", "exit 1");
-        assert!(matches!(ExifToolProvider::with_binary(&bad).check_available(),
-            Err(MetadataError::Unavailable(_))));
+        assert!(matches!(
+            ExifToolProvider::with_binary(&bad).check_available(),
+            Err(MetadataError::Unavailable(_))
+        ));
         let empty = script(dir.path(), "empty.sh", "true");
-        assert!(matches!(ExifToolProvider::with_binary(&empty).check_available(),
-            Err(MetadataError::Unavailable(_))));
+        assert!(matches!(
+            ExifToolProvider::with_binary(&empty).check_available(),
+            Err(MetadataError::Unavailable(_))
+        ));
         let missing = dir.path().join("no-such-binary");
-        assert!(matches!(ExifToolProvider::with_binary(&missing).check_available(),
-            Err(MetadataError::Unavailable(_))));
+        assert!(matches!(
+            ExifToolProvider::with_binary(&missing).check_available(),
+            Err(MetadataError::Unavailable(_))
+        ));
     }
 
     #[test]
@@ -844,13 +1049,22 @@ mod tests_provider {
         let dir = tempfile::tempdir().unwrap();
         let capture = dir.path().join("capture.txt");
         let json = r#"[{"File:FileType":"JPEG","ExifIFD:DateTimeOriginal":"2012:09:09 07:36:11","ExifIFD:OffsetTimeOriginal":"+08:00"}]"#;
-        let body = format!("printf '%s ' \"$@\" > '{}'\necho '{}'", capture.display(), json);
+        let body = format!(
+            "printf '%s ' \"$@\" > '{}'\necho '{}'",
+            capture.display(),
+            json
+        );
         let bin = script(dir.path(), "meta.sh", &body);
         let file = dir.path().join("a.jpg");
         std::fs::write(&file, b"jpeg-bytes").unwrap();
-        let raw = ExifToolProvider::with_binary(&bin).read_raw(&file).expect("read_raw ok");
+        let raw = ExifToolProvider::with_binary(&bin)
+            .read_raw(&file)
+            .expect("read_raw ok");
         assert_eq!(raw.file_type.as_deref(), Some("JPEG"));
-        assert_eq!(raw.exif_datetime_original.as_deref(), Some("2012:09:09 07:36:11"));
+        assert_eq!(
+            raw.exif_datetime_original.as_deref(),
+            Some("2012:09:09 07:36:11")
+        );
         assert_eq!(raw.exif_offset_time_original.as_deref(), Some("+08:00"));
         let cap = std::fs::read_to_string(&capture).unwrap();
         assert!(cap.contains("-j -G1 -a -s"), "capture: {cap}");
@@ -865,12 +1079,16 @@ mod tests_provider {
         std::fs::write(&file, b"x").unwrap();
         let noisy = script(dir.path(), "noisy.sh", "echo boom >&2\nexit 2");
         match ExifToolProvider::with_binary(&noisy).read_raw(&file) {
-            Err(MetadataError::ProviderFailed { message, .. }) => assert!(message.contains("boom"), "{message}"),
+            Err(MetadataError::ProviderFailed { message, .. }) => {
+                assert!(message.contains("boom"), "{message}")
+            }
             other => panic!("expected ProviderFailed, got {other:?}"),
         }
         let quiet = script(dir.path(), "quiet.sh", "exit 3");
         match ExifToolProvider::with_binary(&quiet).read_raw(&file) {
-            Err(MetadataError::ProviderFailed { message, .. }) => assert!(message.contains("status"), "{message}"),
+            Err(MetadataError::ProviderFailed { message, .. }) => {
+                assert!(message.contains("status"), "{message}")
+            }
             other => panic!("expected ProviderFailed, got {other:?}"),
         }
     }
@@ -881,8 +1099,10 @@ mod tests_provider {
         let file = dir.path().join("a.jpg");
         std::fs::write(&file, b"x").unwrap();
         let junk = script(dir.path(), "junk.sh", "echo not-json");
-        assert!(matches!(ExifToolProvider::with_binary(&junk).read_raw(&file),
-            Err(MetadataError::MalformedOutput(_))));
+        assert!(matches!(
+            ExifToolProvider::with_binary(&junk).read_raw(&file),
+            Err(MetadataError::MalformedOutput(_))
+        ));
     }
 
     #[test]
@@ -891,7 +1111,9 @@ mod tests_provider {
         let file = dir.path().join("a.jpg");
         std::fs::write(&file, b"x").unwrap();
         let missing = dir.path().join("no-exiftool");
-        assert!(matches!(ExifToolProvider::with_binary(&missing).read_raw(&file),
-            Err(MetadataError::Spawn(_))));
+        assert!(matches!(
+            ExifToolProvider::with_binary(&missing).read_raw(&file),
+            Err(MetadataError::Spawn(_))
+        ));
     }
 }
