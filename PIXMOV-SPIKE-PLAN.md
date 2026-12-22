@@ -345,27 +345,27 @@ PM-01A is **ready**; the remaining tasks are blocked by their listed prerequisit
 
 | Task | Outcome | Prerequisites | Status |
 | --- | --- | --- | --- |
-| PM-01A | [Real-runtime feasibility and baseline](#pm-01a--real-runtime-feasibility) | Finalized PM-01 rev 1 | Ready |
-| PM-01B | [CLI, traversal and core scaffolding](#pm-01b--cli-traversal-and-core-scaffolding) | PM-01A | Blocked |
-| PM-01C | [Date extraction and naming](#pm-01c--date-extraction-and-naming) | PM-01A, PM-01B | Blocked |
-| PM-01D | [Exact duplicate detection and publication](#pm-01d--duplicate-detection-and-publication) | PM-01B, PM-01C | Blocked |
-| PM-01E | [Reports and end-to-end validation](#pm-01e--reports-and-end-to-end-validation) | PM-01D | Blocked |
+| PM-01A | [Real-runtime feasibility and baseline](#pm-01a--real-runtime-feasibility) | Finalized PM-01 rev 1 | Done (revision `d08b635`) |
+| PM-01B | [CLI, traversal and core scaffolding](#pm-01b--cli-traversal-and-core-scaffolding) | PM-01A | Done (revision `d08b635`) |
+| PM-01C | [Date extraction and naming](#pm-01c--date-extraction-and-naming) | PM-01A, PM-01B | Done (revision `d08b635`) |
+| PM-01D | [Exact duplicate detection and publication](#pm-01d--duplicate-detection-and-publication) | PM-01B, PM-01C | Done (revision `d08b635`) |
+| PM-01E | [Reports and end-to-end validation](#pm-01e--reports-and-end-to-end-validation) | PM-01D | Done (revision `d08b635`) |
 
 ```mermaid
 flowchart LR
-    A[PM-01A · Runtime probe · Ready] --> B[PM-01B · Scan and CLI · Blocked]
-    A --> C[PM-01C · Capture time and naming · Blocked]
+    A[PM-01A · Runtime probe · Done] --> B[PM-01B · Scan and CLI · Done]
+    A --> C[PM-01C · Capture time and naming · Done]
     B --> C
-    B --> D[PM-01D · Deduplicate and publish · Blocked]
+    B --> D[PM-01D · Deduplicate and publish · Done]
     C --> D
-    D --> E[PM-01E · Report and validate · Blocked]
+    D --> E[PM-01E · Report and validate · Done]
 ```
 
 Legend — solid arrows are blocking prerequisites. The table links to each authoritative task section. This diagram covers the standalone import feature only.
 
 ### PM-01A — Real-runtime feasibility
 
-**Status:** Ready. Implementation revision and acceptance-criterion evidence pending.
+**Status:** Done at implementation revision `d08b635`. Evidence: `evidence/pm-01a/` (versions, ExifTool matrix, timezone checks, immutability, filesystem probe, FINDINGS.md), `probe/fixtures/`, and the validated unit-only coverage gate in `evidence/pm-01e/coverage-gate.txt`.
 
 Set up a local Rust workspace compatible with Pixierge's Rust 2021 edition. Record the version and available components. Install or locate ExifTool in the implementation environment and establish a reproducible real-format fixture matrix. Generate synthetic JPEG, PNG, HEIC/HEIF, TIFF and DNG candidates using appropriate tools or clearly licensed test fixtures; generate short real MOV/MP4/M4V videos with controllable metadata. Use verified containers, not renamed extensions. Run ExifTool against each with embedded capture time, absent date, one malformed value and representative offset/timezone cases. Verify actual tags and JSON; separately check JPEG vs JPEG alias and TIFF extension aliases. Confirm source files remain byte-identical after reads.
 
@@ -377,7 +377,7 @@ Demo: terminal output showing each tag and computed path for one real photo and 
 
 ### PM-01B — CLI, traversal and core scaffolding
 
-**Status:** Blocked by PM-01A. Implementation revision and acceptance-criterion evidence pending.
+**Status:** Done at implementation revision `d08b635`. Evidence: `config.rs`, `scan.rs`, `engine.rs`, `main.rs` unit tests; `tests/cli_contract.rs`; `evidence/pm-01e/gates.txt` and `smoke-transcript.txt`.
 
 Implement the command and config validation from section 3. Centralize the extension classification and recursive discovery without following symlinks. Build the reusable engine skeleton.
 
@@ -390,7 +390,7 @@ Demo: command help, one invalid root, and nested dry traversal with fixture file
 
 ### PM-01C — Date extraction and naming
 
-**Status:** Blocked by PM-01A and PM-01B. Implementation revision and acceptance-criterion evidence pending.
+**Status:** Done at implementation revision `d08b635`. Evidence: `metadata.rs` and `template.rs` unit tests; `tests/real_formats.rs`; `tests/real_timezone.rs`; `probe/fixtures/`.
 
 Implement the verified metadata adapter and capture-date selection rules in section 4. Implement strict template parsing and safe path generation.
 
@@ -402,7 +402,7 @@ Demo: one date-bearing JPEG, video with offset, and missing-date photo run with 
 
 ### PM-01D — Duplicate detection and publication
 
-**Status:** Blocked by PM-01B and PM-01C. Implementation revision and acceptance-criterion evidence pending.
+**Status:** Done at implementation revision `d08b635`. Evidence: `index.rs`, `duplicate.rs`, `transfer.rs`, `engine.rs` tests; `tests/section8_flow.rs`, `tests/section8_failure.rs`, `tests/cli_lock_recovery.rs`, `tests/cli_interrupt.rs`; `evidence/pm-01e/benchmark.txt` and `REPORT.md`.
 
 Implement the persistent SQLite index and schema, single-pass inventory reconciliation, lazy fingerprints, default digest matching, and optional strict byte comparison. Implement collision handling, source-change detection, staged copy, integrity verification, no-replace publication, locking and cancellation.
 
@@ -416,7 +416,7 @@ Demo: same-second collision and duplicate across folders; interrupt a staged tra
 
 ### PM-01E — Reports and end-to-end validation
 
-**Status:** Blocked by PM-01D. Implementation revision and acceptance-criterion evidence pending.
+**Status:** Done at implementation revision `d08b635`. Evidence: `report.rs` and CLI sink tests; `tests/section8_levels.rs`; `evidence/pm-01e/gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, `smoke-transcript.txt`, `REPORT.md`; repository `README.md` and compiled `pixmov --help`.
 
 Implement reporting and final CLI wiring. Supply comprehensive `--help` and a repository `README.md`, and complete the private evidence record.
 
@@ -505,4 +505,4 @@ Deferred items include fuzzy deduplication, continuous filesystem monitoring, pe
 
 > Implement Pixmov from `PIXMOV-SPIKE-PLAN.md` (PM-01) in the approved workspace using finalized revision 1 as the scope authorization. Start with PM-01A and keep evidence of the real format, timestamp and filesystem probes. Follow PM-01B through PM-01E and the acceptance criteria. Use Rust with a reusable core and thin CLI binary. Preserve source originals; make dry run, persistent SQLite-backed full-content digest duplicate detection with optional strict verification, automatic destination folder creation, collision handling and report counters work end to end. Surface any required contract changes to the owner with probe evidence, and continue other authorized work. Provide full validation logs, passing unit-only line coverage of at least 90%, per-file coverage and scenario test evidence, implementation revision, reproducible CLI examples, comprehensive `--help`, and a repository-root `README.md`. Do not push without explicit permission. Keep private plan and test evidence outside public commits.
 
-**Plan status:** Finalized revision 1. The owner requested the completed plan and implementation handoff on 2026-12-22. PM-01A is ready to execute; implementation source revision and per-criterion execution evidence remain pending. The format/date and filesystem capabilities are to be verified in PM-01A. Recording is not required for this CLI feature.
+**Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23). Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, and `smoke-transcript.txt`. Unit-only coverage: 92.73% lines (workspace), 187 tests passing (166 core unit, 8 CLI unit, 13 integration). No contract deviations were required, all formats/dates were verified in PM-01A, and the repository remains local (not pushed). Recording is not required for this CLI feature.
