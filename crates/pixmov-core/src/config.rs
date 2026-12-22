@@ -1,0 +1,774 @@
+//! Configuration loading, parsing, and effective-settings resolution.
+//!
+//! Configuration files are TOML with a small, fixed set of string keys:
+//! `template`, `missing_date`, and `log_level`. Comment lines starting with
+//! `#` are ignored by the TOML parser. CLI-style overrides are merged on top
+//! of the file configuration by [`resolve_settings`], where CLI values win
+//! over file values, and file values win over defaults.
+
+use std::fs;
+use std::path::Path;
+
+/// Default destination template used when no other template is configured.
+pub const DEFAULT_TEMPLATE: &str =
+    "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}";
+
+/// Verbosity of reporting during a transfer run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    /// Report everything relevant to the transfer.
+    Info,
+    /// Report items that were skipped.
+    Skipped,
+    /// Report errors only.
+    Error,
+    /// Report issues (skipped items and errors).
+    Issues,
+}
+
+impl LogLevel {
+    /// Parse a log level from its lowercase name, ignoring surrounding whitespace.
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s.trim() {
+            "info" => Ok(LogLevel::Info),
+            "skipped" => Ok(LogLevel::Skipped),
+            "error" => Ok(LogLevel::Error),
+            "issues" => Ok(LogLevel::Issues),
+            other => Err(ConfigError::InvalidLogLevel(other.to_string())),
+        }
+    }
+
+    /// The canonical lowercase name of this log level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LogLevel::Info => "info",
+            LogLevel::Skipped => "skipped",
+            LogLevel::Error => "error",
+            LogLevel::Issues => "issues",
+        }
+    }
+
+    /// Whether transfers may be performed at this log level.
+    pub fn allows_transfer(&self) -> bool {
+        matches!(self, LogLevel::Info)
+    }
+
+    /// Whether skipped items may be reported at this log level.
+    pub fn allows_skip(&self) -> bool {
+        matches!(self, LogLevel::Info | LogLevel::Skipped | LogLevel::Issues)
+    }
+
+    /// Whether errors may be reported at this log level.
+    pub fn allows_error(&self) -> bool {
+        matches!(self, LogLevel::Info | LogLevel::Error | LogLevel::Issues)
+    }
+}
+
+impl std::fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What to do when a file's creation date cannot be determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingDatePolicy {
+    /// Skip files without a discoverable date.
+    Skip,
+    /// Fall back to the file modification time.
+    Mtime,
+}
+
+impl MissingDatePolicy {
+    /// Parse a policy from its lowercase name, ignoring surrounding whitespace.
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s.trim() {
+            "skip" => Ok(MissingDatePolicy::Skip),
+            "mtime" => Ok(MissingDatePolicy::Mtime),
+            other => Err(ConfigError::InvalidMissingDate(other.to_string())),
+        }
+    }
+
+    /// The canonical lowercase name of this policy.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MissingDatePolicy::Skip => "skip",
+            MissingDatePolicy::Mtime => "mtime",
+        }
+    }
+}
+
+impl std::fmt::Display for MissingDatePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Settings loaded from a configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFile {
+    /// Destination template; see [`DEFAULT_TEMPLATE`].
+    pub template: String,
+    /// Policy for files without a discoverable date.
+    pub missing_date: MissingDatePolicy,
+    /// Reporting verbosity.
+    pub log_level: LogLevel,
+}
+
+impl Default for ConfigFile {
+    fn default() -> Self {
+        ConfigFile {
+            template: DEFAULT_TEMPLATE.to_string(),
+            missing_date: MissingDatePolicy::Skip,
+            log_level: LogLevel::Info,
+        }
+    }
+}
+
+/// Command-line overrides applied on top of a [`ConfigFile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigOverrides {
+    /// Full destination template override; conflicts with the format overrides.
+    pub template: Option<String>,
+    /// Folder-part override (everything before the final `/` in the template).
+    pub folder_format: Option<String>,
+    /// File-part override (everything after the final `/` in the template).
+    pub file_format: Option<String>,
+    /// Missing-date policy override.
+    pub missing_date: Option<MissingDatePolicy>,
+    /// Log-level override.
+    pub log_level: Option<LogLevel>,
+}
+
+/// Configuration after merging file settings with CLI overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveSettings {
+    /// Folder part of the destination template; `""` means the destination root.
+    pub folder_format: String,
+    /// File part of the destination template.
+    pub file_format: String,
+    /// Policy for files without a discoverable date.
+    pub missing_date: MissingDatePolicy,
+    /// Reporting verbosity.
+    pub log_level: LogLevel,
+}
+
+/// Errors produced while loading or resolving configuration.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The configuration file could not be read.
+    #[error("Could not read configuration file: {0}")]
+    Read(String),
+    /// The configuration file is not valid TOML.
+    #[error("Invalid configuration syntax: {0}")]
+    Syntax(String),
+    /// The configuration file contains an unrecognized key.
+    #[error("Unknown configuration key `{0}`.")]
+    UnknownKey(String),
+    /// A configuration key was given a non-string value.
+    #[error("Configuration key `{key}` must be a string value.")]
+    NonStringValue { key: String },
+    /// The log level value is not one of the known levels.
+    #[error("Invalid log level `{0}`. Expected one of: info, skipped, error, issues.")]
+    InvalidLogLevel(String),
+    /// The missing-date policy value is not `skip` or `mtime`.
+    #[error("Invalid missing-date policy `{0}`. Expected `skip` or `mtime`.")]
+    InvalidMissingDate(String),
+    /// `--template` was combined with `--folder-format` or `--file-format`.
+    #[error("--template cannot be combined with --folder-format or --file-format.")]
+    ConflictingTemplateOptions,
+}
+
+/// Parse configuration from a TOML string.
+///
+/// Only the keys `template`, `missing_date`, and `log_level` are allowed, and
+/// every value must be a string. An empty (or comment-only) document yields
+/// the default configuration.
+pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
+    let table = match text.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(err) => return Err(ConfigError::Syntax(err.to_string())),
+    };
+
+    // Reject unknown keys before inspecting values so that the error does not
+    // depend on map iteration order.
+    for key in table.keys() {
+        if !matches!(key.as_str(), "template" | "missing_date" | "log_level") {
+            return Err(ConfigError::UnknownKey(key.clone()));
+        }
+    }
+
+    let mut config = ConfigFile::default();
+    for (key, value) in table {
+        let value = value
+            .as_str()
+            .ok_or_else(|| ConfigError::NonStringValue { key: key.clone() })?;
+        match key.as_str() {
+            "template" => config.template = value.to_string(),
+            "missing_date" => config.missing_date = MissingDatePolicy::parse(value)?,
+            "log_level" => config.log_level = LogLevel::parse(value)?,
+            _ => unreachable!("keys are validated above"),
+        }
+    }
+    Ok(config)
+}
+
+/// Load and parse the configuration file at `path`.
+pub fn load_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
+    let text =
+        fs::read_to_string(path).map_err(|err| ConfigError::Read(err.to_string()))?;
+    parse_config_str(&text)
+}
+
+/// Merge CLI overrides onto file configuration.
+///
+/// `overrides.template` may not be combined with `folder_format` or
+/// `file_format`. The base template comes from the override when present,
+/// otherwise from the config file; the folder and file parts are then replaced
+/// independently by their overrides. A folder of `"."` normalizes to `""`
+/// (the destination root). Template syntax is not validated here.
+pub fn resolve_settings(
+    config: &ConfigFile,
+    overrides: &ConfigOverrides,
+) -> Result<EffectiveSettings, ConfigError> {
+    if overrides.template.is_some()
+        && (overrides.folder_format.is_some() || overrides.file_format.is_some())
+    {
+        return Err(ConfigError::ConflictingTemplateOptions);
+    }
+
+    let base = overrides.template.as_deref().unwrap_or(config.template.as_str());
+    let (mut folder, mut file) = split_template(base);
+
+    if let Some(folder_format) = overrides.folder_format.as_deref() {
+        folder = folder_format.to_string();
+    }
+    if let Some(file_format) = overrides.file_format.as_deref() {
+        file = file_format.to_string();
+    }
+    if folder == "." {
+        folder = String::new();
+    }
+
+    Ok(EffectiveSettings {
+        folder_format: folder,
+        file_format: file,
+        missing_date: overrides.missing_date.unwrap_or(config.missing_date),
+        log_level: overrides.log_level.unwrap_or(config.log_level),
+    })
+}
+
+/// Split a template at its final `/` into `(folder, file)`.
+///
+/// A template without `/` yields `("", template)`.
+pub fn split_template(template: &str) -> (String, String) {
+    match template.rfind('/') {
+        Some(idx) => (
+            template[..idx].to_string(),
+            template[idx + 1..].to_string(),
+        ),
+        None => (String::new(), template.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn default_template_constant() {
+        assert_eq!(
+            DEFAULT_TEMPLATE,
+            "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
+        );
+    }
+
+    #[test]
+    fn default_config_file() {
+        let config = ConfigFile::default();
+        assert_eq!(config.template, DEFAULT_TEMPLATE);
+        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.log_level, LogLevel::Info);
+    }
+
+    #[test]
+    fn overrides_default_is_empty() {
+        let overrides = ConfigOverrides::default();
+        assert_eq!(overrides.template, None);
+        assert_eq!(overrides.folder_format, None);
+        assert_eq!(overrides.file_format, None);
+        assert_eq!(overrides.missing_date, None);
+        assert_eq!(overrides.log_level, None);
+    }
+
+    #[test]
+    fn log_level_parse() {
+        assert_eq!(LogLevel::parse("info").unwrap(), LogLevel::Info);
+        assert_eq!(LogLevel::parse("skipped").unwrap(), LogLevel::Skipped);
+        assert_eq!(LogLevel::parse("error").unwrap(), LogLevel::Error);
+        assert_eq!(LogLevel::parse("issues").unwrap(), LogLevel::Issues);
+        // Surrounding whitespace is ignored.
+        assert_eq!(LogLevel::parse("  info\n").unwrap(), LogLevel::Info);
+        assert_eq!(LogLevel::parse("\tskipped ").unwrap(), LogLevel::Skipped);
+    }
+
+    #[test]
+    fn log_level_parse_rejects_invalid() {
+        for bad in ["", "INFO", "Info", "warn", "debug", "info issues"] {
+            let err = LogLevel::parse(bad).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::InvalidLogLevel(bad.trim().to_string()),
+                "input: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_level_as_str_and_display() {
+        let cases = [
+            (LogLevel::Info, "info"),
+            (LogLevel::Skipped, "skipped"),
+            (LogLevel::Error, "error"),
+            (LogLevel::Issues, "issues"),
+        ];
+        for (level, expected) in cases {
+            assert_eq!(level.as_str(), expected);
+            assert_eq!(level.to_string(), expected);
+            // Round-trip through parse.
+            assert_eq!(LogLevel::parse(level.as_str()).unwrap(), level);
+        }
+    }
+
+    #[test]
+    fn log_level_allows_matrix() {
+        // (level, allows_transfer, allows_skip, allows_error)
+        let cases = [
+            (LogLevel::Info, true, true, true),
+            (LogLevel::Skipped, false, true, false),
+            (LogLevel::Error, false, false, true),
+            (LogLevel::Issues, false, true, true),
+        ];
+        for (level, transfer, skip, error) in cases {
+            assert_eq!(
+                level.allows_transfer(),
+                transfer,
+                "allows_transfer({level})"
+            );
+            assert_eq!(level.allows_skip(), skip, "allows_skip({level})");
+            assert_eq!(level.allows_error(), error, "allows_error({level})");
+        }
+    }
+
+    #[test]
+    fn missing_date_parse() {
+        assert_eq!(
+            MissingDatePolicy::parse("skip").unwrap(),
+            MissingDatePolicy::Skip
+        );
+        assert_eq!(
+            MissingDatePolicy::parse("mtime").unwrap(),
+            MissingDatePolicy::Mtime
+        );
+        // Surrounding whitespace is ignored.
+        assert_eq!(
+            MissingDatePolicy::parse("  skip  ").unwrap(),
+            MissingDatePolicy::Skip
+        );
+    }
+
+    #[test]
+    fn missing_date_parse_rejects_invalid() {
+        for bad in ["", "SKIP", "Skip", "none", "skip mtime"] {
+            let err = MissingDatePolicy::parse(bad).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::InvalidMissingDate(bad.trim().to_string()),
+                "input: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_date_as_str_and_display() {
+        assert_eq!(MissingDatePolicy::Skip.as_str(), "skip");
+        assert_eq!(MissingDatePolicy::Mtime.as_str(), "mtime");
+        assert_eq!(MissingDatePolicy::Skip.to_string(), "skip");
+        assert_eq!(MissingDatePolicy::Mtime.to_string(), "mtime");
+        // Round-trip through parse.
+        assert_eq!(
+            MissingDatePolicy::parse(MissingDatePolicy::Skip.as_str()).unwrap(),
+            MissingDatePolicy::Skip
+        );
+        assert_eq!(
+            MissingDatePolicy::parse(MissingDatePolicy::Mtime.as_str()).unwrap(),
+            MissingDatePolicy::Mtime
+        );
+    }
+
+    #[test]
+    fn parse_config_full() {
+        let text = "\
+# Pixmov configuration
+template = \"{year}/{month}.ext\" # destination template
+missing_date = \"mtime\"
+log_level = \"issues\"
+";
+        let config = parse_config_str(text).unwrap();
+        assert_eq!(config.template, "{year}/{month}.ext");
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
+        assert_eq!(config.log_level, LogLevel::Issues);
+    }
+
+    #[test]
+    fn parse_config_partial_keeps_defaults() {
+        let config = parse_config_str("template = \"only.toml\"").unwrap();
+        assert_eq!(config.template, "only.toml");
+        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.log_level, LogLevel::Info);
+
+        let config = parse_config_str("log_level = \"error\"").unwrap();
+        assert_eq!(config.template, DEFAULT_TEMPLATE);
+        assert_eq!(config.log_level, LogLevel::Error);
+    }
+
+    #[test]
+    fn parse_config_empty_is_defaults() {
+        assert_eq!(parse_config_str("").unwrap(), ConfigFile::default());
+        assert_eq!(
+            parse_config_str("# nothing here\n").unwrap(),
+            ConfigFile::default()
+        );
+        assert_eq!(parse_config_str("\n\n   \n").unwrap(), ConfigFile::default());
+    }
+
+    #[test]
+    fn parse_config_comments_only_with_values() {
+        let text = "\
+# leading comment
+template = \"x.ext\" # trailing comment
+# another comment
+";
+        let config = parse_config_str(text).unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.log_level, LogLevel::Info);
+    }
+
+    #[test]
+    fn parse_config_unknown_key() {
+        let err = parse_config_str("folder = \"x\"").unwrap_err();
+        assert_eq!(err, ConfigError::UnknownKey("folder".to_string()));
+
+        // Unknown keys are reported even when their value is not a string.
+        let err = parse_config_str("log_level = \"info\"\nother = 42").unwrap_err();
+        assert_eq!(err, ConfigError::UnknownKey("other".to_string()));
+    }
+
+    #[test]
+    fn parse_config_non_string_values() {
+        let cases = [
+            ("template = 42", "template"),
+            ("log_level = true", "log_level"),
+            ("missing_date = [\"skip\"]", "missing_date"),
+            ("[template]\nname = \"x\"", "template"),
+        ];
+        for (text, key) in cases {
+            let err = parse_config_str(text).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NonStringValue {
+                    key: key.to_string()
+                },
+                "input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_config_invalid_syntax() {
+        for bad in ["this is not toml", "template = ", "[unclosed", "template = \"unterminated"] {
+            assert!(
+                matches!(parse_config_str(bad), Err(ConfigError::Syntax(_))),
+                "input: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_config_invalid_log_level() {
+        let err = parse_config_str("log_level = \"verbose\"").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidLogLevel("verbose".to_string()));
+    }
+
+    #[test]
+    fn parse_config_invalid_missing_date() {
+        let err = parse_config_str("missing_date = \"nope\"").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidMissingDate("nope".to_string()));
+    }
+
+    #[test]
+    fn load_config_file_reads_and_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixmov.toml");
+        fs::write(
+            &path,
+            "template = \"loaded/{f}.ext\"\nlog_level = \"skipped\"\n",
+        )
+        .unwrap();
+
+        let config = load_config_file(&path).unwrap();
+        assert_eq!(config.template, "loaded/{f}.ext");
+        assert_eq!(config.log_level, LogLevel::Skipped);
+        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+    }
+
+    #[test]
+    fn load_config_file_missing_is_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.toml");
+
+        let err = load_config_file(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Read(_)));
+        assert!(err.to_string().starts_with("Could not read configuration file:"));
+    }
+
+    #[test]
+    fn load_config_file_invalid_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.toml");
+        fs::write(&path, "not valid toml").unwrap();
+
+        assert!(matches!(
+            load_config_file(&path).unwrap_err(),
+            ConfigError::Syntax(_)
+        ));
+    }
+
+    #[test]
+    fn resolve_defaults() {
+        let settings =
+            resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
+        assert_eq!(
+            settings.folder_format,
+            "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}"
+        );
+        assert_eq!(
+            settings.file_format,
+            "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
+        );
+        assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(settings.log_level, LogLevel::Info);
+    }
+
+    #[test]
+    fn resolve_template_override_beats_config() {
+        let config = ConfigFile {
+            template: "config/{f}.ext".to_string(),
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            template: Some("override/{f}.ext".to_string()),
+            ..ConfigOverrides::default()
+        };
+
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.folder_format, "override");
+        assert_eq!(settings.file_format, "{f}.ext");
+    }
+
+    #[test]
+    fn resolve_folder_override_only() {
+        let overrides = ConfigOverrides {
+            folder_format: Some("folders".to_string()),
+            ..ConfigOverrides::default()
+        };
+
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.folder_format, "folders");
+        assert_eq!(
+            settings.file_format,
+            "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
+        );
+    }
+
+    #[test]
+    fn resolve_file_override_only() {
+        let overrides = ConfigOverrides {
+            file_format: Some("out.ext".to_string()),
+            ..ConfigOverrides::default()
+        };
+
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(
+            settings.folder_format,
+            "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}"
+        );
+        assert_eq!(settings.file_format, "out.ext");
+    }
+
+    #[test]
+    fn resolve_folder_and_file_overrides() {
+        let overrides = ConfigOverrides {
+            folder_format: Some("a/b".to_string()),
+            file_format: Some("c.ext".to_string()),
+            ..ConfigOverrides::default()
+        };
+
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.folder_format, "a/b");
+        assert_eq!(settings.file_format, "c.ext");
+    }
+
+    #[test]
+    fn resolve_folder_and_file_without_template_is_allowed() {
+        let overrides = ConfigOverrides {
+            folder_format: Some("a".to_string()),
+            file_format: Some("b".to_string()),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.folder_format, "a");
+        assert_eq!(settings.file_format, "b");
+    }
+
+    #[test]
+    fn resolve_dot_folder_normalizes_to_root() {
+        // A template whose folder part is "." normalizes to "".
+        let config = ConfigFile {
+            template: "./photo.ext".to_string(),
+            ..ConfigFile::default()
+        };
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.folder_format, "");
+        assert_eq!(settings.file_format, "photo.ext");
+
+        // An explicit "." folder override also normalizes.
+        let overrides = ConfigOverrides {
+            folder_format: Some(".".to_string()),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.folder_format, "");
+    }
+
+    #[test]
+    fn resolve_cli_overrides_config_settings() {
+        let config = ConfigFile {
+            missing_date: MissingDatePolicy::Mtime,
+            log_level: LogLevel::Error,
+            ..ConfigFile::default()
+        };
+
+        // Log level: CLI wins.
+        let overrides = ConfigOverrides {
+            log_level: Some(LogLevel::Issues),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.log_level, LogLevel::Issues);
+        assert_eq!(settings.missing_date, MissingDatePolicy::Mtime);
+
+        // Missing date: CLI wins.
+        let overrides = ConfigOverrides {
+            missing_date: Some(MissingDatePolicy::Skip),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(settings.log_level, LogLevel::Error);
+
+        // No overrides: config values are kept.
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::Mtime);
+        assert_eq!(settings.log_level, LogLevel::Error);
+    }
+
+    #[test]
+    fn resolve_template_conflicts_with_folder_or_file_format() {
+        // template + folder-format
+        let overrides = ConfigOverrides {
+            template: Some("t".to_string()),
+            folder_format: Some("f".to_string()),
+            ..ConfigOverrides::default()
+        };
+        let err = resolve_settings(&ConfigFile::default(), &overrides).unwrap_err();
+        assert_eq!(err, ConfigError::ConflictingTemplateOptions);
+        assert_eq!(
+            err.to_string(),
+            "--template cannot be combined with --folder-format or --file-format."
+        );
+
+        // template + file-format
+        let overrides = ConfigOverrides {
+            template: Some("t".to_string()),
+            file_format: Some("f".to_string()),
+            ..ConfigOverrides::default()
+        };
+        assert_eq!(
+            resolve_settings(&ConfigFile::default(), &overrides).unwrap_err(),
+            ConfigError::ConflictingTemplateOptions
+        );
+
+        // template + both
+        let overrides = ConfigOverrides {
+            template: Some("t".to_string()),
+            folder_format: Some("d".to_string()),
+            file_format: Some("f".to_string()),
+            ..ConfigOverrides::default()
+        };
+        assert_eq!(
+            resolve_settings(&ConfigFile::default(), &overrides).unwrap_err(),
+            ConfigError::ConflictingTemplateOptions
+        );
+
+        // An empty-string override still counts as "present".
+        let overrides = ConfigOverrides {
+            template: Some("t".to_string()),
+            folder_format: Some(String::new()),
+            ..ConfigOverrides::default()
+        };
+        assert_eq!(
+            resolve_settings(&ConfigFile::default(), &overrides).unwrap_err(),
+            ConfigError::ConflictingTemplateOptions
+        );
+    }
+
+    #[test]
+    fn split_template_without_slash() {
+        assert_eq!(
+            split_template("photo.ext"),
+            (String::new(), "photo.ext".to_string())
+        );
+        assert_eq!(split_template(""), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn split_template_with_slash() {
+        assert_eq!(
+            split_template("photos/photo.ext"),
+            ("photos".to_string(), "photo.ext".to_string())
+        );
+    }
+
+    #[test]
+    fn split_template_trailing_slash() {
+        assert_eq!(
+            split_template("photos/"),
+            ("photos".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn split_template_multiple_slashes() {
+        // Splits at the FINAL slash only.
+        assert_eq!(
+            split_template("a/b/c.ext"),
+            ("a/b".to_string(), "c.ext".to_string())
+        );
+        assert_eq!(split_template("a//b"), ("a/".to_string(), "b".to_string()));
+        assert_eq!(split_template("/x"), (String::new(), "x".to_string()));
+        assert_eq!(split_template("//"), ("/".to_string(), String::new()));
+    }
+}

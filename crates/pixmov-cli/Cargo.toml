@@ -1,0 +1,13 @@
+[package]
+name = "pixmov-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pixmov"
+path = "src/main.rs"
+
+[dependencies]
+pixmov-core = { path = "../pixmov-core" }
+clap = { workspace = true }
+ctrlc = { workspace = true }
