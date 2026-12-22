@@ -1,0 +1,2 @@
+llvm-cov binary: /Users/marcdacz/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-cov
+-rwxr-xr-x@ 1 marcdacz  staff  446296 Dec 22 20:40 /Users/marcdacz/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-cov

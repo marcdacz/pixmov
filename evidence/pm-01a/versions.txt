@@ -1,0 +1,14 @@
+=== PM-01A runtime probe 2026-12-22T09:44:32Z
+host: macOS 27.3.1 26C91 arm64
+host TZ: AEDT +1100 -> /var/db/timezone/zoneinfo/Australia/Melbourne
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo: cargo 1.100.1 (3acc79c0c 2026-11-05)
+cargo-llvm-cov: cargo-llvm-cov 0.9.4
+llvm-tools: /Users/marcdacz/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-cov
+exiftool: 13.68
+ffmpeg: ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers
+ffprobe: ffprobe version 9.1 Copyright (c) 2007-2026 the FFmpeg developers
+sips: sips-316
+sqlite3: 3.54.0 2026-04-09 12:25:13 8fa8248e303219400c646a885e36dfc52eae33d83f4412e3f369b2be5373aapl (64-bit)
+python3: Python 3.9.6
+filesystem:  File System Personality: APFS; Name (User Visible): APFS;
