@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod metadata;
+pub mod template;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
