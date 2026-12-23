@@ -132,6 +132,29 @@ def main():
         assert "Overall" in text and "progress" in text
         assert "Live" in text and "activity" in text
 
+        # 1b. Real TUI import of the worked scenario from start to completion.
+        card_real = work / "card-real"
+        events_real = work / "Events-real"
+        copy_tree(ROOT / "probe" / "section8" / "card", card_real)
+        copy_tree(ROOT / "probe" / "section8" / "Events", events_real)
+        code_real, raw_real = run_pty(
+            [str(card_real), str(events_real), "--missing-date", "skip", "--output", "tui"],
+            work,
+        )
+        text_real = strip_ansi(raw_real.decode("utf-8", "replace"))
+        lines.append("=== TUI real import completion (section-8 fixture) ===")
+        lines.append(f"exit code: {code_real}")
+        lines.append("dashboard rendered: "
+                     f"PIXMOV={'PIXMOV' in text_real} activity={'Live' in text_real and 'activity' in text_real}")
+        lines.append("completion summary in scrollback: "
+                     f"Status={'Status: completed' in text_real} "
+                     f"Transferred={'Transferred: 3' in text_real}")
+        lines.append("--- scrollback tail (ANSI stripped) ---")
+        lines.append(text_real[-1200:])
+        lines.append("")
+        assert code_real == 0, f"TUI real import exit {code_real}"
+        assert "Status: completed" in text_real and "Transferred: 3" in text_real
+
         # 2. Cancel with q during a longer real import.
         card2 = work / "card2"
         card2.mkdir()
