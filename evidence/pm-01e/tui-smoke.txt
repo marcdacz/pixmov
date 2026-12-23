@@ -2,18 +2,25 @@ Pixmov TUI PTY smoke transcript
 
 === TUI dry-run (section-8 fixture) ===
 exit code: 0
-contains dashboard sections: PIXMOV=True progress=True stats=True activity=True
+contains dashboard sections: brand=True progress=True stats=True activity=True
 contains completion summary: Status=True diagnostics=True
 ANSI escape sequences present in live draw: True
 --- scrollback tail (ANSI stripped) ---
-──────────────────────────────────────────────────────0.0files/s┐│files/s0.00.0MB/savg0.0files/selapsed0sETAestimating││                                                            ││                                                            ││                                                            ││                                                            ││                                                            ││60s agoNow│└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘┌Liveactivity[ALL]FOLLOWING──────────────────────────────────────────────────────────────────────────────────────┐│No activity yet│││││││││││││││││││││└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · D Details · ? Help · Q Cancel/Quit · Ctrl+C CancelPlanning                                                         0.0%  0 / 4                                                      ETA ~estimatingElapsed 0s████████████████████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        rocessing  42.9%  3 / 7                                                     216.8 KB2.9 KB7203:42:38 PLAN        a/IMG_0001.JPG03:42:38DUPLICATE   b/IMG_0001-copy.jpg03:42:38PLAN        b/IMG_0002.jpg COMPLETED Finishing Phase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB10.7 KB14.9 files/s elapsed 0s ETA estimating03:42:38PLAN        b/clip.MOV03:42:38DUPLICATE   b/old.mp403:42:38UNSUPPORTED notes.txt03:42:38MISSING-DATEunknown.pngStatus: completed
-Scanned: 7  Transferred: 0  Would transfer: 3
-Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
-Bursts: 0
-Similar: 0
-Failed: 0  Run errors: 0
-Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 0.423s
+█████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        FinishingPhase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB10.7 KB16.8 files/s elapsed 0s ETA estimating09:28:17 PLAN        a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]09:28:17DUPLICATE   b/IMG_0001-copy.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg09:28:17PLAN        b/IMG_0002.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]09:28:17PLAN        b/clip.MOV  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-keys]09:28:17DUPLICATE   b/old.mp4  -> misc/archived.mp409:28:17UNSUPPORTED notes.txt  [unsupported]09:28:17MISSING-DATEunknown.png  [missing-date] COMPLETED ╭────────────────────────────────────────────────────────────────────────╮
+│ ✔  Pixmov completed successfully · dry run forecast                    │
+│ ████████████████████████████████████████████████████████████ 100%      │
+│                                                                        │
+│ Status: completed                                                      │
+│ Scanned: 7  Transferred: 0  Would transfer: 3                          │
+│ Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0             │
+│ Bursts: 0                                                              │
+│ Similar: 0                                                             │
+│ Failed: 0  Run errors: 0                                               │
+│ Bytes transferred: 0  Bytes planned: 17000                             │
+│ Elapsed: 0.409s                                                        │
+│ Throughput: 17.1 files/s · 0.04 MB/s                                   │
+│ Index: 1 inspected · 0 reused · 1 digests computed · 0 verified bytes  │
+╰────────────────────────────────────────────────────────────────────────╯
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -22,25 +29,27 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.001s
+Elapsed (index refresh): 0.000s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.422s
+Elapsed (metadata extraction): 0.408s
 Elapsed (transfer): 0.000s
 
 
 === TUI real import completion (section-8 fixture) ===
 exit code: 0
-dashboard rendered: PIXMOV=True activity=True
+dashboard rendered: brand=True activity=True
 completion summary in scrollback: Status=True Transferred=True
 --- scrollback tail (ANSI stripped) ---
-                          216.8 KB2.9 KB7203:42:39 COPY        a/IMG_0001.JPG03:42:39DUPLICATE   b/IMG_0001-copy.jpg03:42:39COPY        b/IMG_0002.jpg COMPLETED Finishing Phase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB10.7 KB14.9 files/s elapsed 0s ETA estimating03:42:39COPY        b/clip.MOV03:42:39DUPLICATE   b/old.mp403:42:39UNSUPPORTED notes.txt03:42:39MISSING-DATEunknown.pngStatus: completed
-Scanned: 7  Transferred: 3  Would transfer: 0
-Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
-Bursts: 0
-Similar: 0
-Failed: 0  Run errors: 0
-Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 0.444s
+te: 1  Special: 0             │
+│ Bursts: 0                                                              │
+│ Similar: 0                                                             │
+│ Failed: 0  Run errors: 0                                               │
+│ Bytes transferred: 17000  Bytes planned: 0                             │
+│ Elapsed: 0.455s                                                        │
+│ Throughput: 15.4 files/s · 0.04 MB/s                                   │
+│ Index: 1 inspected · 0 reused · 1 digests computed · 17000 verified    │
+│ bytes                                                                  │
+╰────────────────────────────────────────────────────────────────────────╯
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -50,23 +59,29 @@ Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
 Elapsed (index refresh): 0.001s
-Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.412s
-Elapsed (transfer): 0.028s
+Elapsed (duplicate detection): 0.001s
+Elapsed (metadata extraction): 0.410s
+Elapsed (transfer): 0.042s
 
 
 === TUI q cancellation during real import (251 photos) ===
 exit code: 130
 contains interrupted summary: True
 contains terminal-restored summary tail:
-ING──────────────────────────────────────────────────────────────────────────────────────┐│No activity yet│││││││││││││││││││││└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · D Details · ? Help · Q Cancel/Quit · Ctrl+C CancelPlanning                                                        0.0%  0 / 251                                                     ETA ~estimatingElapsed 0s█12312s   Elapsed 0s       12s       ██24600█3699s Elapsed 0s 9s  CANCELL12s Elapsed 0s12s5588212133611699 INTERRUPTED FinishingPhase: Finishing (indeterminate)   Elapsed 1s   Entries 251   Planning 9/251                                                            estimatingStatus: interrupted
-Scanned: 0  Transferred: 0  Would transfer: 0
-Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
-Bursts: 0
-Similar: 0
-Failed: 0  Run errors: 0
-Bytes transferred: 0  Bytes planned: 0
-Elapsed: 1.190s
+                                     │
+│ ████████████████████████████████████████████████████████████ 100%      │
+│                                                                        │
+│ Status: interrupted                                                    │
+│ Scanned: 0  Transferred: 0  Would transfer: 0                          │
+│ Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0             │
+│ Bursts: 0                                                              │
+│ Similar: 0                                                             │
+│ Failed: 0  Run errors: 0                                               │
+│ Bytes transferred: 0  Bytes planned: 0                                 │
+│ Elapsed: 1.082s                                                        │
+│ Throughput: 0.0 files/s · 0.00 MB/s                                    │
+│ Index: 0 inspected · 0 reused · 0 digests computed · 0 verified bytes  │
+╰────────────────────────────────────────────────────────────────────────╯
 Index diagnostics
 Destination media paths inspected: 0
 Cached digests reused during refresh: 0
@@ -77,7 +92,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.001s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 1.189s
+Elapsed (metadata extraction): 1.081s
 Elapsed (transfer): 0.000s
 
 

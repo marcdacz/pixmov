@@ -31,18 +31,24 @@ def line_with(left, right):
     return "│" + left + " " * max(1, pad) + right + "│"
 
 
-lines = []
-top = "┌─ " + colored("PIXMOV v0.1.0", "cyan") + " " + "─" * (W - 26) + " " + colored("RUNNING", "yellow") + " ─┐"
-# Build top with correct raw width: strip tags length
 import re
-plain_top = re.sub(r"<[^>]+>", "", top)
-# adjust dashes so plain length is W+2
-extra = (W + 2) - len(plain_top)
-if extra != 0:
-    top = top.replace("─" * (W - 26), "─" * (W - 26 + extra))
-lines.append(top)
-lines.append(row(colored("Source: ", "dim") + "/Volumes/2TB LaCie/Pictures/Camera Roll"))
-lines.append(row(colored("Dest:   ", "dim") + "/Volumes/2TB Dock/Photos   " + colored("Mode: ", "dim") + "REAL   " + colored("Phase: ", "dim") + "Processing"))
+lines = []
+top_plain = "┌─ pixmov "
+top_dashes = W + 2 - len(top_plain) - len(" RUNNING ─┐")
+lines.append(top_plain + "─" * top_dashes + " " + colored("RUNNING", "yellow") + " ─┐")
+logo = [
+    "█▀█ ███ █ █ █▄█ █▀█ █ █",
+    "█▀▀  █   █  █ █ █ █ █ █",
+    "▀   ███ █ █ █ █ █▄█  █ ",
+]
+info = [
+    colored("v0.1.0", "cyan") + "  REAL  " + colored("Phase:", "dim") + " Processing",
+    colored("Source:", "dim") + " /Volumes/2TB LaCie/Pictures/Camera Roll",
+    colored("Dest:  ", "dim") + " /Volumes/2TB Dock/Photos",
+]
+for i in range(3):
+    logo_c = colored(logo[i], "cyan") if i != 2 else colored(logo[i], "cyan")
+    lines.append(row(logo_c + "   " + info[i]))
 sep = lambda title: "├─ " + title + " " + "─" * (W - len(title) - 3) + "┤"
 lines.append(sep("Overall progress"))
 bar = "█" * 62 + "░" * 26
@@ -61,9 +67,9 @@ sp = "".join(blocks[min(7, max(0, (v - 10) // 6))] for v in spark)
 lines.append(row(colored(sp, "cyan")))
 lines.append(row(colored("files/s", "dim") + " " + colored("25.4", "cyan") + "   " + colored("MB/s", "dim") + " " + colored("128.0", "cyan") + "   " + colored("avg", "dim") + " " + colored("24.8 files/s", "cyan") + "   " + colored("elapsed", "dim") + " " + colored("05m 42s", "cyan") + "   " + colored("ETA", "dim") + " " + colored("~02m 38s", "cyan")))
 lines.append(line_with(colored("60s ago", "gray"), colored("Now", "gray")))
-la_plain = "├─ Live activity [ALL] " + "─" * 45
-la_pad = W + 2 - len(la_plain) - len("FOLLOWING ● ─┤")
-lines.append(la_plain + "─" * (la_pad - 1) + " " + colored("FOLLOWING ●", "gray") + " ─┤")
+la_title = "├─ Live activity  Filter: ALL  Follow: ON "
+la_dashes = W + 3 - len(la_title) - 2
+lines.append(la_title + "─" * la_dashes + "┤")
 entries = [
     ("22:14:01", "COPY", "green", "IMG_4821.HEIC → 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.heic"),
     ("22:14:01", "DUPLICATE", "yellow", "IMG_4822.JPG → 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.jpg"),

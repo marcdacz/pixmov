@@ -14,7 +14,7 @@ use ratatui::{
     Frame,
 };
 
-use pixmov_core::report::escape_path;
+use pixmov_core::report::{escape_path, RunStatus, RunSummary};
 
 use super::model::{ActivityCategory, ActivityEntry, TuiApp, TuiStatus};
 
@@ -161,42 +161,85 @@ fn draw_full(frame: &mut Frame, app: &mut TuiApp) {
     draw_footer(frame, chunks[5], app);
 }
 
-/// Header block: version title, DRY RUN badge, status, and run roots.
+/// Pixel-art PIXMOV logo rows, 23 columns wide, drawn in the full header.
+const LOGO_LINES: [&str; 3] = [
+    "█▀█ ███ █ █ █▄█ █▀█ █ █",
+    "█▀▀  █   █  █ █ █ █ █ █",
+    "▀   ███ █ █ █ █ █▄█  █ ",
+];
+
+/// Per-row logo colors, a cyan gradient brightest on top.
+const LOGO_COLORS: [Color; 3] = [Color::LightCyan, Color::Cyan, Color::Blue];
+
+/// Left header column reserved for the logo, including a trailing gap.
+const LOGO_WIDTH: u16 = 25;
+
+/// The logo as styled lines, one row per gradient color.
+fn logo_lines() -> Vec<Line<'static>> {
+    LOGO_LINES
+        .iter()
+        .zip(LOGO_COLORS)
+        .map(|(row, color)| {
+            Line::from(Span::styled(
+                (*row).to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ))
+        })
+        .collect()
+}
+
+/// Header block: pixel-art logo, run info lines, and right-aligned status.
 fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
-    let mut title = vec![Span::styled(
-        format!(" PIXMOV v{} ", app.config.version),
+    let title = Line::from(Span::styled(
+        " pixmov ",
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
-    )];
-    if app.config.dry_run {
-        title.push(Span::styled(
-            " DRY RUN ",
+    ));
+    let block = Block::default().borders(Borders::TOP).title(title).title(
+        Line::from(Span::styled(
+            format!(" {} ", app.status_label()),
+            Style::default()
+                .fg(status_color(app.status))
+                .add_modifier(Modifier::BOLD),
+        ))
+        .right_aligned(),
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(LOGO_WIDTH), Constraint::Min(0)])
+        .split(inner);
+    frame.render_widget(Paragraph::new(logo_lines()), columns[0]);
+    let mode = if app.config.dry_run {
+        Span::styled(
+            "DRY RUN",
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .title(Line::from(title))
-        .title(
-            Line::from(Span::styled(
-                format!(" {} ", app.status_label()),
-                Style::default()
-                    .fg(status_color(app.status))
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .right_aligned(),
-        );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+        )
+    } else {
+        Span::styled("REAL", Style::default().fg(Color::DarkGray))
+    };
     let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("v{}  ", app.config.version),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            mode,
+            Span::styled(
+                format!("  Phase: {}", app.phase.as_str()),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
         labeled_line("Source: ", &escape_path(&app.config.source)),
         labeled_line("Dest:   ", &escape_path(&app.config.destination)),
-        labeled_line("Phase: ", app.phase.as_str()),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), columns[1]);
 }
 
 /// Overall progress gauge with ETA, or an indeterminate phase message.
@@ -375,15 +418,21 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &TuiApp) {
 
 /// Scrolling activity log with the active filter applied.
 fn draw_activity(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
+    let errors_suffix = if app.errors_only {
+        " · Errors only"
+    } else {
+        ""
+    };
+    let follow_label = if app.follow {
+        "ON"
+    } else {
+        "PAUSED (Space to resume)"
+    };
     let title = format!(
-        " Live activity [{}]{}  {} ",
+        " Live activity  Filter: {}{}  Follow: {} ",
         app.filter.label(),
-        if app.errors_only {
-            " + ERRORS ONLY"
-        } else {
-            ""
-        },
-        if app.follow { "FOLLOWING" } else { "PAUSED" },
+        errors_suffix,
+        follow_label,
     );
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
@@ -414,7 +463,8 @@ fn activity_lines(app: &TuiApp, rows: usize, start: usize) -> Vec<Line<'static>>
         .collect()
 }
 
-/// One activity line: timestamp, colored label, path, and optional details.
+/// One activity line: timestamp, colored label, path, destination info, and
+/// the byte size when details are expanded.
 fn activity_line(entry: &ActivityEntry, show_details: bool) -> Line<'static> {
     let mut spans = vec![
         Span::styled(
@@ -429,10 +479,14 @@ fn activity_line(entry: &ActivityEntry, show_details: bool) -> Line<'static> {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(entry.path.clone()),
+        Span::styled(
+            format!("  {}", entry.info),
+            Style::default().fg(Color::DarkGray),
+        ),
     ];
     if show_details {
         spans.push(Span::styled(
-            format!("  {}  [{}]", entry.info, format_bytes(entry.size_bytes)),
+            format!("  [{}]", format_bytes(entry.size_bytes)),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -666,12 +720,216 @@ fn key_line(key: &str, description: &str) -> Line<'static> {
     ])
 }
 
+// ---------------------------------------------------------------------------
+// Completion summary for the terminal scrollback.
+// ---------------------------------------------------------------------------
+
+/// Total visible width of the completion box, including the side borders.
+const COMPLETION_WIDTH: usize = 74;
+/// Number of block characters in the full progress bar.
+const COMPLETION_BAR_BLOCKS: usize = 60;
+/// SGR code for the dim cyan box borders.
+const DIM_CYAN: &str = "2;36";
+
+/// Wrap `text` in an ANSI SGR `code`, resetting after the text.
+fn paint(code: &str, text: &str) -> String {
+    format!("\u{1b}[{code}m{text}\u{1b}[0m")
+}
+
+/// Visible length of `text` in characters, ignoring ANSI escape sequences.
+fn visible_len(text: &str) -> usize {
+    let mut chars = text.chars();
+    let mut count = 0;
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip the sequence: an optional CSI introducer, then parameter
+            // and intermediate bytes, then the final byte.
+            if chars.next() == Some('[') {
+                for next in chars.by_ref() {
+                    if matches!(next, '\u{40}'..='\u{7e}') {
+                        break;
+                    }
+                }
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Longest prefix of `text` with at most `n` visible characters. Escape
+/// sequences count as zero width and are kept whole at the end of the prefix.
+fn take_visible(text: &str, n: usize) -> &str {
+    let mut visible = 0;
+    let mut end = text.len();
+    let mut chars = text.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\u{1b}' {
+            if let Some((_, next)) = chars.next() {
+                if next == '[' {
+                    for seq in chars.by_ref() {
+                        if matches!(seq.1, '\u{40}'..='\u{7e}') {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if visible == n {
+            end = idx;
+            break;
+        }
+        visible += 1;
+    }
+    &text[..end]
+}
+
+/// Wrap `text` into lines of at most `width` visible characters, breaking at
+/// spaces where possible. Escape sequences count as zero width and stay
+/// attached to the word they decorate; a word longer than `width` is
+/// hard-split by visible character.
+fn wrap_visible(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut line_width = 0usize;
+    for word in text.split(' ') {
+        let mut word = word;
+        loop {
+            let room = width.saturating_sub(line_width + usize::from(!line.is_empty()));
+            let word_width = visible_len(word);
+            if word_width <= room {
+                if !line.is_empty() {
+                    line.push(' ');
+                    line_width += 1;
+                }
+                line.push_str(word);
+                line_width += word_width;
+                break;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+                continue;
+            }
+            // The word cannot fit even on an empty line: hard-split it.
+            let head = take_visible(word, width);
+            line.push_str(head);
+            lines.push(std::mem::take(&mut line));
+            word = &word[head.len()..];
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+/// One content line between the side borders, wrapped and padded to `inner`
+/// visible characters, with dim cyan side bars.
+fn completion_rows(content: &str, inner: usize) -> Vec<String> {
+    wrap_visible(content, inner)
+        .into_iter()
+        .map(|line| {
+            let pad = inner.saturating_sub(visible_len(&line));
+            format!(
+                "{}{}{}{}",
+                paint(DIM_CYAN, "│ "),
+                line,
+                " ".repeat(pad),
+                paint(DIM_CYAN, " │"),
+            )
+        })
+        .collect()
+}
+
+/// The plain SGR code for a run status: green, yellow, or red.
+fn status_code(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Completed => "32",
+        RunStatus::PartialError => "33",
+        RunStatus::Interrupted => "31",
+    }
+}
+
+/// Format the final completion summary for `summary` as an ANSI-styled box
+/// for the terminal scrollback, with no trailing newline.
+pub fn format_completion(summary: &RunSummary) -> String {
+    let inner = COMPLETION_WIDTH - 4;
+    let border = "─".repeat(COMPLETION_WIDTH - 2);
+    let mut rows = vec![paint(DIM_CYAN, &format!("╭{border}╮"))];
+
+    // Headline: symbol and message colored by the run status, with a dim
+    // dry-run suffix when the run was a forecast.
+    let (symbol, message) = match summary.status {
+        RunStatus::Completed => ("✔", "Pixmov completed successfully"),
+        RunStatus::PartialError => ("⚠", "Pixmov completed with errors"),
+        RunStatus::Interrupted => ("■", "Pixmov interrupted"),
+    };
+    let mut headline = paint(
+        &format!("1;{}", status_code(summary.status)),
+        &format!("{symbol}  {message}"),
+    );
+    if summary.dry_run {
+        headline = format!("{headline} {}", paint("2", "· dry run forecast"));
+    }
+    rows.extend(completion_rows(&headline, inner));
+
+    // Full progress bar, colored by the run status.
+    let bar = format!("{} 100%", "█".repeat(COMPLETION_BAR_BLOCKS));
+    rows.extend(completion_rows(
+        &paint(status_code(summary.status), &bar),
+        inner,
+    ));
+
+    // Blank line, then the plain summary block one box row per line.
+    rows.extend(completion_rows("", inner));
+    for line in summary.format_summary().lines() {
+        rows.extend(completion_rows(line, inner));
+    }
+
+    // Overall throughput across the whole run.
+    let total = summary.timings.total.as_secs_f64().max(1e-6);
+    let files_per_sec = summary.counters.scanned as f64 / total;
+    let bytes = if summary.dry_run {
+        summary.counters.bytes_planned
+    } else {
+        summary.counters.bytes_transferred
+    };
+    let mb_per_sec = bytes as f64 / total / (1024.0 * 1024.0);
+    rows.extend(completion_rows(
+        &format!(
+            "Throughput: {} files/s · {} MB/s",
+            paint("36", &format!("{files_per_sec:.1}")),
+            paint("36", &format!("{mb_per_sec:.2}")),
+        ),
+        inner,
+    ));
+
+    // Destination index diagnostics.
+    let d = &summary.diagnostics;
+    rows.extend(completion_rows(
+        &format!(
+            "Index: {} inspected · {} reused · {} digests computed · {} verified bytes",
+            d.destination_paths_inspected,
+            d.cached_digests_reused,
+            d.destination_digests_computed,
+            d.copy_verify_bytes_read,
+        ),
+        inner,
+    ));
+
+    rows.push(paint(DIM_CYAN, &format!("╰{border}╯")));
+    rows.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::model::{TuiConfig, TuiEvent};
     use pixmov_core::metadata::DateProvenance;
-    use pixmov_core::report::{ItemRecord, ItemStatus, RunErrorRecord, RunPhase};
+    use pixmov_core::report::{
+        IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunPhase, Timings,
+    };
     use ratatui::{backend::TestBackend, Terminal};
     use std::path::PathBuf;
 
@@ -756,8 +1014,10 @@ mod tests {
         assert_contains(
             &text,
             &[
-                "PIXMOV",
+                "█",
+                "pixmov",
                 "0.1.0",
+                "REAL",
                 "RUNNING",
                 "/Volumes/Src",
                 "/Volumes/Dst",
@@ -774,13 +1034,21 @@ mod tests {
                 "60s ago",
                 "Now",
                 "Live activity",
-                "FOLLOWING",
+                "Filter: ALL",
+                "Follow: ON",
                 "COPY",
                 "DUPLICATE",
                 "BURST",
                 "SIMILAR",
                 "ERROR",
+                // Destination info is always shown, even with details off.
+                "-> kept.jpg",
             ],
+        );
+        // The byte size only appears once details are expanded.
+        assert!(
+            !text.contains("[1000 B]"),
+            "size should stay hidden with details off:\n{text}"
         );
     }
 
@@ -795,11 +1063,24 @@ mod tests {
             },
             42,
         ));
+        // With details off the destination still shows, but not the size.
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(&text, &["DRY RUN", "planned.jpg", "-> planned.jpg"]);
+        assert!(
+            !text.contains("[42 B]"),
+            "size should stay hidden with details off:\n{text}"
+        );
         app.toggle_details();
         let text = render_text(&mut app, 100, 35);
         assert_contains(
             &text,
-            &["DRY RUN", "Would copy", "planned.jpg", "[exif-original]"],
+            &[
+                "DRY RUN",
+                "Would copy",
+                "planned.jpg",
+                "[exif-original]",
+                "[42 B]",
+            ],
         );
         app.toggle_help();
         let text = render_text(&mut app, 100, 35);
@@ -807,7 +1088,7 @@ mod tests {
         app.toggle_help();
         app.toggle_freeze();
         let text = render_text(&mut app, 100, 35);
-        assert_contains(&text, &["PAUSED"]);
+        assert_contains(&text, &["Follow: PAUSED (Space to resume)"]);
     }
 
     #[test]
@@ -824,11 +1105,16 @@ mod tests {
         ));
         for (w, h) in [(80, 26), (60, 18), (40, 12), (20, 6), (1, 1)] {
             let text = render_text(&mut app, w, h);
-            if (w, h) == (80, 26) || (w, h) == (40, 12) {
-                assert!(
-                    text.contains("PIXMOV") || text.contains("RUNNING"),
-                    "{w}x{h}:\n{text}"
-                );
+            match (w, h) {
+                (80, 26) => {
+                    // Full layout: logo plus right-aligned status in the header.
+                    assert_contains(&text, &["█", "RUNNING"]);
+                }
+                (40, 12) => {
+                    // Compact fallback keeps the plain PIXMOV wordmark.
+                    assert!(text.contains("PIXMOV"), "{w}x{h}:\n{text}");
+                }
+                _ => {}
             }
         }
         let mut empty = new_app(false);
@@ -867,10 +1153,14 @@ mod tests {
             app.toggle_filter();
         }
         let text = render_text(&mut app, 100, 35);
-        assert_contains(&text, &["[ERRORS]"]);
+        assert_contains(&text, &["Filter: ERRORS"]);
+        assert!(
+            !text.contains("Errors only"),
+            "no errors suffix while errors-only is off:\n{text}"
+        );
         app.toggle_errors_only();
         let text = render_text(&mut app, 100, 35);
-        assert_contains(&text, &["+ ERRORS ONLY"]);
+        assert_contains(&text, &["Filter: ERRORS · Errors only"]);
         assert!(
             !text.contains("a.jpg"),
             "copy should be filtered out:\n{text}"
@@ -878,5 +1168,134 @@ mod tests {
         app.toggle_help();
         let _ = render_text(&mut app, 20, 6);
         let _ = render_text(&mut app, 1, 1);
+    }
+
+    // -- completion summary box ---------------------------------------------
+
+    /// Remove simple ANSI `ESC[...m` sequences for content and width checks.
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn completion_summary(status: RunStatus, dry_run: bool) -> RunSummary {
+        RunSummary {
+            status,
+            dry_run,
+            counters: RunCounters {
+                scanned: 7,
+                transferred: 3,
+                duplicates: 2,
+                bytes_transferred: 17000,
+                ..RunCounters::default()
+            },
+            diagnostics: IndexDiagnostics {
+                destination_paths_inspected: 12,
+                cached_digests_reused: 5,
+                destination_digests_computed: 3,
+                copy_verify_bytes_read: 17000,
+                ..IndexDiagnostics::default()
+            },
+            timings: Timings {
+                total: std::time::Duration::from_secs(2),
+                ..Timings::default()
+            },
+            started_at: chrono::Utc::now(),
+            finished_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Assert every line of the ANSI-stripped box has the same visible width.
+    fn assert_uniform_box_width(text: &str) {
+        let plain = strip_ansi(text);
+        let widths: Vec<usize> = plain.lines().map(|line| line.chars().count()).collect();
+        assert!(
+            widths.windows(2).all(|w| w[0] == w[1]),
+            "ragged box lines {widths:?}:\n{plain}"
+        );
+        assert!(
+            (72..=76).contains(&widths[0]),
+            "box width {} outside 72..=76:\n{plain}",
+            widths[0]
+        );
+    }
+
+    #[test]
+    fn completion_box_completed() {
+        let text = format_completion(&completion_summary(RunStatus::Completed, false));
+        let plain = strip_ansi(&text);
+        // The index line wraps at the inner width, so only its leading
+        // segments are asserted contiguously here.
+        assert_contains(
+            &plain,
+            &[
+                "╭",
+                "╮",
+                "│",
+                "╰",
+                "╯",
+                "✔  Pixmov completed successfully",
+                "100%",
+                "Status: completed",
+                "Scanned: 7  Transferred: 3",
+                "Duplicates: 2",
+                "Bytes transferred: 17000",
+                "Elapsed:",
+                "Throughput:",
+                "Index:",
+                "12 inspected",
+                "5 reused",
+                "3 digests computed",
+            ],
+        );
+        assert!(!text.ends_with('\n'), "no trailing newline");
+        assert_uniform_box_width(&text);
+    }
+
+    #[test]
+    fn completion_box_partial_error_and_interrupted() {
+        let partial = format_completion(&completion_summary(RunStatus::PartialError, false));
+        assert_contains(
+            &strip_ansi(&partial),
+            &["⚠  Pixmov completed with errors", "Status: partial-error"],
+        );
+        assert_uniform_box_width(&partial);
+        let interrupted = format_completion(&completion_summary(RunStatus::Interrupted, false));
+        assert_contains(
+            &strip_ansi(&interrupted),
+            &["■  Pixmov interrupted", "Status: interrupted"],
+        );
+        assert_uniform_box_width(&interrupted);
+    }
+
+    #[test]
+    fn completion_box_dry_run_forecast() {
+        let text = format_completion(&completion_summary(RunStatus::Completed, true));
+        let plain = strip_ansi(&text);
+        assert_contains(&plain, &["· dry run forecast", "Status: completed"]);
+        assert_uniform_box_width(&text);
+    }
+
+    #[test]
+    fn completion_helpers_measure_and_wrap() {
+        assert_eq!(visible_len("\u{1b}[1;32mok\u{1b}[0m"), 2);
+        assert_eq!(visible_len("plain"), 5);
+        assert_eq!(take_visible("\u{1b}[36mabc", 1), "\u{1b}[36ma");
+        let wrapped = wrap_visible("aaaa bbbb", 4);
+        assert_eq!(wrapped, vec!["aaaa".to_string(), "bbbb".to_string()]);
+        assert_eq!(wrap_visible("", 10), vec![String::new()]);
     }
 }

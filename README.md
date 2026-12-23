@@ -373,18 +373,27 @@ report-file semantics:
 
 ### Interactive TUI
 
-The dashboard shows header (version, mode, status, roots), phase-aware overall
-progress with ETA estimate, live statistics (copied/would copy, duplicates,
-bursts, similars, unsupported, missing date, errors, bytes copied/planned,
-skipped bytes), a rolling 60-second throughput chart with files/s, MB/s,
-average rate, elapsed and active phase, and a scrollable colour-coded activity
-log (COPY/PLAN green, DUPLICATE yellow, BURST magenta, SIMILAR cyan, skipped
-grey, ERROR/RUN ERROR red). Activity history is bounded in memory (2,000
-entries) while the optional log file remains complete; dropped UI events are
-reported in the footer. The engine runs on a worker thread with a bounded
-event channel, terminal redraws are throttled (~10 fps), and the terminal is
-restored on completion, cancellation, errors and panics. The final summary is
-printed to normal terminal scrollback after the dashboard exits.
+The dashboard shows a compact pixel-art PIXMOV logo in the header alongside
+version, mode, status, phase and roots; phase-aware overall progress with ETA
+estimate; live statistics (copied/would copy, duplicates, bursts, similars,
+unsupported, missing date, errors, bytes copied/planned, skipped bytes); a
+rolling 60-second throughput chart with files/s, MB/s, average rate, elapsed
+and active phase; and a scrollable colour-coded activity log (COPY/PLAN green,
+DUPLICATE yellow, BURST magenta, SIMILAR cyan, skipped grey, ERROR/RUN ERROR
+red). Each activity row shows **both source and destination** (or skip
+reason/kept path); `D` additionally reveals entry sizes. The activity title
+explicitly shows `Filter: <filter>` and `Follow: ON` or
+`Follow: PAUSED (Space to resume)` — pausing only freezes auto-scroll, not
+processing.
+
+Activity history is bounded in memory (2,000 entries) while the optional log
+file remains complete; dropped UI events are reported in the footer. The
+engine runs on a worker thread with a bounded event channel, terminal redraws
+are throttled (~10 fps), and the terminal is restored on completion,
+cancellation, errors and panics. After the dashboard exits, a coloured visual
+completion box is printed to normal terminal scrollback with status headline,
+100% progress bar, complete counters, throughput, index summary and full
+diagnostics.
 
 | Key | Action |
 | --- | --- |

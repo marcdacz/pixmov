@@ -604,7 +604,11 @@ fn dispatch(
                     } else if let Some(msg) = &footer_error {
                         let _ = writeln!(err, "error [REPORT_WRITE_FAILED] {msg}");
                     }
-                    let _ = writeln!(out, "{}", result.summary.format_summary());
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        crate::tui::render::format_completion(&result.summary)
+                    );
                     // The TUI only runs when --quiet is absent, so the
                     // diagnostics always print after the terminal restore.
                     if verbose {

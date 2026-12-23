@@ -119,7 +119,7 @@ def main():
         lines.append("=== TUI dry-run (section-8 fixture) ===")
         lines.append(f"exit code: {code}")
         lines.append("contains dashboard sections: "
-                     f"PIXMOV={'PIXMOV' in text} progress={'Overall' in text and 'progress' in text} "
+                     f"brand={'pixmov' in text and '█' in text} progress={'Overall' in text and 'progress' in text} "
                      f"stats={'Statistics' in text} activity={'Live' in text and 'activity' in text}")
         lines.append("contains completion summary: "
                      f"Status={'Status: completed' in text} diagnostics={'Index diagnostics' in text}")
@@ -145,7 +145,7 @@ def main():
         lines.append("=== TUI real import completion (section-8 fixture) ===")
         lines.append(f"exit code: {code_real}")
         lines.append("dashboard rendered: "
-                     f"PIXMOV={'PIXMOV' in text_real} activity={'Live' in text_real and 'activity' in text_real}")
+                     f"brand={'pixmov' in text_real and '█' in text_real} activity={'Live' in text_real and 'activity' in text_real}")
         lines.append("completion summary in scrollback: "
                      f"Status={'Status: completed' in text_real} "
                      f"Transferred={'Transferred: 3' in text_real}")
