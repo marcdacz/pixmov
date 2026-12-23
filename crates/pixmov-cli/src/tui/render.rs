@@ -165,7 +165,7 @@ fn draw_full(frame: &mut Frame, app: &mut TuiApp) {
 const LOGO_LINES: [&str; 3] = [
     "█▀█ ███ █ █ █▄█ █▀█ █ █",
     "█▀▀  █   █  █ █ █ █ █ █",
-    "▀   ███ █ █ █ █ █▄█  █ ",
+    "█   ███ █ █ █ █ █▄█  █ ",
 ];
 
 /// Per-row logo colors, a cyan gradient brightest on top.

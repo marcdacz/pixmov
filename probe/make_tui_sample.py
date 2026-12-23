@@ -39,7 +39,7 @@ lines.append(top_plain + "─" * top_dashes + " " + colored("RUNNING", "yellow")
 logo = [
     "█▀█ ███ █ █ █▄█ █▀█ █ █",
     "█▀▀  █   █  █ █ █ █ █ █",
-    "▀   ███ █ █ █ █ █▄█  █ ",
+    "█   ███ █ █ █ █ █▄█  █ ",
 ]
 info = [
     colored("v0.1.0", "cyan") + "  REAL  " + colored("Phase:", "dim") + " Processing",
