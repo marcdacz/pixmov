@@ -13,6 +13,9 @@ pixmov-core = { path = "../pixmov-core" }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 chrono = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

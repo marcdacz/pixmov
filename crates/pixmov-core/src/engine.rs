@@ -21,8 +21,8 @@ use crate::metadata::{
     lowercase_extension, select_capture_date, validate_media_format, MediaKind, MetadataProvider,
 };
 use crate::report::{
-    IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunStatus, RunSummary,
-    Timings,
+    IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunPhase, RunStatus,
+    RunSummary, Timings,
 };
 use crate::scan::{
     scan_destination, scan_source, signature_of_regular_file, DestinationEntry, FileSignature,
@@ -97,6 +97,24 @@ pub struct PreparedRun {
 pub trait EventSink {
     fn on_item(&mut self, record: &crate::report::ItemRecord) -> std::io::Result<()>;
     fn on_run_error(&mut self, record: &crate::report::RunErrorRecord) -> std::io::Result<()>;
+    /// The run entered `phase`. Additive progress notification.
+    fn on_phase(&mut self, _phase: crate::report::RunPhase) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// The source inventory completed with `total_entries` entries, of which
+    /// `photo_entries` are photos. Additive progress notification.
+    fn on_source_scanned(
+        &mut self,
+        _total_entries: usize,
+        _photo_entries: usize,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// Planning has completed `done` of `total` photo entries. Additive
+    /// progress notification.
+    fn on_planning_progress(&mut self, _done: usize, _total: usize) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The outcome of one transfer run.
@@ -555,6 +573,14 @@ impl EngineState<'_> {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    /// Record a report-write failure: store the error and count one run
+    /// error. Returns false so callers can stop processing.
+    fn sink_error(&mut self, error: std::io::Error) -> bool {
+        self.report_write_error = Some(error.to_string());
+        self.counters.record_run_error();
+        false
+    }
+
     /// Record and emit one item outcome. Returns false when the report
     /// could not be written.
     fn emit_item(&mut self, record: &ItemRecord) -> bool {
@@ -575,11 +601,7 @@ impl EngineState<'_> {
         };
         match self.sink.on_item(record) {
             Ok(()) => true,
-            Err(e) => {
-                self.report_write_error = Some(e.to_string());
-                self.counters.record_run_error();
-                false
-            }
+            Err(e) => self.sink_error(e),
         }
     }
 
@@ -593,11 +615,34 @@ impl EngineState<'_> {
         };
         match self.sink.on_run_error(&record) {
             Ok(()) => true,
-            Err(e) => {
-                self.report_write_error = Some(e.to_string());
-                self.counters.record_run_error();
-                false
-            }
+            Err(e) => self.sink_error(e),
+        }
+    }
+
+    /// Announce a run phase to the sink. Returns false when the report
+    /// could not be written.
+    fn emit_phase(&mut self, phase: crate::report::RunPhase) -> bool {
+        match self.sink.on_phase(phase) {
+            Ok(()) => true,
+            Err(e) => self.sink_error(e),
+        }
+    }
+
+    /// Announce the source-inventory totals to the sink. Returns false when
+    /// the report could not be written.
+    fn emit_source_scanned(&mut self, total_entries: usize, photo_entries: usize) -> bool {
+        match self.sink.on_source_scanned(total_entries, photo_entries) {
+            Ok(()) => true,
+            Err(e) => self.sink_error(e),
+        }
+    }
+
+    /// Announce planning progress to the sink. Returns false when the report
+    /// could not be written.
+    fn emit_planning_progress(&mut self, done: usize, total: usize) -> bool {
+        match self.sink.on_planning_progress(done, total) {
+            Ok(()) => true,
+            Err(e) => self.sink_error(e),
         }
     }
 }
@@ -1350,12 +1395,28 @@ fn plan_photo_entries(
     source_inventory: &crate::scan::SourceInventory,
 ) -> Result<Vec<(PathBuf, PhotoPlan)>, ()> {
     let mut plans: Vec<(PathBuf, PhotoPlan)> = Vec::new();
-    for entry in &source_inventory.entries {
+    let photo_entries: Vec<&crate::scan::SourceEntry> = source_inventory
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, SourceEntryKind::Media(MediaKind::Photo)))
+        .collect();
+    let total = photo_entries.len();
+    if !state.emit_planning_progress(0, total) {
+        return Err(());
+    }
+    let mut last_progress = Instant::now();
+    for (idx, entry) in photo_entries.iter().enumerate() {
         if state.is_cancelled() {
             break;
         }
-        if !matches!(entry.kind, SourceEntryKind::Media(MediaKind::Photo)) {
-            continue;
+        // Report progress every 25 entries or at most every 100ms.
+        if idx > 0
+            && (idx % 25 == 0 || last_progress.elapsed() >= std::time::Duration::from_millis(100))
+        {
+            if !state.emit_planning_progress(idx, total) {
+                return Err(());
+            }
+            last_progress = Instant::now();
         }
         let relative_path = &entry.relative_path;
 
@@ -1575,6 +1636,10 @@ fn plan_photo_entries(
                 role: PhotoRole::Keep,
             },
         ));
+    }
+    // Report the completed count, unless cancellation stopped planning early.
+    if !state.is_cancelled() && !state.emit_planning_progress(total, total) {
+        return Err(());
     }
     Ok(plans)
 }
@@ -2013,6 +2078,32 @@ pub fn execute(
     let mut timings = Timings::default();
     let mut counters = RunCounters::default();
 
+    // Announce the initial phases before any work begins. A failing
+    // notification is treated as a report-write failure: record the run
+    // error and abort the run as a partial error.
+    let mut early_report_error = None;
+    for phase in [RunPhase::Setup, RunPhase::IndexRefresh] {
+        if let Err(e) = sink.on_phase(phase) {
+            counters.record_run_error();
+            early_report_error = Some(e.to_string());
+        }
+    }
+    if let Some(report_write_error) = early_report_error {
+        timings.total = start_instant.elapsed();
+        return RunResult {
+            summary: RunSummary {
+                status: RunStatus::PartialError,
+                dry_run: prepared.dry_run,
+                counters,
+                diagnostics,
+                timings,
+                started_at,
+                finished_at: Utc::now(),
+            },
+            report_write_error: Some(report_write_error),
+        };
+    }
+
     // Set up the environment: open and refresh the destination index, take
     // the destination lock for real runs, and inventory the destination. A
     // setup failure aborts the run as a partial error.
@@ -2063,84 +2154,114 @@ pub fn execute(
         report_write_error: None,
     };
 
-    // Inventory the source tree; traversal failures are run-level errors.
-    let source_inventory = scan_source(&prepared.source_root);
-    for err in &source_inventory.traversal_errors {
-        if !state.emit_run_error("SOURCE_TRAVERSAL_ERROR", err.clone()) {
-            break;
-        }
-    }
-
-    // Phase one and two of the photo plan run before any entry is executed,
-    // so burst groups can be resolved across the whole source tree. An index
-    // error aborts planning and skips the entry loop.
-    let mut photo_plans: std::collections::HashMap<PathBuf, PhotoPlan> = HashMap::new();
-    let mut planning_ok = true;
-    if state.report_write_error.is_none() && prepared.skip_bursts {
-        match plan_photo_entries(&mut state, provider, &source_inventory) {
-            Ok(mut plans) => {
-                group_photo_plans(&mut state, provider, &mut plans);
-                finalize_photo_plans(&mut state, &mut plans);
-                for (rel, plan) in plans {
-                    photo_plans.insert(rel, plan);
-                }
-            }
-            Err(()) => {
-                planning_ok = false;
-            }
-        }
-    }
-
-    // Process every discovered entry, skipping unsupported and special files
-    // and transferring (or planning) media items.
-    if state.report_write_error.is_none() && planning_ok {
-        for entry in &source_inventory.entries {
-            if state.is_cancelled() {
+    // Announce the source-scan phase; a failing notification skips the
+    // remaining work and finalizes the run.
+    if state.emit_phase(RunPhase::SourceScan) {
+        // Inventory the source tree; traversal failures are run-level errors.
+        let source_inventory = scan_source(&prepared.source_root);
+        for err in &source_inventory.traversal_errors {
+            if !state.emit_run_error("SOURCE_TRAVERSAL_ERROR", err.clone()) {
                 break;
             }
-            match &entry.kind {
-                SourceEntryKind::Unsupported => {
-                    let rec = ItemRecord {
-                        source: entry.relative_path.clone(),
-                        status: ItemStatus::Unsupported,
-                        size_bytes: 0,
-                    };
-                    if !state.emit_item(&rec) {
-                        break;
-                    }
-                }
-                SourceEntryKind::Special => {
-                    let rec = ItemRecord {
-                        source: entry.relative_path.clone(),
-                        status: ItemStatus::Special,
-                        size_bytes: 0,
-                    };
-                    if !state.emit_item(&rec) {
-                        break;
-                    }
-                }
-                SourceEntryKind::Media(MediaKind::Photo) if prepared.skip_bursts => {
-                    if let Some(plan) = photo_plans.remove(&entry.relative_path) {
-                        if !execute_photo_plan(&mut state, provider, plan) {
-                            break;
+        }
+
+        // Announce the inventory totals; a failing notification skips
+        // planning and processing.
+        let total_entries = source_inventory.entries.len();
+        let photo_entries = source_inventory
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, SourceEntryKind::Media(MediaKind::Photo)))
+            .count();
+        if state.emit_source_scanned(total_entries, photo_entries) {
+            // Phase one and two of the photo plan run before any entry is executed,
+            // so burst groups can be resolved across the whole source tree. An index
+            // error aborts planning and skips the entry loop.
+            let mut photo_plans: std::collections::HashMap<PathBuf, PhotoPlan> = HashMap::new();
+            let mut planning_ok = true;
+            let mut processing_ok = false;
+            if state.report_write_error.is_none() && prepared.skip_bursts {
+                // Announce the planning phase; a failing notification skips
+                // planning and the entry loop.
+                if state.emit_phase(RunPhase::Planning) {
+                    match plan_photo_entries(&mut state, provider, &source_inventory) {
+                        Ok(mut plans) => {
+                            group_photo_plans(&mut state, provider, &mut plans);
+                            finalize_photo_plans(&mut state, &mut plans);
+                            for (rel, plan) in plans {
+                                photo_plans.insert(rel, plan);
+                            }
                         }
-                    } else if !process_media(
-                        &mut state,
-                        provider,
-                        &entry.relative_path,
-                        MediaKind::Photo,
-                    ) {
-                        break;
+                        Err(()) => {
+                            planning_ok = false;
+                        }
                     }
                 }
-                SourceEntryKind::Media(kind) => {
-                    if !process_media(&mut state, provider, &entry.relative_path, *kind) {
+                // Announce the processing phase once planning is done; a
+                // failing notification skips the entry loop.
+                processing_ok =
+                    state.report_write_error.is_none() && state.emit_phase(RunPhase::Processing);
+            } else if !prepared.skip_bursts && state.report_write_error.is_none() {
+                // Announce the processing phase before the entry loop; a
+                // failing notification skips the entry loop.
+                processing_ok = state.emit_phase(RunPhase::Processing);
+            }
+
+            // Process every discovered entry, skipping unsupported and special files
+            // and transferring (or planning) media items.
+            if state.report_write_error.is_none() && planning_ok && processing_ok {
+                for entry in &source_inventory.entries {
+                    if state.is_cancelled() {
                         break;
+                    }
+                    match &entry.kind {
+                        SourceEntryKind::Unsupported => {
+                            let rec = ItemRecord {
+                                source: entry.relative_path.clone(),
+                                status: ItemStatus::Unsupported,
+                                size_bytes: 0,
+                            };
+                            if !state.emit_item(&rec) {
+                                break;
+                            }
+                        }
+                        SourceEntryKind::Special => {
+                            let rec = ItemRecord {
+                                source: entry.relative_path.clone(),
+                                status: ItemStatus::Special,
+                                size_bytes: 0,
+                            };
+                            if !state.emit_item(&rec) {
+                                break;
+                            }
+                        }
+                        SourceEntryKind::Media(MediaKind::Photo) if prepared.skip_bursts => {
+                            if let Some(plan) = photo_plans.remove(&entry.relative_path) {
+                                if !execute_photo_plan(&mut state, provider, plan) {
+                                    break;
+                                }
+                            } else if !process_media(
+                                &mut state,
+                                provider,
+                                &entry.relative_path,
+                                MediaKind::Photo,
+                            ) {
+                                break;
+                            }
+                        }
+                        SourceEntryKind::Media(kind) => {
+                            if !process_media(&mut state, provider, &entry.relative_path, *kind) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
     }
+
+    // Announce the finishing phase; sink errors are recorded like any other.
+    let _ = state.emit_phase(RunPhase::Finishing);
 
     // Finalize the run summary.
     let finished_at = Utc::now();
@@ -3829,5 +3950,107 @@ mod tests_burst_enhanced {
                 provenance: prov
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_events {
+    use super::tests_support::*;
+    use super::*;
+    use crate::report::{ItemRecord, ItemStatus, RunErrorRecord, RunPhase, RunStatus};
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// An [`EventSink`] recording phases, source-scan totals, planning
+    /// progress, item outcomes, and run errors.
+    struct RecordingSink {
+        phases: Vec<RunPhase>,
+        source_scanned: Option<(usize, usize)>,
+        planning_progress: Vec<(usize, usize)>,
+        items: Vec<ItemRecord>,
+        run_errors: Vec<RunErrorRecord>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                phases: Vec::new(),
+                source_scanned: None,
+                planning_progress: Vec::new(),
+                items: Vec::new(),
+                run_errors: Vec::new(),
+            }
+        }
+    }
+
+    impl EventSink for RecordingSink {
+        fn on_item(&mut self, record: &ItemRecord) -> io::Result<()> {
+            self.items.push(record.clone());
+            Ok(())
+        }
+        fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
+            self.run_errors.push(record.clone());
+            Ok(())
+        }
+        fn on_phase(&mut self, phase: RunPhase) -> io::Result<()> {
+            self.phases.push(phase);
+            Ok(())
+        }
+        fn on_source_scanned(
+            &mut self,
+            total_entries: usize,
+            photo_entries: usize,
+        ) -> io::Result<()> {
+            self.source_scanned = Some((total_entries, photo_entries));
+            Ok(())
+        }
+        fn on_planning_progress(&mut self, done: usize, total: usize) -> io::Result<()> {
+            self.planning_progress.push((done, total));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dry_run_emits_phase_and_progress_events() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let dest = dir.path().join("Events");
+        write_file(&source, "a/IMG_0001.JPG", &[b'A'; 30]);
+        write_file(&source, "b/IMG_0002.jpg", &[b'B'; 40]);
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, true);
+        opts.skip_bursts = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = RecordingSink::new();
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(result.summary.status, RunStatus::Completed);
+        assert!(result.report_write_error.is_none());
+        assert!(sink.run_errors.is_empty());
+        // The phases arrive in order, exactly once each.
+        assert_eq!(
+            sink.phases,
+            vec![
+                RunPhase::Setup,
+                RunPhase::IndexRefresh,
+                RunPhase::SourceScan,
+                RunPhase::Planning,
+                RunPhase::Processing,
+                RunPhase::Finishing,
+            ]
+        );
+        // Both source entries are photos.
+        assert_eq!(sink.source_scanned, Some((2, 2)));
+        // Planning reports the initial and the completed counts.
+        assert_eq!(sink.planning_progress.first(), Some(&(0, 2)));
+        assert_eq!(sink.planning_progress.last(), Some(&(2, 2)));
+        // Both photos were planned as would-transfer items.
+        assert_eq!(sink.items.len(), 2);
+        assert!(sink
+            .items
+            .iter()
+            .all(|r| matches!(r.status, ItemStatus::WouldTransfer { .. })));
     }
 }

@@ -333,6 +333,43 @@ impl RunStatus {
     }
 }
 
+/// The phase of a transfer run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPhase {
+    /// Initial setup before any work begins.
+    Setup,
+    /// Refreshing the destination index.
+    IndexRefresh,
+    /// Scanning the source tree.
+    SourceScan,
+    /// Planning the transfer.
+    Planning,
+    /// Processing (transferring) items.
+    Processing,
+    /// Finishing up the run.
+    Finishing,
+}
+
+impl RunPhase {
+    /// The human-readable name of this run phase.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunPhase::Setup => "Initialising",
+            RunPhase::IndexRefresh => "Index refresh",
+            RunPhase::SourceScan => "Scanning source",
+            RunPhase::Planning => "Planning",
+            RunPhase::Processing => "Processing",
+            RunPhase::Finishing => "Finishing",
+        }
+    }
+}
+
+impl std::fmt::Display for RunPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The full summary of one transfer run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSummary {
@@ -745,6 +782,22 @@ mod tests_summary {
         assert!(c.arithmetic_valid());
         c.duplicates += 1;
         assert!(!c.arithmetic_valid());
+    }
+
+    #[test]
+    fn run_phase_names_and_display() {
+        let cases: [(RunPhase, &str); 6] = [
+            (RunPhase::Setup, "Initialising"),
+            (RunPhase::IndexRefresh, "Index refresh"),
+            (RunPhase::SourceScan, "Scanning source"),
+            (RunPhase::Planning, "Planning"),
+            (RunPhase::Processing, "Processing"),
+            (RunPhase::Finishing, "Finishing"),
+        ];
+        for (phase, expected) in cases {
+            assert_eq!(phase.as_str(), expected);
+            assert_eq!(phase.to_string(), expected);
+        }
     }
 
     #[test]

@@ -1,8 +1,13 @@
 //! pixmov CLI: argument definition, help text, and option/config resolution.
 //!
-//! Terminal item output is on by default (one line per item); `-q/--quiet`
-//! hides per-item lines while failures and the summary still print. `-v/--verbose`
-//! is accepted for compatibility and conflicts with `--quiet`.
+//! `--output` selects the reporting mode: `tui` (the default, an interactive
+//! dashboard when stdout is a terminal), `plain`, or `json` (NDJSON event
+//! stream). Plain terminal item output is on by default (one line per item);
+//! `-q/--quiet` hides per-item lines while failures and the summary still
+//! print. `-v/--verbose` is accepted for compatibility and conflicts with
+//! `--quiet`.
+
+mod tui;
 
 use clap::Parser;
 use pixmov_core::config::{
@@ -19,11 +24,15 @@ use pixmov_core::report::{
 };
 use pixmov_core::report::{format_report_header, ReportHeader};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use crate::json::JsonSink;
+
+mod json;
 
 const AFTER_HELP: &str = "\
 CONFIGURATION
@@ -130,6 +139,24 @@ LOG LEVELS
   Terminal output prints one line per item by default; \"-q/--quiet\" hides
   per-item lines. Failures and the summary always print regardless.
 
+OUTPUT MODES
+
+  --output selects how the run is reported:
+    tui     Interactive terminal dashboard; the default. Active only when
+            stdout is an interactive terminal and --quiet is not given;
+            otherwise plain output is used instead.
+    plain   Classic terminal output: one line per item by default, then the
+            summary. Also the fallback when stdout is not a TTY or when
+            --quiet is passed.
+    json    Newline-delimited JSON (NDJSON) events on stdout, ending with a
+            summary event; no plain summary lines print.
+
+  The --log-file itemized report works in every output mode.
+
+  TUI keys: Up/Down scroll, PageUp/PageDown jump pages, Home/End jump to the
+  ends, Space freezes the view, f filters, e toggles errors, d toggles
+  detail, ? or h shows help, Ctrl+C cancels, q quits.
+
 EXIT STATUS
 
     0    Completed, including expected skips and empty sources.
@@ -149,6 +176,8 @@ EXAMPLES
     pixmov ./camera-card /Volumes/Photos/Events --quiet
   Import using a configuration file:
     pixmov ./camera-card /Volumes/Photos/Events --config ./pixmov.conf
+  Stream machine-readable NDJSON events on stdout:
+    pixmov ./camera-card ./Events --output json
   Two-level naming, e.g. \"2012/09_Sep/2012-09-09 07.36.11.jpg\":
     pixmov ./camera-card /Volumes/Photos/Events --folder-format '{YYYY}/{MM}_{MMM}' --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}'
   Rebuild the duplicate index from destination contents:
@@ -160,7 +189,7 @@ EXAMPLES
     name = "pixmov",
     version,
     about = "Copy-first, rsync-inspired media importer",
-    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. Files without capture metadata default to the local file modification time; --missing-date mtime-utc uses UTC, and --missing-date skip disables the fallback. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.",
+    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. Files without capture metadata default to the local file modification time; --missing-date mtime-utc uses UTC, and --missing-date skip disables the fallback. --dry-run plans the import without any writes, and source originals are always left untouched. An interactive TUI dashboard is the default output when stdout is a terminal; --output plain prints one line per item instead, --output json streams NDJSON events, and -q/--quiet hides per-item lines while failures and the summary still print.",
     after_help = AFTER_HELP
 )]
 struct Cli {
@@ -269,6 +298,12 @@ struct Cli {
         help = "Missing capture date policy: mtime (default, local file modification time), mtime-utc, or skip"
     )]
     missing_date: Option<String>,
+    #[arg(
+        long = "output",
+        value_name = "MODE",
+        help = "Output mode: tui (default, interactive dashboard when stdout is a terminal), plain, or json (NDJSON stream)"
+    )]
+    output: Option<String>,
 }
 
 /// A configuration or option failure with a stable code and exit status.
@@ -286,6 +321,30 @@ impl CliFailure {
             message: message.into(),
             exit_code,
         }
+    }
+}
+
+/// How the run is reported to the user: the interactive TUI dashboard, the
+/// classic plain terminal output, or an NDJSON event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Tui,
+    Plain,
+    Json,
+}
+
+/// Parse the `--output` value into an [`OutputMode`], rejecting anything
+/// other than `tui`, `plain`, or `json` with an INVALID_OUTPUT failure.
+fn parse_output_mode(value: &str) -> Result<OutputMode, CliFailure> {
+    match value.trim() {
+        "tui" => Ok(OutputMode::Tui),
+        "plain" => Ok(OutputMode::Plain),
+        "json" => Ok(OutputMode::Json),
+        _ => Err(CliFailure::new(
+            "INVALID_OUTPUT",
+            format!("Invalid output mode `{value}`. Expected one of: tui, plain, json."),
+            2,
+        )),
     }
 }
 
@@ -436,15 +495,23 @@ impl EventSink for CliSink<'_> {
 }
 
 /// Validate options and setup, open the report file, execute the prepared
-/// run, then write the footer and render the summary and optional
-/// diagnostics. Returns the process exit code.
+/// run in the selected output mode, then write the footer and render the
+/// summary and optional diagnostics. Returns the process exit code.
 fn dispatch(
     cli: Cli,
-    provider: &dyn pixmov_core::metadata::MetadataProvider,
+    provider: &(dyn pixmov_core::metadata::MetadataProvider + Send + Sync),
     cancel: &AtomicBool,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    stdout_is_tty: bool,
 ) -> i32 {
+    let output_mode = match parse_output_mode(cli.output.as_deref().unwrap_or("tui")) {
+        Ok(mode) => mode,
+        Err(f) => {
+            let _ = writeln!(err, "error [{}] {}", f.code, f.message);
+            return f.exit_code;
+        }
+    };
     let options = match resolve_options(&cli) {
         Ok(o) => o,
         Err(f) => {
@@ -467,66 +534,137 @@ fn dispatch(
             return 1;
         }
     };
-    if let Some(file) = &mut log_file {
-        let header = format_report_header(&ReportHeader {
-            dry_run: prepared.dry_run,
-            log_level: prepared.log_level,
-            start_time: chrono::Utc::now(),
-            source: &prepared.source_root,
-            destination: &prepared.destination_root,
-        });
-        if let Err(e) = writeln!(file, "{header}") {
-            let _ = writeln!(
-                err,
-                "error [REPORT_WRITE_FAILED] Could not write log file: {e}"
-            );
-            return 1;
+    let start_time = chrono::Utc::now();
+    // The TUI needs an interactive terminal: fall back to plain output when
+    // stdout is not a TTY or --quiet would hide the per-item lines.
+    let mode = match output_mode {
+        OutputMode::Tui if !stdout_is_tty || cli.quiet => OutputMode::Plain,
+        other => other,
+    };
+    if mode != OutputMode::Json {
+        if let Some(file) = &mut log_file {
+            let header = format_report_header(&ReportHeader {
+                dry_run: prepared.dry_run,
+                log_level: prepared.log_level,
+                start_time,
+                source: &prepared.source_root,
+                destination: &prepared.destination_root,
+            });
+            if let Err(e) = writeln!(file, "{header}") {
+                let _ = writeln!(
+                    err,
+                    "error [REPORT_WRITE_FAILED] Could not write log file: {e}"
+                );
+                return 1;
+            }
         }
     }
     // Item lines print by default; --quiet hides them, --verbose keeps
     // them (it is the default, kept for compatibility).
     let verbose = cli.verbose || !cli.quiet;
-    let mut sink = CliSink {
-        verbose,
-        log_level: prepared.log_level,
-        log_file,
-        out,
-        err,
-    };
-    let result = execute(&prepared, provider, &mut sink, cancel);
-    let mut footer_error: Option<String> = None;
-    if result.report_write_error.is_none() {
-        if let Err(e) = sink.write_footer(&result.summary) {
-            footer_error = Some(e.to_string());
+    match mode {
+        OutputMode::Json => {
+            let mut sink = JsonSink::new(out, log_file, prepared.log_level);
+            if let Err(e) = sink.write_start(
+                prepared.dry_run,
+                &prepared.source_root,
+                &prepared.destination_root,
+                start_time,
+            ) {
+                let _ = writeln!(err, "error [REPORT_WRITE_FAILED] {e}");
+                return 1;
+            }
+            let result = execute(&prepared, provider, &mut sink, cancel);
+            let mut footer_error: Option<String> = None;
+            if result.report_write_error.is_none() {
+                if let Err(e) = sink.write_summary(&result.summary) {
+                    footer_error = Some(e.to_string());
+                }
+            }
+            if let Some(msg) = &result.report_write_error {
+                let _ = writeln!(err, "error [REPORT_WRITE_FAILED] {msg}");
+            } else if let Some(msg) = &footer_error {
+                let _ = writeln!(err, "error [REPORT_WRITE_FAILED] {msg}");
+            }
+            if result.report_write_error.is_some() || footer_error.is_some() {
+                1
+            } else {
+                result.exit_code()
+            }
         }
-    }
-    if let Some(msg) = &result.report_write_error {
-        let _ = writeln!(sink.err, "error [REPORT_WRITE_FAILED] {msg}");
-    } else if let Some(msg) = &footer_error {
-        let _ = writeln!(sink.err, "error [REPORT_WRITE_FAILED] {msg}");
-    }
-    let _ = writeln!(sink.out, "{}", result.summary.format_summary());
-    if sink.verbose {
-        let _ = writeln!(sink.out, "{}", result.summary.format_diagnostics());
-    }
-    if result.report_write_error.is_some() || footer_error.is_some() {
-        1
-    } else {
-        result.exit_code()
+        OutputMode::Tui => {
+            match crate::tui::run::run_tui(&prepared, provider, cancel, log_file) {
+                Err(msg) => {
+                    let _ = writeln!(err, "error [TUI_FAILED] {msg}");
+                    1
+                }
+                Ok((result, footer_error)) => {
+                    if let Some(msg) = &result.report_write_error {
+                        let _ = writeln!(err, "error [REPORT_WRITE_FAILED] {msg}");
+                    } else if let Some(msg) = &footer_error {
+                        let _ = writeln!(err, "error [REPORT_WRITE_FAILED] {msg}");
+                    }
+                    let _ = writeln!(out, "{}", result.summary.format_summary());
+                    // The TUI only runs when --quiet is absent, so the
+                    // diagnostics always print after the terminal restore.
+                    if verbose {
+                        let _ = writeln!(out, "{}", result.summary.format_diagnostics());
+                    }
+                    if result.report_write_error.is_some() || footer_error.is_some() {
+                        1
+                    } else {
+                        result.exit_code()
+                    }
+                }
+            }
+        }
+        OutputMode::Plain => {
+            let mut sink = CliSink {
+                verbose,
+                log_level: prepared.log_level,
+                log_file,
+                out,
+                err,
+            };
+            let result = execute(&prepared, provider, &mut sink, cancel);
+            let mut footer_error: Option<String> = None;
+            if result.report_write_error.is_none() {
+                if let Err(e) = sink.write_footer(&result.summary) {
+                    footer_error = Some(e.to_string());
+                }
+            }
+            if let Some(msg) = &result.report_write_error {
+                let _ = writeln!(sink.err, "error [REPORT_WRITE_FAILED] {msg}");
+            } else if let Some(msg) = &footer_error {
+                let _ = writeln!(sink.err, "error [REPORT_WRITE_FAILED] {msg}");
+            }
+            let _ = writeln!(sink.out, "{}", result.summary.format_summary());
+            if sink.verbose {
+                let _ = writeln!(sink.out, "{}", result.summary.format_diagnostics());
+            }
+            if result.report_write_error.is_some() || footer_error.is_some() {
+                1
+            } else {
+                result.exit_code()
+            }
+        }
     }
 }
 
-/// Parse raw command-line arguments and dispatch the run. Clap's rendered
-/// help (exit code 0) goes to stdout; parse errors go to stderr.
-fn run_with_args(
+/// Parse raw command-line arguments and dispatch the run, reporting whether
+/// stdout is an interactive terminal so the TUI mode can decide whether it
+/// can run. Clap's rendered help (exit code 0) goes to stdout; parse errors
+/// go to stderr.
+fn run_with_args_mode(
     args: Vec<OsString>,
-    provider: &dyn pixmov_core::metadata::MetadataProvider,
+    provider: &(dyn pixmov_core::metadata::MetadataProvider + Send + Sync),
     cancel: &AtomicBool,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    stdout_is_tty: bool,
 ) -> i32 {
     match Cli::try_parse_from(args) {
-        Ok(cli) => dispatch(cli, provider, cancel, out, err),
+        Ok(cli) => dispatch(cli, provider, cancel, out, err, stdout_is_tty),
         Err(e) => {
             let code = e.exit_code();
             let rendered = e.render().to_string();
@@ -538,6 +676,20 @@ fn run_with_args(
             code
         }
     }
+}
+
+/// Parse raw command-line arguments and dispatch the run, detecting whether
+/// stdout is an interactive terminal. Clap's rendered help (exit code 0)
+/// goes to stdout; parse errors go to stderr.
+fn run_with_args(
+    args: Vec<OsString>,
+    provider: &(dyn pixmov_core::metadata::MetadataProvider + Send + Sync),
+    cancel: &AtomicBool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let tty = std::io::stdout().is_terminal();
+    run_with_args_mode(args, provider, cancel, out, err, tty)
 }
 
 fn main() {
@@ -559,6 +711,7 @@ fn main() {
 mod tests_help_options {
     use super::*;
     use pixmov_core::metadata::{MetadataError, MetadataProvider, RawMetadata};
+    use std::fs;
     use std::path::Path;
     use tempfile::tempdir;
     struct DummyProvider;
@@ -612,6 +765,9 @@ mod tests_help_options {
             "--folder-format",
             "--file-format",
             "--missing-date",
+            "--output",
+            "OUTPUT MODES",
+            "--output json",
             "mtime (default",
             "-n",
             "-v",
@@ -955,6 +1111,53 @@ mod tests_help_options {
         assert_eq!(failure.code, "CONFIG_ERROR");
         assert_eq!(failure.exit_code, 2);
     }
+    #[test]
+    fn parse_output_mode_accepts_documented_values() {
+        assert_eq!(parse_output_mode("tui"), Ok(OutputMode::Tui));
+        assert_eq!(parse_output_mode("plain"), Ok(OutputMode::Plain));
+        assert_eq!(parse_output_mode("json"), Ok(OutputMode::Json));
+        // Surrounding whitespace is trimmed before matching.
+        assert_eq!(parse_output_mode("  json\n"), Ok(OutputMode::Json));
+        let failure = parse_output_mode("bogus").expect_err("invalid mode");
+        assert_eq!(failure.code, "INVALID_OUTPUT");
+        assert_eq!(failure.exit_code, 2);
+        assert!(failure
+            .message
+            .contains("Invalid output mode `bogus`. Expected one of: tui, plain, json."));
+    }
+    #[test]
+    fn invalid_output_mode_fails_without_running() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        let dest = root.join("Events");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            [
+                "pixmov",
+                src.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "--output",
+                "bogus",
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+            &DummyProvider,
+            &AtomicBool::new(false),
+            &mut out,
+            &mut err,
+            false,
+        );
+        assert_eq!(code, 2);
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(err_text.contains("INVALID_OUTPUT"), "stderr: {err_text}");
+        assert!(err_text.contains("Expected one of: tui, plain, json."));
+        // No summary or other output is produced for an invalid mode.
+        assert!(out.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1010,7 +1213,7 @@ mod tests_flow {
 
     pub(super) fn run(
         args: &[&str],
-        provider: &dyn MetadataProvider,
+        provider: &(dyn MetadataProvider + Send + Sync),
         cancel: &AtomicBool,
     ) -> (i32, String, String) {
         let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -1352,6 +1555,104 @@ mod tests_flow {
         assert_eq!(code, 0, "{err}");
         assert!(!out.contains("PLAN ") && !out.contains("SKIP ") && !out.contains("COPY "));
         assert!(out.contains("Status: completed"));
+    }
+
+    #[test]
+    fn json_output_emits_ndjson() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"AAA").unwrap();
+        let dest = root.join("Events");
+        let argv: Vec<OsString> = [
+            "pixmov",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "--output",
+            "json",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            argv,
+            &FlowProvider,
+            &AtomicBool::new(false),
+            &mut out,
+            &mut err,
+            false,
+        );
+        let out_text = String::from_utf8(out).unwrap();
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(code, 0, "stderr: {err_text}");
+        assert!(err_text.is_empty(), "stderr: {err_text}");
+        // Every stdout line is one JSON object; the event types cover the
+        // documented stream and end with the summary event.
+        let mut types: Vec<String> = Vec::new();
+        let mut summary: Option<serde_json::Value> = None;
+        for line in out_text.lines() {
+            let value: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("NDJSON line {line:?} failed to parse: {e}"));
+            let kind = value["type"].as_str().unwrap_or_default().to_string();
+            if kind == "summary" {
+                summary = Some(value);
+            }
+            types.push(kind);
+        }
+        for expected in ["start", "phase", "source_scanned", "item", "summary"] {
+            assert!(
+                types.iter().any(|t| t == expected),
+                "missing {expected:?} event in output: {out_text}"
+            );
+        }
+        let summary = summary.expect("summary event");
+        assert_eq!(summary["status"], serde_json::json!("completed"));
+        assert_eq!(summary["counters"]["transferred"], serde_json::json!(1));
+        // NDJSON mode prints no plain "Status:" summary line.
+        assert!(!out_text.contains("Status:"));
+    }
+
+    #[test]
+    fn tui_mode_non_tty_falls_back_to_plain() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"AAA").unwrap();
+        let dest = root.join("Events");
+        let argv: Vec<OsString> = [
+            "pixmov",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "--dry-run",
+            "--output",
+            "tui",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            argv,
+            &FlowProvider,
+            &AtomicBool::new(false),
+            &mut out,
+            &mut err,
+            false,
+        );
+        let out_text = String::from_utf8(out).unwrap();
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(code, 0, "stderr: {err_text}");
+        // Non-TTY stdout: the TUI mode falls back to plain output.
+        assert!(out_text.contains("Status: completed"), "output: {out_text}");
+        assert!(
+            !out_text.contains("\u{1b}["),
+            "ANSI escapes in output: {out_text}"
+        );
     }
 }
 

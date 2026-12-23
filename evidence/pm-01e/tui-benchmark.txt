@@ -1,0 +1,21 @@
+Pixmov TUI vs plain presentation overhead benchmark
+source_entries: 250 (synthetic copies from section-8 fixtures)
+workload: dry-run (--missing-date skip --keep-bursts), same release binary, real PTY 120x40
+timing: Python wall clock + /usr/bin/time -l user/sys CPU and peak RSS
+
+=== plain (exit 0) ===
+wall_seconds: 2.178
+user_seconds: 1.950
+sys_seconds: 0.170
+cpu_seconds: 2.120
+peak_rss_mb: 26.66
+entries_per_sec: 114.8
+
+=== tui (exit 0) ===
+wall_seconds: 2.172
+user_seconds: 1.950
+sys_seconds: 0.170
+cpu_seconds: 2.120
+peak_rss_mb: 26.55
+entries_per_sec: 115.1
+

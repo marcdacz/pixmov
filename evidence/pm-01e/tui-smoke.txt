@@ -1,0 +1,56 @@
+Pixmov TUI PTY smoke transcript
+
+=== TUI dry-run (section-8 fixture) ===
+exit code: 0
+contains dashboard sections: PIXMOV=True progress=True stats=True activity=True
+contains completion summary: Status=True diagnostics=True
+ANSI escape sequences present in live draw: True
+--- scrollback tail (ANSI stripped) ---
+─────────────────────────────────────────┘┌Processingthroughput────────────────────────────────────────────────────────────────────────────────────0.0files/s┐│files/s0.00.0MB/savg0.0files/selapsed0sETAestimating││                                                            ││                                                            ││                                                            ││                                                            ││                                                            ││60s agoNow│└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘┌Liveactivity[ALL]FOLLOWING──────────────────────────────────────────────────────────────────────────────────────┐│No activity yet│││││││││││││││││││││└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · D Details · ? Help · Q Cancel/Quit · Ctrl+C CancelPlanning                                                         0.0%  0 / 4                                                      ETA ~estimatingElapsed 0s████████████████████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        FinishingPhase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB10.7 KB16.8 files/s elapsed 0s ETA estimating03:42:03 PLAN        a/IMG_0001.JPG03:42:03DUPLICATE   b/IMG_0001-copy.jpg03:42:03PLAN        b/IMG_0002.jpg03:42:03PLAN        b/clip.MOV03:42:03DUPLICATE   b/old.mp403:42:03UNSUPPORTED notes.txt03:42:03MISSING-DATEunknown.png COMPLETED Status: completed
+Scanned: 7  Transferred: 0  Would transfer: 3
+Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
+Bursts: 0
+Similar: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 0  Bytes planned: 17000
+Elapsed: 0.410s
+Index diagnostics
+Destination media paths inspected: 1
+Cached digests reused during refresh: 0
+Destination digests newly computed: 1
+Source payload bytes read for preflight hashing: 28000
+Destination payload bytes read for duplicate hashing: 8000
+Strict comparison bytes read from destination: 0
+New copy verification bytes read: 0
+Elapsed (index refresh): 0.000s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 0.409s
+Elapsed (transfer): 0.000s
+
+
+=== TUI q cancellation during real import (251 photos) ===
+exit code: 130
+contains interrupted summary: True
+contains terminal-restored summary tail:
+ING──────────────────────────────────────────────────────────────────────────────────────┐│No activity yet│││││││││││││││││││││└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · D Details · ? Help · Q Cancel/Quit · Ctrl+C CancelPlanning                                                        0.0%  0 / 251                                                     ETA ~estimatingElapsed 0s█12312s   Elapsed 0s       12s       ██24600 CANCELL█3698s Elapsed 0s 8s 11s Elapsed 0s11s4466992222558118 INTERRUPTED FinishingPhase: Finishing (indeterminate)   Elapsed 1s   Entries 251   Planning 9/251                                                            estimatingStatus: interrupted
+Scanned: 0  Transferred: 0  Would transfer: 0
+Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
+Bursts: 0
+Similar: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 0  Bytes planned: 0
+Elapsed: 1.104s
+Index diagnostics
+Destination media paths inspected: 0
+Cached digests reused during refresh: 0
+Destination digests newly computed: 0
+Source payload bytes read for preflight hashing: 0
+Destination payload bytes read for duplicate hashing: 0
+Strict comparison bytes read from destination: 0
+New copy verification bytes read: 0
+Elapsed (index refresh): 0.001s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 1.103s
+Elapsed (transfer): 0.000s
+
+

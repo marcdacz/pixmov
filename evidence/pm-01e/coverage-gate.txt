@@ -1,62 +1,79 @@
 info: cargo-llvm-cov currently setting cfg(coverage); you can opt-out it by passing --no-cfg-coverage
    Compiling pixmov-core v0.1.0 (/Users/marcdacz/src/pixmov/crates/pixmov-core)
    Compiling pixmov-cli v0.1.0 (/Users/marcdacz/src/pixmov/crates/pixmov-cli)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.57s
-     Running unittests src/main.rs (target/llvm-cov-target/debug/build/pixmov-cli/4a709bf6bb4fe000/out/pixmov-4a709bf6bb4fe000)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.69s
+     Running unittests src/main.rs (target/llvm-cov-target/debug/build/pixmov-cli/f1c6da4eb60f286d/out/pixmov-f1c6da4eb60f286d)
 
-running 11 tests
-test tests_flow::cli_sink_console_and_report_filtering ... ok
+running 28 tests
 test tests_flow_more::cli_sink_write_failures ... ok
-test tests_help_options::resolve_options_defaults_and_overrides ... ok
+test json::tests::write_errors_propagate ... ok
+test tests_flow::cli_sink_console_and_report_filtering ... ok
+test json::tests::writes_ndjson_events_and_summary ... ok
+test json::tests::report_file_filtering_and_footer ... ok
+test tests_help_options::parse_output_mode_accepts_documented_values ... ok
+test tests_help_options::invalid_output_mode_fails_without_running ... ok
+test tui::model::tests::events_metrics_progress_and_finish ... ok
 test tests_flow::dispatch_setup_errors ... ok
+test tests_help_options::resolve_options_defaults_and_overrides ... ok
 test tests_help_options::resolve_options_missing_date_policies ... ok
-test tests_flow::default_verbose_item_lines_and_quiet_suppresses_them ... ok
+test tests_flow::tui_mode_non_tty_falls_back_to_plain ... ok
 test tests_help_options::help_and_version_outputs ... ok
-test tests_flow::default_mtime_fallback_imports_undated_file ... ok
 test tests_help_options::resolve_options_config_and_errors ... ok
+test tui::run::tests::map_key_maps_documented_bindings ... ok
+test tui::run::tests::sink_priority_events_and_report_errors ... ok
+test tui::render::tests::full_dashboard_shows_sections_and_activity ... ok
+test tui::run::tests::worker_sink_writes_footer ... ok
+test tui::run::tests::worker_sink_forwards_events_and_report_lines ... ok
+test tui::render::tests::filter_and_errors_only_titles ... ok
+test tests_flow::default_mtime_fallback_imports_undated_file ... ok
+test tests_flow::default_verbose_item_lines_and_quiet_suppresses_them ... ok
+test tui::render::tests::dry_run_details_help_frozen ... ok
+test tui::render::tests::responsive_small_terminals_do_not_panic ... ok
+test tests_flow::json_output_emits_ndjson ... ok
 test tests_flow::dispatch_dry_run_log_levels_and_config_override ... ok
 test tests_flow_more::real_run_then_rerun_then_cancel ... ok
+test tui::model::tests::throughput_scroll_keys_and_capacity ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
 
-     Running unittests src/lib.rs (target/llvm-cov-target/debug/build/pixmov-core/b69f06201af0133f/out/pixmov_core-b69f06201af0133f)
+     Running unittests src/lib.rs (target/llvm-cov-target/debug/build/pixmov-core/01a5819043b054f4/out/pixmov_core-01a5819043b054f4)
 
-running 195 tests
-test config::tests::default_config_file ... ok
-test config::tests::log_level_allows_matrix ... ok
+running 197 tests
 test config::tests::default_template_constant ... ok
+test config::tests::log_level_allows_matrix ... ok
+test config::tests::default_config_file ... ok
 test config::tests::log_level_parse ... ok
 test config::tests::log_level_as_str_and_display ... ok
-test config::tests::log_level_parse_rejects_invalid ... ok
 test config::tests::missing_date_as_str_and_display ... ok
+test config::tests::log_level_parse_rejects_invalid ... ok
 test config::tests::missing_date_parse ... ok
 test config::tests::missing_date_parse_rejects_invalid ... ok
-test config::tests::overrides_default_is_empty ... ok
 test burst::tests::effective_timestamp ... ok
+test config::tests::overrides_default_is_empty ... ok
 test config::tests::load_config_file_missing_is_read_error ... ok
-test config::tests::missing_date_mtime_utc_explicit_config ... ok
 test config::tests::default_missing_date_is_mtime ... ok
-test config::tests::parse_config_burst_threshold_out_of_range ... ok
 test config::tests::parse_config_burst_window_seconds ... ok
 test config::tests::parse_config_burst_threshold_non_integer ... ok
 test config::tests::parse_config_burst_threshold ... ok
+test config::tests::missing_date_mtime_utc_explicit_config ... ok
+test config::tests::parse_config_burst_threshold_out_of_range ... ok
 test config::tests::load_config_file_invalid_syntax ... ok
-test config::tests::parse_config_burst_window_seconds_invalid ... ok
 test config::tests::load_config_file_reads_and_parses ... ok
+test config::tests::parse_config_burst_window_seconds_invalid ... ok
 test config::tests::parse_config_burst_window_seconds_non_number ... ok
 test config::tests::parse_config_comments_only_with_values ... ok
 test config::tests::parse_config_empty_is_defaults ... ok
-test config::tests::parse_config_invalid_log_level ... ok
 test config::tests::parse_config_full ... ok
-test config::tests::parse_config_invalid_syntax ... ok
-test config::tests::parse_config_non_string_values ... ok
+test config::tests::parse_config_invalid_log_level ... ok
 test config::tests::parse_config_invalid_missing_date ... ok
+test config::tests::parse_config_invalid_syntax ... ok
 test config::tests::parse_config_partial_keeps_defaults ... ok
+test config::tests::parse_config_non_string_values ... ok
 test config::tests::parse_config_skip_bursts ... ok
 test config::tests::resolve_burst_overrides_beat_config ... ok
-test config::tests::parse_config_skip_bursts_non_boolean ... ok
-test config::tests::resolve_cli_overrides_config_settings ... ok
 test config::tests::parse_config_unknown_key ... ok
+test config::tests::resolve_cli_overrides_config_settings ... ok
+test config::tests::parse_config_skip_bursts_non_boolean ... ok
 test config::tests::resolve_defaults ... ok
 test config::tests::resolve_dot_folder_normalizes_to_root ... ok
 test config::tests::resolve_file_override_only ... ok
@@ -71,96 +88,96 @@ test config::tests::split_template_multiple_slashes ... ok
 test config::tests::split_template_trailing_slash ... ok
 test config::tests::split_template_with_slash ... ok
 test config::tests::split_template_without_slash ... ok
-test duplicate::tests_hash::hash_file_streams_and_counts ... ok
 test duplicate::tests_hash::compare_files_equal_and_different ... ok
-test duplicate::tests_lookup::no_same_size_candidates_skip_hashing ... ok
 test duplicate::tests_cold::cold_uncached_stops_at_match_and_caches ... ok
 test duplicate::tests_cold::cold_unique_hashes_all_uncached_then_warm ... ok
-test duplicate::tests_lookup::warm_cached_duplicate_default_and_strict ... ok
-test duplicate::tests_stale::stale_digest_candidate_is_recomputed ... ok
-test duplicate::tests_lookup::missing_and_unsafe_digest_candidates_are_invalidated ... ok
-test duplicate::tests_stale::candidate_changed_after_reconcile_is_recomputed ... ok
-test duplicate::tests_hash::hash_file_large_bounded ... ok
+test duplicate::tests_hash::hash_file_streams_and_counts ... ok
+test duplicate::tests_lookup::no_same_size_candidates_skip_hashing ... ok
 test duplicate::tests_stale::strict_verification_rejects_different_bytes_with_matching_digest ... ok
+test duplicate::tests_lookup::missing_and_unsafe_digest_candidates_are_invalidated ... ok
+test duplicate::tests_lookup::warm_cached_duplicate_default_and_strict ... ok
 test duplicate::tests_virtual::virtual_entry_digest_match_is_authoritative ... ok
+test duplicate::tests_hash::hash_file_large_bounded ... ok
+test duplicate::tests_stale::stale_digest_candidate_is_recomputed ... ok
+test duplicate::tests_stale::candidate_changed_after_reconcile_is_recomputed ... ok
 test duplicate::tests_stale::stale_candidate_recomputed_to_different_digest_is_unique ... ok
-test engine::tests_cancel_report::report_write_failure_stops_processing ... ok
 test engine::tests_cancel_report::setup_error_with_failing_sink_counts_two_run_errors ... ok
+test engine::tests_dry_run::dry_run_missing_destination_creates_nothing ... ok
+test engine::tests_cancel_report::report_write_failure_stops_processing ... ok
 test burst::tests::dhash_and_hamming ... ok
 test engine::tests_cancel_report::cancelled_before_start ... ok
-test engine::tests_dry_run::dry_run_missing_destination_creates_nothing ... ok
-test engine::tests_burst_enhanced::explicit_burst_groups_and_keeps_best_quality_with_persisted_features ... ok
+test engine::tests_events::dry_run_emits_phase_and_progress_events ... ok
+test burst::tests::orientation_and_features ... ok
 test engine::tests_cancel_report::cancel_after_first_item_stops_before_next ... ok
 test engine::tests_dry_run::dry_run_worked_scenario_matches_decisions_without_writes ... ok
-test burst::tests::orientation_and_features ... ok
-test engine::tests_media_edges::provider_failure_and_invalid_media ... ok
+test engine::tests_burst_enhanced::explicit_burst_groups_and_keeps_best_quality_with_persisted_features ... ok
 test engine::tests_media_edges::render_too_long_is_item_error ... ok
+test engine::tests_media_edges::provider_failure_and_invalid_media ... ok
 test engine::tests_burst_enhanced::mtime_fallback_visual_matches_are_similar_not_burst ... ok
+test burst::tests::quality_metrics ... ok
 test engine::tests_media_edges::source_mutated_during_metadata_is_detected ... ok
 test engine::tests_run_errors::dry_run_corrupt_index_fails_or_rebuilds_in_memory ... ok
-test engine::tests_setup::resolve_actual_path_cases ... ok
 test engine::tests_setup::open_report_file_cases ... ok
-test engine::tests_index_update::index_update_failure_after_publication_preserves_media_and_recovers ... ok
-test engine::tests_media_edges::missing_date_policy_skip_then_mtime_utc ... ok
+test engine::tests_setup::resolve_actual_path_cases ... ok
 test engine::tests_media_edges::unsafe_parent_symlink_fails_in_real_and_dry_run ... ok
-test burst::tests::quality_metrics ... ok
-test index::tests_dry_run::dry_run_missing_state_uses_memory_without_creating ... ok
 test engine::tests_run_errors::destination_inventory_incomplete_aborts ... ok
 test engine::tests_setup::validate_setup_and_unavailable_provider ... ok
-test engine::tests_burst_enhanced::duplicates_take_precedence_and_skip_bursts_false_imports_all ... ok
-test engine::tests_setup::resolve_roots_errors_and_symlink ... ok
-test engine::tests_setup::validate_log_path_cases ... ok
+test index::tests_dry_run::dry_run_missing_state_uses_memory_without_creating ... ok
 test index::tests_dry_run::dry_run_corrupt_db_handling ... ok
+test engine::tests_setup::validate_log_path_cases ... ok
+test engine::tests_setup::resolve_roots_errors_and_symlink ... ok
+test engine::tests_index_update::index_update_failure_after_publication_preserves_media_and_recovers ... ok
+test engine::tests_media_edges::missing_date_policy_skip_then_mtime_utc ... ok
 test engine::tests_run_errors::corrupt_index_fails_and_rebuild_recovers ... ok
 test engine::tests_run_errors::source_traversal_error_continues_with_reachable_files ... ok
-test index::tests_features::features_roundtrip ... ok
-test index::tests_lock::lock_is_exclusive_and_released ... ok
 test engine::tests_burst_enhanced::inferred_burst_requires_camera_window_similarity_and_leader_clustering ... ok
-test index::tests_lock::lock_rejects_unsafe_state ... ok
-test index::tests_features::update_features_changes_values ... ok
-test index::tests_features::clearing_paths_reset_features ... ok
-test index::tests_open::in_memory_index_starts_empty ... ok
-test index::tests_dry_run::dry_run_snapshot_preserves_v2_features ... ok
-test index::tests_dry_run::dry_run_snapshot_skips_invalid_id_rows ... ok
+test engine::tests_burst_enhanced::duplicates_take_precedence_and_skip_bursts_false_imports_all ... ok
+test index::tests_lock::lock_is_exclusive_and_released ... ok
 test index::tests_dry_run::dry_run_unsupported_schema_and_unsafe_state ... ok
+test index::tests_lock::lock_rejects_unsafe_state ... ok
+test index::tests_features::clearing_paths_reset_features ... ok
+test index::tests_features::update_features_changes_values ... ok
+test index::tests_open::in_memory_index_starts_empty ... ok
 test index::tests_dry_run::dry_run_pending_journal_falls_back_to_memory ... ok
-test index::tests_queries::corrupt_row_data_is_corrupt ... ok
+test index::tests_features::features_roundtrip ... ok
 test index::tests_queries::batch_cache_and_empty ... ok
+test index::tests_queries::corrupt_row_data_is_corrupt ... ok
 test index::tests_queries::lookups_and_digest_cache ... ok
 test index::tests_queries::query_plans_use_composite_index ... ok
-test index::tests_dry_run::dry_run_valid_cache_snapshots_read_only ... ok
-test index::tests_open::corrupt_db_without_rebuild_fails_and_with_rebuild_backs_up ... ok
 test index::tests_queries::row_upsert_invalidate_and_counts ... ok
-test index::tests_open::zero_byte_index_is_initialized ... ok
 test index::tests_reconcile::clear_first_discards_rows_and_digests ... ok
 test index::tests_reconcile::reconcile_inserts_reuses_invalidates_removes ... ok
+test index::tests_dry_run::dry_run_valid_cache_snapshots_read_only ... ok
+test index::tests_dry_run::dry_run_snapshot_skips_invalid_id_rows ... ok
+test index::tests_dry_run::dry_run_snapshot_preserves_v2_features ... ok
+test index::tests_robustness::failed_reconcile_rolls_back_previous_state ... ok
 test index::tests_state::error_codes_and_map_sqlite ... ok
 test index::tests_state::paths_and_blob_roundtrip ... ok
-test metadata::tests_classify::classify_extension_allowlisted_and_unknown ... ok
+test index::tests_open::schema_mismatch_is_corrupt ... ok
+test index::tests_open::persistent_fresh_creates_schema_and_reopens ... ok
 test metadata::tests_classify::classify_path_cases ... ok
+test metadata::tests_classify::classify_extension_allowlisted_and_unknown ... ok
+test index::tests_open::unsupported_schema_never_recovered ... ok
 test metadata::tests_classify::lowercase_extension_cases ... ok
-test metadata::tests_classify::provenance_str_and_display ... ok
 test metadata::tests_dates::is_placeholder_date_cases ... ok
+test index::tests_open::corrupt_db_without_rebuild_fails_and_with_rebuild_backs_up ... ok
+test metadata::tests_classify::provenance_str_and_display ... ok
 test metadata::tests_dates::parse_date_time_invalid_cases ... ok
 test metadata::tests_dates::parse_date_time_valid_cases ... ok
-test index::tests_robustness::failed_reconcile_rolls_back_previous_state ... ok
 test metadata::tests_dates::parse_offset_cases ... ok
+test index::tests_state::ensure_state_dir_cases ... ok
 test metadata::tests_dates::parse_valid_date_cases ... ok
 test metadata::tests_json::explicit_burst_id_priority_trim_and_empty ... ok
-test metadata::tests_json::parse_errors_are_malformed_output ... ok
-test index::tests_open::unsupported_schema_never_recovered ... ok
-test metadata::tests_json::parses_all_known_keys_ignores_unknown_and_non_string ... ok
 test metadata::tests_json::validate_media_format_accepts_correct_pairs ... ok
+test metadata::tests_json::parses_all_known_keys_ignores_unknown_and_non_string ... ok
+test metadata::tests_json::parse_errors_are_malformed_output ... ok
 test metadata::tests_json::validate_media_format_failures ... ok
-test index::tests_open::persistent_fresh_creates_schema_and_reopens ... ok
-test index::tests_open::schema_mismatch_is_corrupt ... ok
-test index::tests_state::ensure_state_dir_cases ... ok
-test index::tests_state::validate_state_dir_cases ... ok
-test metadata::tests_provider::read_raw_missing_binary_is_spawn_error ... ok
-test metadata::tests_select::photo_missing_date_policy ... ok
+test index::tests_open::zero_byte_index_is_initialized ... ok
 test metadata::tests_select::mtime_policy_uses_local_wall_time ... ok
-test metadata::tests_select::video_precedence_and_fallbacks ... ok
+test metadata::tests_select::photo_missing_date_policy ... ok
 test metadata::tests_select::photo_precedence_and_fallbacks ... ok
+test metadata::tests_provider::read_raw_missing_binary_is_spawn_error ... ok
+test metadata::tests_select::video_precedence_and_fallbacks ... ok
 test report::tests_items::allowed_by_matrix_across_levels ... ok
 test report::tests_items::escape_path_handles_bytes_and_unicode ... ok
 test report::tests_items::escape_text_preserves_and_escapes ... ok
@@ -169,70 +186,76 @@ test report::tests_items::format_line_for_each_status ... ok
 test report::tests_summary::format_diagnostics_exact ... ok
 test report::tests_summary::format_summary_exact ... ok
 test report::tests_summary::record_item_and_run_error_counters ... ok
-test report::tests_summary::status_names_and_exit_codes ... ok
+test report::tests_summary::run_phase_names_and_display ... ok
 test report::tests_summary::report_header_modes_and_footer ... ok
+test report::tests_summary::status_names_and_exit_codes ... ok
 test scan::tests_destination::scan_destination_empty ... ok
 test scan::tests_destination::scan_destination_missing_root_is_error ... ok
-test scan::tests_source::scan_source_empty_root ... ok
-test index::tests_open::migrates_v1_database_to_v2_preserving_rows ... ok
-test scan::tests_destination::scan_destination_unreadable_dir_is_error ... ok
-test scan::tests_destination::scan_destination_indexes_media_and_excludes_reserved_and_links ... ok
-test scan::tests_source::signature_and_mtime_conversion ... ok
-test scan::tests_source::scan_source_sorts_and_classifies ... ok
-test scan::tests_source::scan_source_reports_unreadable_directory_and_continues ... ok
-test scan::tests_source::signature_rejects_non_files ... ok
 test index::tests_reconcile::refresh_destination_honors_rebuild_pending ... ok
+test index::tests_open::migrates_v1_database_to_v2_preserving_rows ... ok
+test index::tests_state::validate_state_dir_cases ... ok
+test scan::tests_destination::scan_destination_unreadable_dir_is_error ... ok
+test scan::tests_source::scan_source_empty_root ... ok
+test scan::tests_source::signature_and_mtime_conversion ... ok
 test template::tests_render::custom_combined_patterns_render ... ok
 test template::tests_render::default_patterns_render_with_lowercased_ext ... ok
+test scan::tests_destination::scan_destination_indexes_media_and_excludes_reserved_and_links ... ok
 test template::tests_render::empty_folder_root_yields_filename ... ok
-test template::tests_render::leap_day_renders ... ok
+test scan::tests_source::signature_rejects_non_files ... ok
 test template::tests_render::month_abbreviations ... ok
-test template::tests_render::reserved_paths ... ok
+test template::tests_render::leap_day_renders ... ok
+test scan::tests_source::scan_source_reports_unreadable_directory_and_continues ... ok
 test template::tests_render::too_long_paths_rejected ... ok
 test template::tests_validate::filename_errors ... ok
 test template::tests_validate::folder_errors ... ok
 test template::tests_validate::new_accepts_empty_folder_and_minimal_filename ... ok
+test template::tests_render::reserved_paths ... ok
 test template::tests_validate::new_accepts_spaces_and_unicode ... ok
-test template::tests_validate::reserved_state_path ... ok
 test template::tests_validate::new_accepts_valid_patterns ... ok
+test template::tests_validate::reserved_state_path ... ok
 test tests::version_matches_package ... ok
 test transfer::tests_names::collision_suffixes ... ok
 test transfer::tests_names::relative_target_validation ... ok
-test metadata::tests_provider::read_raw_malformed_json ... ok
 test transfer::tests_names::case_sensitivity_probe ... ok
+test scan::tests_source::scan_source_sorts_and_classifies ... ok
 test transfer::tests_names::prepare_and_validate_parents ... ok
-test transfer::tests_pipeline::missing_source_is_io_error ... ok
-test transfer::tests_primitives::copy_writer_handles_short_reads_interrupt_and_short_writes ... ok
 test transfer::tests_pipeline::changed_source_before_copy_fails ... ok
-test transfer::tests_pipeline::existing_target_not_overwritten_and_stage_cleaned ... ok
 test transfer::tests_names::reservations_choose_smallest_free_and_respect_case ... ok
-test transfer::tests_primitives::sync_dir_ok_and_missing ... ok
+test transfer::tests_primitives::copy_writer_handles_short_reads_interrupt_and_short_writes ... ok
+test transfer::tests_pipeline::missing_source_is_io_error ... ok
 test transfer::tests_pipeline::preflight_digest_mismatch_fails_and_cleans_stage ... ok
+test transfer::tests_primitives::sync_dir_ok_and_missing ... ok
+test transfer::tests_primitives::publish_no_clobber_no_replace ... ok
+test transfer::tests_pipeline::copy_publishes_verified_file_preserves_mtime_and_cleans_stage ... ok
+test transfer::tests_pipeline::existing_target_not_overwritten_and_stage_cleaned ... ok
 test transfer::tests_primitives::verify_staged_file_ok_mismatch_and_missing ... ok
 test engine::tests_workflow::worked_scenario_real_run_and_idempotent_rerun ... ok
-test transfer::tests_pipeline::copy_publishes_verified_file_preserves_mtime_and_cleans_stage ... ok
-test transfer::tests_primitives::publish_no_clobber_no_replace ... ok
+test metadata::tests_provider::read_raw_malformed_json ... ok
 test metadata::tests_provider::read_raw_failure_messages ... ok
-test metadata::tests_provider::read_raw_success_and_args ... ok
 test burst::tests::extraction_previews_and_fallbacks ... ok
+test metadata::tests_provider::read_raw_success_and_args ... ok
 test metadata::tests_provider::check_available_variants ... ok
 test index::tests_robustness::busy_database_maps_to_busy ... ok
 
-test result: ok. 195 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.34s
+test result: ok. 197 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.98s
 
 Filename                         Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-pixmov-cli/src/main.rs              1274                64    94.98%          41                 5    87.80%        1073                40    96.27%           0                 0         -
+pixmov-cli/src/json.rs               478                40    91.63%          20                 2    90.00%         337                14    95.85%           0                 0         -
+pixmov-cli/src/main.rs              1517               108    92.88%          49                 6    87.76%        1278                63    95.07%           0                 0         -
+pixmov-cli/src/tui/model.rs          672                37    94.49%          47                 2    95.74%         630                36    94.29%           0                 0         -
+pixmov-cli/src/tui/render.rs         797                61    92.35%          37                 0   100.00%         697                50    92.83%           0                 0         -
+pixmov-cli/src/tui/run.rs            425               176    58.59%          37                22    40.54%         369               166    55.01%           0                 0         -
 pixmov-core/src/burst.rs             398                 9    97.74%          34                 0   100.00%         268                 9    96.64%           0                 0         -
 pixmov-core/src/config.rs            908                 1    99.89%          65                 0   100.00%         752                 1    99.87%           0                 0         -
 pixmov-core/src/duplicate.rs         874                84    90.39%          31                 5    83.87%         619                45    92.73%           0                 0         -
-pixmov-core/src/engine.rs           3138               431    86.27%         140                18    87.14%        2700               490    81.85%           0                 0         -
+pixmov-core/src/engine.rs           3306               456    86.21%         157                19    87.90%        2850               520    81.75%           0                 0         -
 pixmov-core/src/index.rs            2026               168    91.71%         121                 4    96.69%        1709                38    97.78%           0                 0         -
 pixmov-core/src/lib.rs                11                 0   100.00%           2                 0   100.00%           7                 0   100.00%           0                 0         -
 pixmov-core/src/metadata.rs         1039                40    96.15%          79                 5    93.67%         888                34    96.17%           0                 0         -
-pixmov-core/src/report.rs            439                 0   100.00%          29                 0   100.00%         489                 0   100.00%           0                 0         -
+pixmov-core/src/report.rs            466                 0   100.00%          32                 0   100.00%         514                 0   100.00%           0                 0         -
 pixmov-core/src/scan.rs              312                 8    97.44%          23                 2    91.30%         253                 5    98.02%           0                 0         -
 pixmov-core/src/template.rs          450                 7    98.44%          33                 0   100.00%         294                 7    97.62%           0                 0         -
 pixmov-core/src/transfer.rs          683                34    95.02%          41                 2    95.12%         529                25    95.27%           0                 0         -
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-TOTAL                              11552               846    92.68%         639                41    93.58%        9581               694    92.76%           0                 0         -
+TOTAL                              14362              1229    91.44%         808                69    91.46%       11994              1013    91.55%           0                 0         -

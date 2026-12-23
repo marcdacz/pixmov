@@ -1,0 +1,1016 @@
+//! TUI state and event reducer (part 1: state, events, activity log).
+//!
+//! This module is terminal-agnostic: it owns the run state and folds
+//! [`TuiEvent`]s into it. Rendering and key handling are layered on top.
+
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local};
+use pixmov_core::report::{
+    escape_path, escape_text, IndexDiagnostics, ItemRecord, ItemStatus, RunCounters,
+    RunErrorRecord, RunPhase, RunStatus, RunSummary,
+};
+
+/// Maximum number of activity entries retained before the oldest is dropped.
+pub const ACTIVITY_CAPACITY: usize = 2000;
+
+/// Number of one-second throughput buckets retained.
+pub const THROUGHPUT_BUCKETS: usize = 60;
+
+/// The category an activity entry belongs to, for filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityCategory {
+    /// A file was copied or planned for copy.
+    Copied,
+    /// A file was skipped as a content duplicate.
+    Duplicate,
+    /// A file was skipped by the burst filter.
+    Burst,
+    /// A file was skipped as a similar duplicate.
+    Similar,
+    /// A file was skipped (unsupported, missing date, special).
+    Skipped,
+    /// A file failed or a run-level error occurred.
+    Error,
+}
+
+/// The activity-log filter selected by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityFilter {
+    /// Show every category.
+    All,
+    /// Show only copied/planned items.
+    Copied,
+    /// Show only duplicate skips.
+    Duplicates,
+    /// Show only burst skips.
+    Bursts,
+    /// Show only similar skips.
+    Similars,
+    /// Show only generic skips.
+    Skipped,
+    /// Show only errors.
+    Errors,
+}
+
+impl ActivityFilter {
+    /// The next filter in the cycle
+    /// All -> Copied -> Duplicates -> Bursts -> Similars -> Skipped -> Errors -> All.
+    pub fn next(self) -> Self {
+        match self {
+            ActivityFilter::All => ActivityFilter::Copied,
+            ActivityFilter::Copied => ActivityFilter::Duplicates,
+            ActivityFilter::Duplicates => ActivityFilter::Bursts,
+            ActivityFilter::Bursts => ActivityFilter::Similars,
+            ActivityFilter::Similars => ActivityFilter::Skipped,
+            ActivityFilter::Skipped => ActivityFilter::Errors,
+            ActivityFilter::Errors => ActivityFilter::All,
+        }
+    }
+
+    /// The short label shown for this filter.
+    pub fn label(self) -> &'static str {
+        match self {
+            ActivityFilter::All => "ALL",
+            ActivityFilter::Copied => "COPIED",
+            ActivityFilter::Duplicates => "DUPLICATES",
+            ActivityFilter::Bursts => "BURSTS",
+            ActivityFilter::Similars => "SIMILARS",
+            ActivityFilter::Skipped => "SKIPPED",
+            ActivityFilter::Errors => "ERRORS",
+        }
+    }
+
+    /// Whether an entry of `category` is visible under this filter.
+    pub fn matches(self, category: ActivityCategory) -> bool {
+        match self {
+            ActivityFilter::All => true,
+            ActivityFilter::Copied => category == ActivityCategory::Copied,
+            ActivityFilter::Duplicates => category == ActivityCategory::Duplicate,
+            ActivityFilter::Bursts => category == ActivityCategory::Burst,
+            ActivityFilter::Similars => category == ActivityCategory::Similar,
+            ActivityFilter::Skipped => category == ActivityCategory::Skipped,
+            ActivityFilter::Errors => category == ActivityCategory::Error,
+        }
+    }
+}
+
+/// One line of the scrolling activity log.
+#[derive(Debug, Clone)]
+pub struct ActivityEntry {
+    /// Local wall-clock time the event was folded in.
+    pub at: DateTime<Local>,
+    /// Short outcome label (e.g. "COPY", "DUPLICATE", "ERROR").
+    pub label: &'static str,
+    /// Filter category of the entry.
+    pub category: ActivityCategory,
+    /// Escaped source path (or escaped error code for run errors).
+    pub path: String,
+    /// Escaped detail text (target, kept file, or message).
+    pub info: String,
+    /// Size of the source file in bytes (0 for run errors).
+    pub size_bytes: u64,
+}
+
+/// The high-level status of a TUI-observed run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiStatus {
+    /// The run is executing.
+    Running,
+    /// Cancellation was requested; the run is winding down.
+    Cancelling,
+    /// The run completed without errors.
+    Completed,
+    /// The run completed but recorded errors.
+    PartialError,
+    /// The run was interrupted before completion.
+    Interrupted,
+}
+
+/// Immutable configuration the TUI was started with.
+#[derive(Debug, Clone)]
+pub struct TuiConfig {
+    /// pixmov version string.
+    pub version: String,
+    /// Source root of the run.
+    pub source: PathBuf,
+    /// Destination root of the run.
+    pub destination: PathBuf,
+    /// Whether the run is a dry run.
+    pub dry_run: bool,
+}
+
+/// An event folded into the TUI state by the event pump.
+#[derive(Debug, Clone)]
+pub enum TuiEvent {
+    /// The run entered a new phase.
+    Phase(RunPhase),
+    /// The source scan finished with these entry counts.
+    SourceScanned {
+        /// Total entries discovered.
+        total_entries: usize,
+        /// Photo entries discovered.
+        photo_entries: usize,
+    },
+    /// Planning progress: `done` of `total` items planned.
+    PlanningProgress {
+        /// Items planned so far.
+        done: usize,
+        /// Total items to plan.
+        total: usize,
+    },
+    /// One item outcome record.
+    Item(ItemRecord),
+    /// One run-level error record.
+    RunError(RunErrorRecord),
+    /// `n` events were dropped because the channel was full.
+    Dropped(u64),
+}
+
+/// A key press interpreted by the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiKey {
+    /// Scroll up one row.
+    Up,
+    /// Scroll down one row.
+    Down,
+    /// Scroll up one page.
+    PageUp,
+    /// Scroll down one page.
+    PageDown,
+    /// Scroll to the top of the log.
+    Home,
+    /// Scroll to the tail of the log.
+    End,
+    /// Cycle the activity filter.
+    Filter,
+    /// Toggle errors-only mode.
+    ToggleErrors,
+    /// Toggle follow (freeze) mode.
+    ToggleFreeze,
+    /// Toggle the details pane.
+    ToggleDetail,
+    /// Toggle the help overlay.
+    Help,
+    /// Quit the TUI, or cancel a running run.
+    Quit,
+    /// Cancel the run, or quit once finished.
+    Cancel,
+    /// Dismiss the current overlay.
+    Escape,
+}
+
+/// The result of folding a [`TuiKey`] into the application state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyOutcome {
+    /// Whether the TUI should exit.
+    pub exit: bool,
+    /// Whether a cancellation was requested.
+    pub cancel: bool,
+}
+
+/// The full TUI application state for one run.
+pub struct TuiApp {
+    /// Configuration the TUI was started with.
+    pub config: TuiConfig,
+    /// Current run phase.
+    pub phase: RunPhase,
+    /// Current high-level status.
+    pub status: TuiStatus,
+    /// Total source entries, once the scan reports them.
+    pub total_entries: Option<usize>,
+    /// Photo entries, once the scan reports them.
+    pub photo_entries: Option<usize>,
+    /// Items planned so far.
+    pub planning_done: usize,
+    /// Total items to plan.
+    pub planning_total: usize,
+    /// Aggregate item counters so far.
+    pub counters: RunCounters,
+    /// Payload bytes skipped as duplicates, bursts, or similars.
+    pub skipped_bytes: u64,
+    /// Destination index diagnostics so far.
+    pub diagnostics: IndexDiagnostics,
+    /// Scrolling activity log, oldest first.
+    pub activity: VecDeque<ActivityEntry>,
+    /// Number of events dropped by a full channel.
+    pub dropped_events: u64,
+    /// Active activity-log filter.
+    pub filter: ActivityFilter,
+    /// Errors-only override (ignores `filter` while set).
+    pub errors_only: bool,
+    /// Whether the details pane is expanded.
+    pub show_details: bool,
+    /// Whether the help overlay is shown.
+    pub show_help: bool,
+    /// Whether the viewport follows the log tail.
+    pub follow: bool,
+    /// First visible activity row index.
+    pub scroll_top: usize,
+    /// Number of activity rows visible in the viewport.
+    pub viewport_rows: usize,
+    /// Monotonic instant the run started.
+    pub started_at: Instant,
+    /// Wall-clock time the run started.
+    pub started_wall: DateTime<Local>,
+    /// Latest monotonic instant folded into the state.
+    pub last_now: Instant,
+    /// Monotonic instant the current phase began.
+    pub phase_started: Instant,
+    /// Final summary, once the run reports one.
+    pub final_summary: Option<RunSummary>,
+    /// Start of the throughput bucket currently being filled.
+    pub bucket_start: Instant,
+    /// Files seen in the current throughput bucket.
+    pub current_files: u64,
+    /// Payload bytes seen in the current throughput bucket.
+    pub current_bytes: u64,
+    /// Completed per-second throughput buckets, oldest first.
+    pub buckets: VecDeque<(u64, u64)>,
+}
+
+impl TuiApp {
+    /// Create a fresh application state for `config`.
+    pub fn new(config: TuiConfig) -> Self {
+        let now = Instant::now();
+        Self {
+            config,
+            phase: RunPhase::Setup,
+            status: TuiStatus::Running,
+            total_entries: None,
+            photo_entries: None,
+            planning_done: 0,
+            planning_total: 0,
+            counters: RunCounters::default(),
+            skipped_bytes: 0,
+            diagnostics: IndexDiagnostics::default(),
+            activity: VecDeque::new(),
+            dropped_events: 0,
+            filter: ActivityFilter::All,
+            errors_only: false,
+            show_details: false,
+            show_help: false,
+            follow: true,
+            scroll_top: 0,
+            viewport_rows: 10,
+            started_at: now,
+            started_wall: Local::now(),
+            last_now: now,
+            phase_started: now,
+            final_summary: None,
+            bucket_start: now,
+            current_files: 0,
+            current_bytes: 0,
+            buckets: VecDeque::new(),
+        }
+    }
+
+    /// Seconds elapsed between run start and the latest folded instant,
+    /// clamped to at least 1e-6 so rates never divide by zero.
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.last_now
+            .duration_since(self.started_at)
+            .as_secs_f64()
+            .max(1e-6)
+    }
+
+    /// The short status label shown in the status bar.
+    pub fn status_label(&self) -> &'static str {
+        match self.status {
+            TuiStatus::Running => "RUNNING",
+            TuiStatus::Cancelling => "CANCELLING",
+            TuiStatus::Completed => "COMPLETED",
+            TuiStatus::PartialError => "PARTIAL ERROR",
+            TuiStatus::Interrupted => "INTERRUPTED",
+        }
+    }
+
+    /// Mark the run as cancelling, if it is still running.
+    pub fn mark_cancelling(&mut self) {
+        if self.status == TuiStatus::Running {
+            self.status = TuiStatus::Cancelling;
+        }
+    }
+
+    /// Whether the run has reached a terminal state.
+    pub fn finished(&self) -> bool {
+        matches!(
+            self.status,
+            TuiStatus::Completed | TuiStatus::PartialError | TuiStatus::Interrupted
+        ) || self.final_summary.is_some()
+    }
+
+    /// Set the activity viewport height, at least one row.
+    pub fn set_viewport_rows(&mut self, rows: usize) {
+        self.viewport_rows = rows.max(1);
+    }
+
+    /// Fold `event` in at the current instant.
+    pub fn apply_event(&mut self, event: TuiEvent) {
+        self.apply_event_at(event, Instant::now());
+    }
+
+    /// Fold `event` in at monotonic instant `now`.
+    pub fn apply_event_at(&mut self, event: TuiEvent, now: Instant) {
+        self.advance_throughput(now);
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        match event {
+            TuiEvent::Phase(phase) => {
+                self.phase = phase;
+                self.phase_started = now;
+            }
+            TuiEvent::SourceScanned {
+                total_entries,
+                photo_entries,
+            } => {
+                self.total_entries = Some(total_entries);
+                self.photo_entries = Some(photo_entries);
+            }
+            TuiEvent::PlanningProgress { done, total } => {
+                self.planning_done = done;
+                self.planning_total = total;
+            }
+            TuiEvent::Item(record) => {
+                self.counters.record_item(&record.status, record.size_bytes);
+                let (label, category, info) = match &record.status {
+                    ItemStatus::Transferred { target, provenance } => (
+                        "COPY",
+                        ActivityCategory::Copied,
+                        format!("-> {} [{}]", escape_path(target), provenance),
+                    ),
+                    ItemStatus::WouldTransfer { target, provenance } => (
+                        "PLAN",
+                        ActivityCategory::Copied,
+                        format!("-> {} [{}]", escape_path(target), provenance),
+                    ),
+                    ItemStatus::Duplicate { existing } => (
+                        "DUPLICATE",
+                        ActivityCategory::Duplicate,
+                        format!("-> {}", escape_path(existing)),
+                    ),
+                    ItemStatus::Burst { kept } => (
+                        "BURST",
+                        ActivityCategory::Burst,
+                        format!("-> {} [burst]", escape_path(kept)),
+                    ),
+                    ItemStatus::Similar { kept } => (
+                        "SIMILAR",
+                        ActivityCategory::Similar,
+                        format!("-> {} [similar]", escape_path(kept)),
+                    ),
+                    ItemStatus::Unsupported => (
+                        "UNSUPPORTED",
+                        ActivityCategory::Skipped,
+                        "[unsupported]".to_string(),
+                    ),
+                    ItemStatus::MissingDate => (
+                        "MISSING-DATE",
+                        ActivityCategory::Skipped,
+                        "[missing-date]".to_string(),
+                    ),
+                    ItemStatus::Special => (
+                        "SPECIAL",
+                        ActivityCategory::Skipped,
+                        "[special]".to_string(),
+                    ),
+                    ItemStatus::Failed { code, message } => (
+                        "ERROR",
+                        ActivityCategory::Error,
+                        format!("[{}] {}", escape_text(code), escape_text(message)),
+                    ),
+                };
+                self.activity.push_back(ActivityEntry {
+                    at: Local::now(),
+                    label,
+                    category,
+                    path: escape_path(&record.source),
+                    info,
+                    size_bytes: record.size_bytes,
+                });
+                if self.activity.len() > ACTIVITY_CAPACITY {
+                    self.activity.pop_front();
+                    if !self.follow && self.scroll_top > 0 {
+                        self.scroll_top -= 1;
+                    }
+                }
+                self.current_files += 1;
+                if matches!(
+                    category,
+                    ActivityCategory::Duplicate
+                        | ActivityCategory::Burst
+                        | ActivityCategory::Similar
+                ) {
+                    self.skipped_bytes += record.size_bytes;
+                }
+                if category == ActivityCategory::Copied {
+                    self.current_bytes += record.size_bytes;
+                }
+            }
+            TuiEvent::RunError(record) => {
+                self.counters.record_run_error();
+                self.activity.push_back(ActivityEntry {
+                    at: Local::now(),
+                    label: "RUN ERROR",
+                    category: ActivityCategory::Error,
+                    path: escape_text(&record.code),
+                    info: escape_text(&record.message),
+                    size_bytes: 0,
+                });
+                if self.activity.len() > ACTIVITY_CAPACITY {
+                    self.activity.pop_front();
+                    if !self.follow && self.scroll_top > 0 {
+                        self.scroll_top -= 1;
+                    }
+                }
+            }
+            TuiEvent::Dropped(count) => {
+                self.dropped_events += count;
+            }
+        }
+        if self.follow {
+            self.scroll_top = self.max_scroll_top();
+        }
+    }
+
+    /// Record the final summary of a finished run.
+    pub fn finish(&mut self, summary: &RunSummary) {
+        self.final_summary = Some(summary.clone());
+        self.counters = summary.counters.clone();
+        self.diagnostics = summary.diagnostics.clone();
+        self.status = match summary.status {
+            RunStatus::Completed => TuiStatus::Completed,
+            RunStatus::PartialError => TuiStatus::PartialError,
+            RunStatus::Interrupted => TuiStatus::Interrupted,
+        };
+        self.phase = RunPhase::Finishing;
+        let total = summary.timings.total;
+        let last_now = if total.is_zero() {
+            self.last_now
+        } else {
+            self.started_at + total
+        };
+        self.last_now = last_now;
+    }
+
+    /// Advance the throughput buckets, closing whole seconds up to `now`.
+    fn advance_throughput(&mut self, now: Instant) {
+        while now.duration_since(self.bucket_start) >= Duration::from_secs(1) {
+            self.buckets
+                .push_back((self.current_files, self.current_bytes));
+            if self.buckets.len() > THROUGHPUT_BUCKETS {
+                self.buckets.pop_front();
+            }
+            self.current_files = 0;
+            self.current_bytes = 0;
+            self.bucket_start += Duration::from_secs(1);
+        }
+    }
+
+    /// The activity entries passing the current filter, oldest first.
+    pub fn visible_activity(&self) -> Vec<&ActivityEntry> {
+        self.activity
+            .iter()
+            .filter(|entry| {
+                if self.errors_only {
+                    entry.category == ActivityCategory::Error
+                } else {
+                    self.filter.matches(entry.category)
+                }
+            })
+            .collect()
+    }
+
+    /// Number of activity entries passing the current filter.
+    pub fn filtered_len(&self) -> usize {
+        self.visible_activity().len()
+    }
+
+    /// The largest valid `scroll_top` for the current filter and viewport.
+    pub fn max_scroll_top(&self) -> usize {
+        self.filtered_len().saturating_sub(self.viewport_rows)
+    }
+
+    /// Advance time-dependent state to `now`: close throughput buckets,
+    /// update `last_now`, and snap to the log tail while following.
+    pub fn tick(&mut self, now: Instant) {
+        self.advance_throughput(now);
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        if self.follow {
+            self.scroll_top = self.max_scroll_top();
+        }
+    }
+
+    /// Files per second in the last completed throughput bucket.
+    pub fn current_files_per_sec(&self) -> f64 {
+        self.buckets.back().map_or(0.0, |&(files, _)| files as f64)
+    }
+
+    /// Payload bytes per second in the last completed throughput bucket.
+    pub fn current_bytes_per_sec(&self) -> f64 {
+        self.buckets.back().map_or(0.0, |&(_, bytes)| bytes as f64)
+    }
+
+    /// Average files per second since the run started.
+    pub fn average_files_per_sec(&self) -> f64 {
+        self.counters.scanned as f64 / self.elapsed_seconds()
+    }
+
+    /// Average payload bytes per second since the run started.
+    pub fn average_bytes_per_sec(&self) -> f64 {
+        (self.counters.bytes_transferred + self.counters.bytes_planned) as f64
+            / self.elapsed_seconds()
+    }
+
+    /// Per-second file counts for the chart: 60 entries, left-padded with
+    /// zeros, ending with the most recent bucket values.
+    pub fn chart_values(&self) -> Vec<u64> {
+        let mut values = vec![0u64; THROUGHPUT_BUCKETS.saturating_sub(self.buckets.len())];
+        values.extend(self.buckets.iter().map(|&(files, _)| files));
+        values
+    }
+
+    /// Current phase progress as `(done, total)`, when meaningful.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        match self.phase {
+            RunPhase::Planning if self.planning_total > 0 => {
+                Some((self.planning_done as u64, self.planning_total as u64))
+            }
+            RunPhase::Processing => match self.total_entries {
+                Some(total) if total > 0 => {
+                    Some((self.counters.scanned.min(total as u64), total as u64))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Current phase progress as a percentage clamped to `0.0..=100.0`.
+    pub fn progress_percent(&self) -> Option<f64> {
+        self.progress().map(|(done, total)| {
+            if total == 0 {
+                0.0
+            } else {
+                ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            }
+        })
+    }
+
+    /// Estimated seconds until the current phase completes, if determinable.
+    pub fn eta_seconds(&self) -> Option<f64> {
+        let (done, total) = self.progress()?;
+        if done == 0 {
+            return None;
+        }
+        let phase_elapsed = self
+            .last_now
+            .duration_since(self.phase_started)
+            .as_secs_f64();
+        if phase_elapsed <= 0.0 {
+            return None;
+        }
+        if done >= total {
+            Some(0.0)
+        } else {
+            Some((total - done) as f64 / (done as f64 / phase_elapsed))
+        }
+    }
+
+    /// Item failures plus run-level errors.
+    pub fn total_errors(&self) -> u64 {
+        self.counters.failed + self.counters.run_errors
+    }
+
+    /// Items skipped for any reason: duplicates, bursts, similars,
+    /// unsupported, missing dates, or special.
+    pub fn total_skipped(&self) -> u64 {
+        self.counters.duplicates
+            + self.counters.bursts
+            + self.counters.similars
+            + self.counters.unsupported
+            + self.counters.missing_date
+            + self.counters.special
+    }
+
+    /// Number of activity entries passing the current filter.
+    pub fn visible_len(&self) -> usize {
+        self.visible_activity().len()
+    }
+
+    /// Scroll the viewport up by `lines`, unfreezing from the tail first.
+    pub fn scroll_up(&mut self, lines: usize) {
+        if self.follow {
+            self.scroll_top = self.max_scroll_top();
+            self.follow = false;
+        }
+        self.scroll_top = self.scroll_top.saturating_sub(lines);
+    }
+
+    /// Scroll the viewport down by `lines`, re-enabling follow at the tail.
+    pub fn scroll_down(&mut self, lines: usize) {
+        if self.follow {
+            return;
+        }
+        self.scroll_top = (self.scroll_top + lines).min(self.max_scroll_top());
+        if self.scroll_top == self.max_scroll_top() {
+            self.follow = true;
+        }
+    }
+
+    /// Scroll to the top of the activity log and unfollow.
+    pub fn scroll_home(&mut self) {
+        self.follow = false;
+        self.scroll_top = 0;
+    }
+
+    /// Scroll to the tail of the activity log and follow it.
+    pub fn scroll_end(&mut self) {
+        self.follow = true;
+        self.scroll_top = self.max_scroll_top();
+    }
+
+    /// Toggle follow mode, always snapping to the tail.
+    pub fn toggle_freeze(&mut self) {
+        if self.follow {
+            self.follow = false;
+            self.scroll_top = self.max_scroll_top();
+        } else {
+            self.follow = true;
+            self.scroll_top = self.max_scroll_top();
+        }
+    }
+
+    /// Cycle to the next activity filter and snap to the tail.
+    pub fn toggle_filter(&mut self) {
+        self.filter = self.filter.next();
+        self.follow = true;
+        self.scroll_top = self.max_scroll_top();
+    }
+
+    /// Toggle the errors-only override and snap to the tail.
+    pub fn toggle_errors_only(&mut self) {
+        self.errors_only = !self.errors_only;
+        self.follow = true;
+        self.scroll_top = self.max_scroll_top();
+    }
+
+    /// Toggle the details pane.
+    pub fn toggle_details(&mut self) {
+        self.show_details = !self.show_details;
+    }
+
+    /// Toggle the help overlay.
+    pub fn toggle_help(&mut self) {
+        self.show_help = !self.show_help;
+    }
+
+    /// Fold a key press into the state, returning the resulting outcome.
+    pub fn handle_key(&mut self, key: TuiKey) -> KeyOutcome {
+        if self.show_help && matches!(key, TuiKey::Help | TuiKey::Escape) {
+            self.show_help = false;
+            return KeyOutcome {
+                exit: false,
+                cancel: false,
+            };
+        }
+        match key {
+            TuiKey::Up => self.scroll_up(1),
+            TuiKey::Down => self.scroll_down(1),
+            TuiKey::PageUp => self.scroll_up(self.viewport_rows.max(1)),
+            TuiKey::PageDown => self.scroll_down(self.viewport_rows.max(1)),
+            TuiKey::Home => self.scroll_home(),
+            TuiKey::End => self.scroll_end(),
+            TuiKey::Filter => self.toggle_filter(),
+            TuiKey::ToggleErrors => self.toggle_errors_only(),
+            TuiKey::ToggleFreeze => self.toggle_freeze(),
+            TuiKey::ToggleDetail => self.toggle_details(),
+            TuiKey::Help => self.toggle_help(),
+            TuiKey::Escape => {}
+            TuiKey::Quit | TuiKey::Cancel => {
+                if self.finished() {
+                    return KeyOutcome {
+                        exit: true,
+                        cancel: false,
+                    };
+                }
+                self.mark_cancelling();
+                return KeyOutcome {
+                    exit: false,
+                    cancel: true,
+                };
+            }
+        }
+        KeyOutcome {
+            exit: false,
+            cancel: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixmov_core::metadata::DateProvenance;
+    use pixmov_core::report::Timings;
+    fn app() -> TuiApp {
+        TuiApp::new(TuiConfig {
+            version: "0.1.0".into(),
+            source: PathBuf::from("/src"),
+            destination: PathBuf::from("/dst"),
+            dry_run: false,
+        })
+    }
+    fn item(src: &str, status: ItemStatus, size: u64) -> TuiEvent {
+        TuiEvent::Item(ItemRecord {
+            source: PathBuf::from(src),
+            status,
+            size_bytes: size,
+        })
+    }
+    fn summary(status: RunStatus) -> RunSummary {
+        RunSummary {
+            status,
+            dry_run: false,
+            counters: RunCounters::default(),
+            diagnostics: IndexDiagnostics::default(),
+            timings: Timings::default(),
+            started_at: chrono::Utc::now(),
+            finished_at: chrono::Utc::now(),
+        }
+    }
+    #[test]
+    fn events_metrics_progress_and_finish() {
+        let mut app = app();
+        let t0 = app.started_at;
+        let t2 = t0 + Duration::from_secs(2);
+        app.apply_event_at(TuiEvent::Phase(RunPhase::Planning), t0);
+        app.apply_event_at(
+            TuiEvent::SourceScanned {
+                total_entries: 8,
+                photo_entries: 8,
+            },
+            t0,
+        );
+        app.apply_event_at(TuiEvent::PlanningProgress { done: 0, total: 8 }, t0);
+        assert_eq!(app.progress(), Some((0, 8)));
+        app.apply_event_at(TuiEvent::PlanningProgress { done: 4, total: 8 }, t2);
+        assert_eq!(app.progress(), Some((4, 8)));
+        assert!((app.progress_percent().unwrap() - 50.0).abs() < 0.01);
+        assert!((app.eta_seconds().unwrap() - 2.0).abs() < 0.01);
+        app.apply_event_at(TuiEvent::Phase(RunPhase::Processing), t2);
+        assert_eq!(app.progress(), Some((0, 8)));
+        let exif = DateProvenance::ExifOriginal;
+        let events: Vec<TuiEvent> = vec![
+            item(
+                "alpha.jpg",
+                ItemStatus::Transferred {
+                    target: PathBuf::from("kept.jpg"),
+                    provenance: exif,
+                },
+                100,
+            ),
+            item(
+                "b.jpg",
+                ItemStatus::WouldTransfer {
+                    target: PathBuf::from("plan.jpg"),
+                    provenance: exif,
+                },
+                10,
+            ),
+            item(
+                "c.jpg",
+                ItemStatus::Duplicate {
+                    existing: PathBuf::from("old.jpg"),
+                },
+                50,
+            ),
+            item(
+                "d.jpg",
+                ItemStatus::Burst {
+                    kept: PathBuf::from("kept.jpg"),
+                },
+                40,
+            ),
+            item(
+                "e.jpg",
+                ItemStatus::Similar {
+                    kept: PathBuf::from("kept.jpg"),
+                },
+                30,
+            ),
+            item("f.jpg", ItemStatus::Unsupported, 0),
+            item("g.jpg", ItemStatus::MissingDate, 0),
+            item("h.jpg", ItemStatus::Special, 0),
+            item(
+                "i.jpg",
+                ItemStatus::Failed {
+                    code: "E".into(),
+                    message: "bad".into(),
+                },
+                0,
+            ),
+            TuiEvent::RunError(RunErrorRecord {
+                code: "R".into(),
+                message: "run".into(),
+            }),
+        ];
+        for event in events {
+            app.apply_event_at(event, t2);
+        }
+        let c = &app.counters;
+        assert_eq!((c.scanned, c.transferred, c.would_transfer), (9, 1, 1));
+        assert_eq!((c.duplicates, c.bursts, c.similars), (1, 1, 1));
+        assert_eq!((c.unsupported, c.missing_date, c.special), (1, 1, 1));
+        assert_eq!(
+            (c.failed, c.run_errors, c.bytes_transferred, c.bytes_planned),
+            (1, 1, 100, 10)
+        );
+        assert!(c.arithmetic_valid());
+        assert_eq!(
+            (app.skipped_bytes, app.total_errors(), app.total_skipped()),
+            (120, 2, 6)
+        );
+        assert_eq!((app.activity.len(), app.visible_activity().len()), (10, 10));
+        let first = app.activity.front().unwrap();
+        assert_eq!(
+            (first.label, first.category),
+            ("COPY", ActivityCategory::Copied)
+        );
+        assert!(first.path.starts_with('a'));
+        app.toggle_filter();
+        app.toggle_filter();
+        assert_eq!(
+            (app.filter, app.visible_activity().len()),
+            (ActivityFilter::Duplicates, 1)
+        );
+        for _ in 0..4 {
+            app.toggle_filter();
+        }
+        assert_eq!(
+            (app.filter, app.visible_activity().len()),
+            (ActivityFilter::Errors, 2)
+        );
+        app.toggle_errors_only();
+        assert!(app.errors_only && app.visible_activity().len() == 2);
+        app.toggle_details();
+        app.toggle_help();
+        assert!(app.show_details && app.show_help);
+        let mut partial = summary(RunStatus::PartialError);
+        partial.counters = RunCounters {
+            scanned: 1,
+            failed: 1,
+            ..Default::default()
+        };
+        partial.timings.total = Duration::from_millis(500);
+        app.finish(&partial);
+        assert!(app.finished());
+        assert_eq!(
+            (app.status, app.phase, app.counters.failed),
+            (TuiStatus::PartialError, RunPhase::Finishing, 1)
+        );
+    }
+    #[test]
+    fn throughput_scroll_keys_and_capacity() {
+        let mut thr = app();
+        let t0 = thr.started_at;
+        assert!(thr.progress().is_none());
+        let ok = item(
+            "f.jpg",
+            ItemStatus::Transferred {
+                target: PathBuf::from("t.jpg"),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            100,
+        );
+        for _ in 0..4 {
+            thr.apply_event_at(ok.clone(), t0);
+        }
+        thr.tick(t0 + Duration::from_secs(1));
+        assert_eq!(
+            (thr.buckets.len(), thr.buckets.back()),
+            (1, Some(&(4u64, 400u64)))
+        );
+        assert!((thr.current_files_per_sec() - 4.0).abs() < f64::EPSILON);
+        assert!((thr.current_bytes_per_sec() - 400.0).abs() < f64::EPSILON);
+        for _ in 0..2 {
+            thr.apply_event_at(ok.clone(), t0 + Duration::from_secs(1));
+        }
+        thr.tick(t0 + Duration::from_secs(2));
+        assert_eq!(
+            (thr.buckets.len(), thr.buckets.back()),
+            (2, Some(&(2u64, 200u64)))
+        );
+        let chart = thr.chart_values();
+        assert_eq!(chart.len(), THROUGHPUT_BUCKETS);
+        assert_eq!(
+            (chart[THROUGHPUT_BUCKETS - 2], chart[THROUGHPUT_BUCKETS - 1]),
+            (4, 2)
+        );
+        assert!(thr.average_files_per_sec() > 0.0);
+        let mut app2 = app();
+        app2.set_viewport_rows(3);
+        let t0 = app2.started_at;
+        let skip = item("f.jpg", ItemStatus::Unsupported, 0);
+        for _ in 0..5 {
+            app2.apply_event_at(skip.clone(), t0);
+        }
+        assert!(app2.follow && app2.scroll_top == 2 && app2.max_scroll_top() == 2);
+        app2.scroll_up(1);
+        assert!(!app2.follow && app2.scroll_top == 1);
+        app2.scroll_home();
+        assert_eq!(app2.scroll_top, 0);
+        app2.scroll_down(1);
+        assert_eq!(app2.scroll_top, 1);
+        app2.scroll_end();
+        assert!(app2.follow && app2.scroll_top == 2);
+        app2.toggle_freeze();
+        assert!(!app2.follow && app2.scroll_top == 2);
+        app2.apply_event_at(skip.clone(), t0);
+        assert!(!app2.follow && app2.scroll_top == 2);
+        app2.scroll_down(10);
+        assert!(app2.follow && app2.scroll_top == 3 && app2.max_scroll_top() == 3);
+        let out = app2.handle_key(TuiKey::Quit);
+        assert!(out.cancel && !out.exit);
+        assert_eq!(app2.status, TuiStatus::Cancelling);
+        app2.finish(&summary(RunStatus::Completed));
+        let out = app2.handle_key(TuiKey::Quit);
+        assert!(out.exit && !out.cancel);
+        app2.handle_key(TuiKey::Help);
+        assert!(app2.show_help);
+        app2.handle_key(TuiKey::Escape);
+        assert!(!app2.show_help);
+        app2.handle_key(TuiKey::ToggleDetail);
+        assert!(app2.show_details);
+        for (key, top, follow) in [
+            (TuiKey::Home, 0, false),
+            (TuiKey::Down, 1, false),
+            (TuiKey::Up, 0, false),
+            (TuiKey::PageDown, 3, true),
+            (TuiKey::PageUp, 0, false),
+            (TuiKey::End, 3, true),
+        ] {
+            app2.handle_key(key);
+            assert_eq!(app2.scroll_top, top);
+            assert_eq!(app2.follow, follow);
+        }
+        app2.handle_key(TuiKey::ToggleErrors);
+        assert!(app2.errors_only);
+        app2.handle_key(TuiKey::ToggleErrors);
+        assert!(!app2.errors_only);
+        app2.handle_key(TuiKey::Filter);
+        assert_eq!(app2.filter, ActivityFilter::Copied);
+        let mut app3 = app();
+        for _ in 0..ACTIVITY_CAPACITY + 5 {
+            app3.apply_event(skip.clone());
+        }
+        assert_eq!(app3.activity.len(), ACTIVITY_CAPACITY);
+    }
+}

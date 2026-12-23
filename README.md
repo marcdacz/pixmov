@@ -84,8 +84,9 @@ What a run does:
 | `SOURCE` | Existing readable directory, recursively traversed. |
 | `DESTINATION` | Destination directory. A real run creates it and missing parents automatically, even when no media is eligible. Generated media folders are created as needed. |
 | `-n`, `--dry-run` | Plan the import without destination, index or media writes. A requested log file is still written (its parent directory must already exist). |
-| `-v`, `--verbose` | Accepted for compatibility; item output is on by default (equivalent to the default behavior). |
-| `-q`, `--quiet` | Hide per-item lines; failures and the summary still print. Mutually exclusive with `--verbose`. |
+| `--output <tui\|plain\|json>` | Presentation mode. Default `tui` on an interactive terminal; falls back to `plain` when stdout is not a TTY or with `--quiet`. `json` emits an NDJSON stream on stdout. |
+| `-v`, `--verbose` | Accepted for compatibility; plain item output is on by default (equivalent to the default plain behavior). |
+| `-q`, `--quiet` | Use plain output without per-item lines; failures and the summary still print. Mutually exclusive with `--verbose`. |
 | `--log-file <PATH>` | Write a filtered itemized UTF-8 report to a new file. No implicit report file is created. |
 | `--log-level <info\|skipped\|error\|issues>` | Override the report filter from configuration. Default `info`. Invalid values fail before any writes. |
 | `--verify-duplicates` | Byte-compare matching digest candidates before skipping (strict mode). Default trusts a full BLAKE3-256 digest plus revalidated file signatures. |
@@ -353,14 +354,84 @@ duplicate detection, metadata extraction and transfer.
   directories are outside the copy contract. No transcoding or metadata
   rewriting occurs.
 
+## Output modes and interactive dashboard
+
+`--output` selects presentation without changing processing, deduplication or
+report-file semantics:
+
+- **`tui` (default)** — live interactive dashboard when stdout is a terminal
+  and `--quiet` is not set. Automatically falls back to `plain` when stdout is
+  redirected/piped, or in a non-interactive environment.
+- **`plain`** — conventional line-by-line output (verbose items by default,
+  `--quiet` hides item lines). This is also the non-TTY fallback.
+- **`json`** — newline-delimited JSON (NDJSON) events on stdout, ending with a
+  `summary` object; works when piped. Human-readable status lines are not
+  printed in this mode. Setup errors still go to stderr with exit 2.
+
+`--log-file` still writes its filtered UTF-8 report in every mode, and
+`--log-level` still controls only that report file.
+
+### Interactive TUI
+
+The dashboard shows header (version, mode, status, roots), phase-aware overall
+progress with ETA estimate, live statistics (copied/would copy, duplicates,
+bursts, similars, unsupported, missing date, errors, bytes copied/planned,
+skipped bytes), a rolling 60-second throughput chart with files/s, MB/s,
+average rate, elapsed and active phase, and a scrollable colour-coded activity
+log (COPY/PLAN green, DUPLICATE yellow, BURST magenta, SIMILAR cyan, skipped
+grey, ERROR/RUN ERROR red). Activity history is bounded in memory (2,000
+entries) while the optional log file remains complete; dropped UI events are
+reported in the footer. The engine runs on a worker thread with a bounded
+event channel, terminal redraws are throttled (~10 fps), and the terminal is
+restored on completion, cancellation, errors and panics. The final summary is
+printed to normal terminal scrollback after the dashboard exits.
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Scroll activity by one line (auto-follow pauses) |
+| Page Up / Page Down | Scroll by a page |
+| Home / End | Jump to oldest / newest entry (End resumes follow) |
+| F | Cycle activity filter (All, Copied, Duplicates, Bursts, Similars, Skipped, Errors) |
+| E | Toggle errors-only activity |
+| Space | Freeze/resume auto-follow scrolling (processing continues) |
+| D | Toggle detailed entry information (target/provenance/message and size) |
+| ? | Show/hide keyboard shortcut overlay |
+| Q | While running: request cancellation; when finished: exit |
+| Ctrl+C | Graceful cancellation (same safe path as Q) |
+| Esc | Close help overlay |
+
+Cancellation sets the existing engine cancellation flag; the current item or
+staged copy finishes cleanly, uncommitted staging files are removed, the
+dashboard restores the terminal, prints the interrupted summary, and exits
+`130`.
+
+### JSON (NDJSON) events
+
+Each stdout line is a JSON object with a `type` field:
+
+```text
+{"type":"start","version":"0.1.0","mode":"real","log_level":"info","source":"...","destination":"...","started_at":"..."}
+{"type":"phase","phase":"Initialising"}
+{"type":"source_scanned","total_entries":7,"photo_entries":4}
+{"type":"planning_progress","done":2,"total":4}
+{"type":"item","source":"a/IMG_0001.JPG","status":"copy","size_bytes":3000,"target":"2012/...","provenance":"exif-original"}
+{"type":"run_error","code":"INDEX_CORRUPT","message":"..."}
+{"type":"summary","status":"completed","exit_code":0,"dry_run":false,"counters":{...},"diagnostics":{...},"timings":{...},"started_at":"...","finished_at":"..."}
+```
+
+Item `status` values are `copy`, `plan`, `duplicate`, `burst`, `similar`,
+`unsupported`, `missing-date`, `special`, `error`; paths use the same escaped
+form as reports. The final `summary` includes complete counters, index
+diagnostics and timing durations in seconds. Exit codes are unchanged.
+
 ## Reporting and log levels
 
-Terminal output is independent of the report level. Per-item output is **on by
-default**: one line per item plus summary and diagnostics. `-q`/`--quiet` hides
-per-item lines but keeps failures and the summary (the `-v`/`--verbose` flag is
-still accepted for compatibility and conflicts with `--quiet`). Error lines are
-always printed to stderr. The summary is printed even for partial failures and
-handled interruptions:
+Report files and plain terminal output are independent of the report level.
+In plain mode per-item output is **on by default**: one line per item plus
+summary and diagnostics. `-q`/`--quiet` hides per-item lines but keeps failures
+and the summary (the `-v`/`--verbose` flag is still accepted for compatibility
+and conflicts with `--quiet`). Error lines are always printed to stderr. The
+summary is printed even for partial failures and handled interruptions:
 
 ```text
 Status: completed
@@ -460,7 +531,16 @@ The large-collection benchmark (`python3 probe/benchmark.py`) builds a 100,000
 file nested destination, exercises cold/warm index reconciliation, digest cache
 population, warm default duplicate lookup (zero destination payload reads) and
 strict duplicate verification with a 64 MiB synthetic video, and writes
-evidence to `evidence/pm-01e/benchmark.txt`.
+evidence to `evidence/pm-01e/benchmark.txt`. Presentation overhead is measured
+by `python3 probe/benchmark_tui.py` (plain vs TUI in a real PTY, wall/CPU/RSS),
+and `python3 probe/tui_smoke.py` validates TUI rendering, terminal restoration
+and `q` cancellation under a PTY.
+
+Unit tests cover the TUI event reducer/model (counters, progress/ETA,
+throughput buckets, filters, scrolling, keys, cancellation, bounded activity),
+the JSON/NDJSON sink, and ratatui rendering via `TestBackend` including small
+terminal sizes and the help overlay; the CLI tests cover output-mode selection,
+non-TTY TUI fallback and invalid mode handling.
 
 ## Troubleshooting
 
