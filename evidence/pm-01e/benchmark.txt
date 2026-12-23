@@ -1,5 +1,5 @@
 Pixmov E3 benchmark (synthetic collection + large test video)
-date_utc: 2026-12-23T08:16:33Z
+date_utc: 2026-12-23T09:28:03Z
 host: macOS-27.3.1-arm64-arm-64bit arm64
 rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
 cargo: cargo 1.100.1 (3acc79c0c 2026-11-05)
@@ -9,7 +9,7 @@ video_bytes: 67108864
 archive_files: 100000
 archive_file_bytes: 468
 
-fixture_creation: 20.520s for 100000 files
+fixture_creation: 5.144s for 100000 files
 {
   "dest_media_files_after": 100001,
   "diagnostics": {
@@ -26,9 +26,9 @@ fixture_creation: 20.520s for 100000 files
     "status": "completed",
     "strict_compare_bytes_read": 0
   },
-  "elapsed_s": 1.9357,
+  "elapsed_s": 0.8731,
   "exit_code": 0,
-  "files_per_sec_dest_scan": 51661.3,
+  "files_per_sec_dest_scan": 114530.7,
   "index_bytes": 13459456,
   "peak_rss_mb": 31.8,
   "phase": "cold"
@@ -50,11 +50,11 @@ fixture_creation: 20.520s for 100000 files
     "status": "completed",
     "strict_compare_bytes_read": 0
   },
-  "elapsed_s": 28.4326,
+  "elapsed_s": 6.3506,
   "exit_code": 0,
-  "files_per_sec_dest_scan": 3517.1,
+  "files_per_sec_dest_scan": 15746.7,
   "index_bytes": 21204992,
-  "peak_rss_mb": 33.89,
+  "peak_rss_mb": 33.86,
   "phase": "populate-digests"
 }
 
@@ -74,11 +74,11 @@ fixture_creation: 20.520s for 100000 files
     "status": "completed",
     "strict_compare_bytes_read": 0
   },
-  "elapsed_s": 1.1658,
+  "elapsed_s": 0.291,
   "exit_code": 0,
-  "files_per_sec_dest_scan": 85780.4,
+  "files_per_sec_dest_scan": 343608.9,
   "index_bytes": 21204992,
-  "peak_rss_mb": 27.77,
+  "peak_rss_mb": 27.78,
   "phase": "warm-default-duplicate"
 }
 
@@ -98,11 +98,11 @@ fixture_creation: 20.520s for 100000 files
     "status": "completed",
     "strict_compare_bytes_read": 67108864
   },
-  "elapsed_s": 1.1789,
+  "elapsed_s": 0.2959,
   "exit_code": 0,
-  "files_per_sec_dest_scan": 84826.0,
+  "files_per_sec_dest_scan": 338014.6,
   "index_bytes": 21204992,
-  "peak_rss_mb": 27.83,
+  "peak_rss_mb": 27.78,
   "phase": "warm-strict-duplicate"
 }
 
@@ -123,11 +123,11 @@ LOGS
 Pixmov report
 real
 Log level: info
-Start: 2026-12-23T08:16:54Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/card-cold
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/Events
+Start: 2026-12-23T09:28:09Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/card-cold
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/Events
 COPY big.mp4 -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mp4 [quicktime-keys]
-End: 2026-12-23T08:16:56Z
+End: 2026-12-23T09:28:09Z
 Status: completed
 Scanned: 1  Transferred: 1  Would transfer: 0
 Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
@@ -135,7 +135,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 67108864  Bytes planned: 0
-Elapsed: 1.721s
+Elapsed: 0.410s
 Index diagnostics
 Destination media paths inspected: 100000
 Cached digests reused during refresh: 0
@@ -144,20 +144,20 @@ Source payload bytes read for preflight hashing: 0
 Destination payload bytes read for duplicate hashing: 0
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 67108864
-Elapsed (index refresh): 1.244s
+Elapsed (index refresh): 0.261s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.244s
-Elapsed (transfer): 0.228s
+Elapsed (metadata extraction): 0.050s
+Elapsed (transfer): 0.096s
 
 --- pop.log ---
 Pixmov report
 real
 Log level: info
-Start: 2026-12-23T08:16:56Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/card-populate
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/Events
+Start: 2026-12-23T09:28:09Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/card-populate
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/Events
 COPY candidate.jpg -> 2011/01_Jan/2011-01-02/2011-01-02 03.04.05.jpg [exif-createdate]
-End: 2026-12-23T08:17:24Z
+End: 2026-12-23T09:28:15Z
 Status: completed
 Scanned: 1  Transferred: 1  Would transfer: 0
 Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
@@ -165,7 +165,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 468  Bytes planned: 0
-Elapsed: 28.272s
+Elapsed: 6.310s
 Index diagnostics
 Destination media paths inspected: 100001
 Cached digests reused during refresh: 1
@@ -174,20 +174,20 @@ Source payload bytes read for preflight hashing: 936
 Destination payload bytes read for duplicate hashing: 46800000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 468
-Elapsed (index refresh): 0.888s
-Elapsed (duplicate detection): 27.196s
-Elapsed (metadata extraction): 0.172s
-Elapsed (transfer): 0.012s
+Elapsed (index refresh): 0.219s
+Elapsed (duplicate detection): 6.037s
+Elapsed (metadata extraction): 0.041s
+Elapsed (transfer): 0.013s
 
 --- warm.log ---
 Pixmov report
 real
 Log level: info
-Start: 2026-12-23T08:17:25Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/card-warm
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/Events
+Start: 2026-12-23T09:28:15Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/card-warm
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/Events
 SKIP big-copy.mp4 [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mp4
-End: 2026-12-23T08:17:26Z
+End: 2026-12-23T09:28:16Z
 Status: completed
 Scanned: 1  Transferred: 0  Would transfer: 0
 Duplicates: 1  Unsupported: 0  Missing date: 0  Special: 0
@@ -195,7 +195,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 0
-Elapsed: 1.014s
+Elapsed: 0.251s
 Index diagnostics
 Destination media paths inspected: 100002
 Cached digests reused during refresh: 100002
@@ -204,8 +204,8 @@ Source payload bytes read for preflight hashing: 67108864
 Destination payload bytes read for duplicate hashing: 0
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.917s
-Elapsed (duplicate detection): 0.096s
+Elapsed (index refresh): 0.222s
+Elapsed (duplicate detection): 0.029s
 Elapsed (metadata extraction): 0.000s
 Elapsed (transfer): 0.000s
 
@@ -213,11 +213,11 @@ Elapsed (transfer): 0.000s
 Pixmov report
 real
 Log level: info
-Start: 2026-12-23T08:17:26Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/card-strict
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-8hohho_3/Events
+Start: 2026-12-23T09:28:16Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/card-strict
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-bench-2lfku7ln/Events
 SKIP big-copy2.mp4 [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mp4
-End: 2026-12-23T08:17:27Z
+End: 2026-12-23T09:28:16Z
 Status: completed
 Scanned: 1  Transferred: 0  Would transfer: 0
 Duplicates: 1  Unsupported: 0  Missing date: 0  Special: 0
@@ -225,7 +225,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 0
-Elapsed: 1.035s
+Elapsed: 0.256s
 Index diagnostics
 Destination media paths inspected: 100002
 Cached digests reused during refresh: 100002
@@ -234,8 +234,8 @@ Source payload bytes read for preflight hashing: 67108864
 Destination payload bytes read for duplicate hashing: 0
 Strict comparison bytes read from destination: 67108864
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.912s
-Elapsed (duplicate detection): 0.122s
+Elapsed (index refresh): 0.220s
+Elapsed (duplicate detection): 0.036s
 Elapsed (metadata extraction): 0.000s
 Elapsed (transfer): 0.000s
 

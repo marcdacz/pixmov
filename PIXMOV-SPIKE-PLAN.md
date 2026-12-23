@@ -519,4 +519,12 @@ relation columns; verbose item output by default with `-q/--quiet`. Evidence:
 `tests/burst_detection.rs`. Thresholds are configurable; calibration on a large
 labelled real-world burst corpus remains a documented limitation.
 
+Further owner follow-up at revision `e079479`: the missing-date fallback is now
+enabled by default (`missing_date = "mtime"`, UTC `FileModifyDate`, provenance
+`mtime-utc`) so undated files such as screenshots are imported without flags;
+`missing_date = "skip"` / `--missing-date skip` restores skipping. A
+filename-based screenshot time fallback was considered and explicitly rejected
+in favor of the deterministic UTC file-modification-time fallback. Evidence:
+`evidence/pm-01e/REPORT.md` and `tests/default_mtime.rs`.
+
 **Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23), with the owner-approved burst/similar-photo extension at revision `d40f838`. Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, and `smoke-transcript.txt`. Unit-only coverage: 92.73% lines (workspace), 187 tests passing (166 core unit, 8 CLI unit, 13 integration). No contract deviations were required, all formats/dates were verified in PM-01A, and the repository remains local (not pushed). Recording is not required for this CLI feature.
