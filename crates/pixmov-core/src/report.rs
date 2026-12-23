@@ -28,6 +28,8 @@ pub enum ItemStatus {
     Duplicate { existing: PathBuf },
     /// The file was skipped by the burst filter in favor of `kept`.
     Burst { kept: PathBuf },
+    /// The file was skipped as a similar duplicate in favor of `kept`.
+    Similar { kept: PathBuf },
     /// The file type is not supported.
     Unsupported,
     /// No usable capture date could be determined.
@@ -62,6 +64,7 @@ impl ItemRecord {
             }
             ItemStatus::Duplicate { .. }
             | ItemStatus::Burst { .. }
+            | ItemStatus::Similar { .. }
             | ItemStatus::Unsupported
             | ItemStatus::MissingDate
             | ItemStatus::Special => level.allows_skip(),
@@ -93,6 +96,9 @@ impl ItemRecord {
             }
             ItemStatus::Burst { kept } => {
                 format!("SKIP {} [burst] -> {}", source, escape_path(kept))
+            }
+            ItemStatus::Similar { kept } => {
+                format!("SKIP {} [similar] -> {}", source, escape_path(kept))
             }
             ItemStatus::Unsupported => format!("SKIP {} [unsupported]", source),
             ItemStatus::MissingDate => format!("SKIP {} [missing-date]", source),
@@ -208,6 +214,8 @@ pub struct RunCounters {
     pub duplicates: u64,
     /// Files skipped by the burst filter.
     pub bursts: u64,
+    /// Files skipped as similar duplicates.
+    pub similars: u64,
     /// Files skipped as unsupported types.
     pub unsupported: u64,
     /// Files skipped for a missing capture date.
@@ -241,6 +249,7 @@ impl RunCounters {
             }
             ItemStatus::Duplicate { .. } => self.duplicates += 1,
             ItemStatus::Burst { .. } => self.bursts += 1,
+            ItemStatus::Similar { .. } => self.similars += 1,
             ItemStatus::Unsupported => self.unsupported += 1,
             ItemStatus::MissingDate => self.missing_date += 1,
             ItemStatus::Special => self.special += 1,
@@ -260,6 +269,7 @@ impl RunCounters {
                 + self.would_transfer
                 + self.duplicates
                 + self.bursts
+                + self.similars
                 + self.unsupported
                 + self.missing_date
                 + self.special
@@ -361,6 +371,7 @@ impl RunSummary {
                 "Scanned: {}  Transferred: {}  Would transfer: {}\n",
                 "Duplicates: {}  Unsupported: {}  Missing date: {}  Special: {}\n",
                 "Bursts: {}\n",
+                "Similar: {}\n",
                 "Failed: {}  Run errors: {}\n",
                 "Bytes transferred: {}  Bytes planned: {}\n",
                 "Elapsed: {:.3}s"
@@ -374,6 +385,7 @@ impl RunSummary {
             self.counters.missing_date,
             self.counters.special,
             self.counters.bursts,
+            self.counters.similars,
             self.counters.failed,
             self.counters.run_errors,
             self.counters.bytes_transferred,
@@ -489,7 +501,7 @@ mod tests_items {
 
     #[test]
     fn format_line_for_each_status() {
-        let cases: [(ItemRecord, &str); 9] = [
+        let cases: [(ItemRecord, &str); 10] = [
             (
                 item(
                     "src/IMG.JPG",
@@ -527,6 +539,15 @@ mod tests_items {
                     },
                 ),
                 "SKIP burst2.jpg [burst] -> kept.jpg",
+            ),
+            (
+                item(
+                    "sim3.jpg",
+                    ItemStatus::Similar {
+                        kept: "kept.jpg".into(),
+                    },
+                ),
+                "SKIP sim3.jpg [similar] -> kept.jpg",
             ),
             (
                 item("notes.txt", ItemStatus::Unsupported),
@@ -571,7 +592,7 @@ mod tests_items {
             LogLevel::Error,
             LogLevel::Issues,
         ];
-        let cases: [(ItemRecord, [bool; 4]); 6] = [
+        let cases: [(ItemRecord, [bool; 4]); 7] = [
             (
                 item(
                     "a",
@@ -603,6 +624,10 @@ mod tests_items {
             ),
             (
                 item("a", ItemStatus::Burst { kept: "e".into() }),
+                [true, true, false, true],
+            ),
+            (
+                item("a", ItemStatus::Similar { kept: "e".into() }),
                 [true, true, false, true],
             ),
             (
@@ -687,6 +712,7 @@ mod tests_summary {
             0,
         );
         c.record_item(&ItemStatus::Burst { kept: "k".into() }, 0);
+        c.record_item(&ItemStatus::Similar { kept: "k".into() }, 0);
         c.record_item(&ItemStatus::Unsupported, 0);
         c.record_item(&ItemStatus::MissingDate, 0);
         c.record_item(&ItemStatus::Special, 0);
@@ -701,11 +727,12 @@ mod tests_summary {
         assert_eq!(
             c,
             RunCounters {
-                scanned: 8,
+                scanned: 9,
                 transferred: 1,
                 would_transfer: 1,
                 duplicates: 1,
                 bursts: 1,
+                similars: 1,
                 unsupported: 1,
                 missing_date: 1,
                 special: 1,
@@ -748,6 +775,7 @@ mod tests_summary {
             "Status: completed\nScanned: 7  Transferred: 3  Would transfer: 0\n\
              Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0\n\
              Bursts: 0\n\
+             Similar: 0\n\
              Failed: 0  Run errors: 0\nBytes transferred: 17000  Bytes planned: 0\n\
              Elapsed: 0.012s"
         );

@@ -1,14 +1,17 @@
 //! Configuration loading, parsing, and effective-settings resolution.
 //!
 //! Configuration files are TOML with a small, fixed set of keys:
-//! `template`, `missing_date`, and `log_level` (strings), plus `skip_bursts`
-//! (boolean). Comment lines starting with `#` are ignored by the TOML
-//! parser. CLI-style overrides are merged on top of the file configuration
-//! by [`resolve_settings`], where CLI values win over file values, and file
+//! `template`, `missing_date`, and `log_level` (strings), `skip_bursts`
+//! (boolean), and `burst_window_seconds` / `burst_threshold` (numbers).
+//! Comment lines starting with `#` are ignored by the TOML parser. CLI-style
+//! overrides are merged on top of the file configuration by
+//! [`resolve_settings`], where CLI values win over file values, and file
 //! values win over defaults.
 
 use std::fs;
 use std::path::Path;
+
+use crate::burst::{DEFAULT_BURST_THRESHOLD, DEFAULT_BURST_WINDOW_SECONDS};
 
 /// Default destination template used when no other template is configured.
 pub const DEFAULT_TEMPLATE: &str =
@@ -106,7 +109,7 @@ impl std::fmt::Display for MissingDatePolicy {
 }
 
 /// Settings loaded from a configuration file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConfigFile {
     /// Destination template; see [`DEFAULT_TEMPLATE`].
     pub template: String,
@@ -116,6 +119,12 @@ pub struct ConfigFile {
     pub log_level: LogLevel,
     /// Whether burst captures are skipped.
     pub skip_bursts: bool,
+    /// Time window (seconds) within which frames may form a burst; see
+    /// [`crate::burst::DEFAULT_BURST_WINDOW_SECONDS`].
+    pub burst_window_seconds: f64,
+    /// Minimum Hamming-distance threshold for near-duplicate frames; see
+    /// [`crate::burst::DEFAULT_BURST_THRESHOLD`].
+    pub burst_threshold: u32,
 }
 
 impl Default for ConfigFile {
@@ -125,12 +134,14 @@ impl Default for ConfigFile {
             missing_date: MissingDatePolicy::Skip,
             log_level: LogLevel::Info,
             skip_bursts: true,
+            burst_window_seconds: DEFAULT_BURST_WINDOW_SECONDS,
+            burst_threshold: DEFAULT_BURST_THRESHOLD,
         }
     }
 }
 
 /// Command-line overrides applied on top of a [`ConfigFile`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigOverrides {
     /// Full destination template override; conflicts with the format overrides.
     pub template: Option<String>,
@@ -144,10 +155,14 @@ pub struct ConfigOverrides {
     pub log_level: Option<LogLevel>,
     /// Burst-skipping override.
     pub skip_bursts: Option<bool>,
+    /// Burst window (seconds) override.
+    pub burst_window_seconds: Option<f64>,
+    /// Burst threshold override.
+    pub burst_threshold: Option<u32>,
 }
 
 /// Configuration after merging file settings with CLI overrides.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveSettings {
     /// Folder part of the destination template; `""` means the destination root.
     pub folder_format: String,
@@ -159,10 +174,14 @@ pub struct EffectiveSettings {
     pub log_level: LogLevel,
     /// Whether burst captures are skipped.
     pub skip_bursts: bool,
+    /// Time window (seconds) within which frames may form a burst.
+    pub burst_window_seconds: f64,
+    /// Minimum Hamming-distance threshold for near-duplicate frames.
+    pub burst_threshold: u32,
 }
 
 /// Errors produced while loading or resolving configuration.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ConfigError {
     /// The configuration file could not be read.
     #[error("Could not read configuration file: {0}")]
@@ -179,12 +198,21 @@ pub enum ConfigError {
     /// A configuration key was given a non-boolean value.
     #[error("Configuration key `{key}` must be a boolean value.")]
     NonBooleanValue { key: String },
+    /// A configuration key was given a non-number value.
+    #[error("Configuration key `{key}` must be a number.")]
+    NonNumberValue { key: String },
     /// The log level value is not one of the known levels.
     #[error("Invalid log level `{0}`. Expected one of: info, skipped, error, issues.")]
     InvalidLogLevel(String),
     /// The missing-date policy value is not `skip` or `mtime`.
     #[error("Invalid missing-date policy `{0}`. Expected `skip` or `mtime`.")]
     InvalidMissingDate(String),
+    /// The burst window value is not a finite non-negative number.
+    #[error("Invalid burst_window_seconds value `{0}`: expected a finite non-negative number.")]
+    InvalidBurstWindow(f64),
+    /// The burst threshold value is outside the allowed range.
+    #[error("Invalid burst_threshold value `{0}`: expected an integer between 0 and 64.")]
+    InvalidBurstThreshold(i64),
     /// `--template` was combined with `--folder-format` or `--file-format`.
     #[error("--template cannot be combined with --folder-format or --file-format.")]
     ConflictingTemplateOptions,
@@ -192,9 +220,11 @@ pub enum ConfigError {
 
 /// Parse configuration from a TOML string.
 ///
-/// Only the keys `template`, `missing_date`, `log_level`, and `skip_bursts`
-/// are allowed. The first three must be strings; `skip_bursts` must be a
-/// boolean. An empty (or comment-only) document yields the default
+/// Only the keys `template`, `missing_date`, `log_level`, `skip_bursts`,
+/// `burst_window_seconds`, and `burst_threshold` are allowed. The first three
+/// must be strings; `skip_bursts` must be a boolean; `burst_window_seconds`
+/// must be a finite non-negative number and `burst_threshold` an integer in
+/// `[0, 64]`. An empty (or comment-only) document yields the default
 /// configuration.
 pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     let table = match text.parse::<toml::Table>() {
@@ -207,7 +237,12 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     for key in table.keys() {
         if !matches!(
             key.as_str(),
-            "template" | "missing_date" | "log_level" | "skip_bursts"
+            "template"
+                | "missing_date"
+                | "log_level"
+                | "skip_bursts"
+                | "burst_window_seconds"
+                | "burst_threshold"
         ) {
             return Err(ConfigError::UnknownKey(key.clone()));
         }
@@ -220,6 +255,31 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
                 config.skip_bursts = value
                     .as_bool()
                     .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
+            }
+            "burst_window_seconds" => {
+                let seconds = match value {
+                    toml::Value::Integer(int) => int as f64,
+                    toml::Value::Float(float) => float,
+                    _ => {
+                        return Err(ConfigError::NonNumberValue { key: key.clone() });
+                    }
+                };
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(ConfigError::InvalidBurstWindow(seconds));
+                }
+                config.burst_window_seconds = seconds;
+            }
+            "burst_threshold" => {
+                let threshold = match value {
+                    toml::Value::Integer(int) => int,
+                    _ => {
+                        return Err(ConfigError::NonNumberValue { key: key.clone() });
+                    }
+                };
+                if !(0..=64).contains(&threshold) {
+                    return Err(ConfigError::InvalidBurstThreshold(threshold));
+                }
+                config.burst_threshold = threshold as u32;
             }
             _ => {
                 let value = value
@@ -282,6 +342,10 @@ pub fn resolve_settings(
         missing_date: overrides.missing_date.unwrap_or(config.missing_date),
         log_level: overrides.log_level.unwrap_or(config.log_level),
         skip_bursts: overrides.skip_bursts.unwrap_or(config.skip_bursts),
+        burst_window_seconds: overrides
+            .burst_window_seconds
+            .unwrap_or(config.burst_window_seconds),
+        burst_threshold: overrides.burst_threshold.unwrap_or(config.burst_threshold),
     })
 }
 
@@ -315,6 +379,11 @@ mod tests {
         assert_eq!(config.missing_date, MissingDatePolicy::Skip);
         assert_eq!(config.log_level, LogLevel::Info);
         assert!(config.skip_bursts);
+        // Burst defaults come from the burst module.
+        assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
+        assert_eq!(config.burst_window_seconds, 2.0);
+        assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
+        assert_eq!(config.burst_threshold, 12);
     }
 
     #[test]
@@ -326,6 +395,8 @@ mod tests {
         assert_eq!(overrides.missing_date, None);
         assert_eq!(overrides.log_level, None);
         assert_eq!(overrides.skip_bursts, None);
+        assert_eq!(overrides.burst_window_seconds, None);
+        assert_eq!(overrides.burst_threshold, None);
     }
 
     #[test]
@@ -440,11 +511,15 @@ mod tests {
 template = \"{year}/{month}.ext\" # destination template
 missing_date = \"mtime\"
 log_level = \"issues\"
+burst_window_seconds = 1.5
+burst_threshold = 20
 ";
         let config = parse_config_str(text).unwrap();
         assert_eq!(config.template, "{year}/{month}.ext");
         assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(config.log_level, LogLevel::Issues);
+        assert_eq!(config.burst_window_seconds, 1.5);
+        assert_eq!(config.burst_threshold, 20);
     }
 
     #[test]
@@ -453,10 +528,14 @@ log_level = \"issues\"
         assert_eq!(config.template, "only.toml");
         assert_eq!(config.missing_date, MissingDatePolicy::Skip);
         assert_eq!(config.log_level, LogLevel::Info);
+        assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
+        assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
 
         let config = parse_config_str("log_level = \"error\"").unwrap();
         assert_eq!(config.template, DEFAULT_TEMPLATE);
         assert_eq!(config.log_level, LogLevel::Error);
+        assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
+        assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
     }
 
     #[test]
@@ -561,6 +640,121 @@ template = \"x.ext\" # trailing comment
     }
 
     #[test]
+    fn parse_config_burst_window_seconds() {
+        // Float, integer, and zero values are all accepted.
+        let config = parse_config_str("burst_window_seconds = 1.5").unwrap();
+        assert_eq!(config.burst_window_seconds, 1.5);
+        let config = parse_config_str("burst_window_seconds = 0").unwrap();
+        assert_eq!(config.burst_window_seconds, 0.0);
+        let config = parse_config_str("burst_window_seconds = 3").unwrap();
+        assert_eq!(config.burst_window_seconds, 3.0);
+
+        // Mixed with other keys; other defaults are kept.
+        let config = parse_config_str("template = \"x.ext\"\nburst_window_seconds = 2.5").unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert_eq!(config.burst_window_seconds, 2.5);
+        assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
+    }
+
+    #[test]
+    fn parse_config_burst_window_seconds_invalid() {
+        // Negative values are rejected.
+        assert_eq!(
+            parse_config_str("burst_window_seconds = -1").unwrap_err(),
+            ConfigError::InvalidBurstWindow(-1.0)
+        );
+        assert_eq!(
+            parse_config_str("burst_window_seconds = -0.5").unwrap_err(),
+            ConfigError::InvalidBurstWindow(-0.5)
+        );
+
+        // Non-finite values (TOML supports inf and nan float literals).
+        assert_eq!(
+            parse_config_str("burst_window_seconds = inf").unwrap_err(),
+            ConfigError::InvalidBurstWindow(f64::INFINITY)
+        );
+        assert_eq!(
+            parse_config_str("burst_window_seconds = -inf").unwrap_err(),
+            ConfigError::InvalidBurstWindow(f64::NEG_INFINITY)
+        );
+
+        // NaN never compares equal to itself, so match explicitly.
+        assert!(matches!(
+            parse_config_str("burst_window_seconds = nan").unwrap_err(),
+            ConfigError::InvalidBurstWindow(v) if v.is_nan()
+        ));
+    }
+
+    #[test]
+    fn parse_config_burst_window_seconds_non_number() {
+        for text in [
+            "burst_window_seconds = \"1.5\"",
+            "burst_window_seconds = true",
+            "burst_window_seconds = false",
+        ] {
+            let err = parse_config_str(text).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NonNumberValue {
+                    key: "burst_window_seconds".to_string()
+                },
+                "input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_config_burst_threshold() {
+        // Boundary values and a typical value are accepted.
+        for (text, expected) in [
+            ("burst_threshold = 0", 0),
+            ("burst_threshold = 12", 12),
+            ("burst_threshold = 64", 64),
+        ] {
+            let config = parse_config_str(text).unwrap();
+            assert_eq!(config.burst_threshold, expected, "input: {text:?}");
+        }
+
+        // Mixed with other keys; other defaults are kept.
+        let config = parse_config_str("skip_bursts = false\nburst_threshold = 8").unwrap();
+        assert!(!config.skip_bursts);
+        assert_eq!(config.burst_threshold, 8);
+        assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
+    }
+
+    #[test]
+    fn parse_config_burst_threshold_out_of_range() {
+        assert_eq!(
+            parse_config_str("burst_threshold = -1").unwrap_err(),
+            ConfigError::InvalidBurstThreshold(-1)
+        );
+        assert_eq!(
+            parse_config_str("burst_threshold = 65").unwrap_err(),
+            ConfigError::InvalidBurstThreshold(65)
+        );
+    }
+
+    #[test]
+    fn parse_config_burst_threshold_non_integer() {
+        // Strings, floats (even whole-valued ones), and booleans are rejected.
+        for text in [
+            "burst_threshold = \"12\"",
+            "burst_threshold = 12.0",
+            "burst_threshold = 12.5",
+            "burst_threshold = true",
+        ] {
+            let err = parse_config_str(text).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NonNumberValue {
+                    key: "burst_threshold".to_string()
+                },
+                "input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_config_invalid_syntax() {
         for bad in [
             "this is not toml",
@@ -639,6 +833,10 @@ template = \"x.ext\" # trailing comment
         assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
         assert_eq!(settings.log_level, LogLevel::Info);
         assert!(settings.skip_bursts);
+        assert_eq!(settings.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
+        assert_eq!(settings.burst_window_seconds, 2.0);
+        assert_eq!(settings.burst_threshold, DEFAULT_BURST_THRESHOLD);
+        assert_eq!(settings.burst_threshold, 12);
     }
 
     #[test]
@@ -808,6 +1006,48 @@ template = \"x.ext\" # trailing comment
         };
         let settings = resolve_settings(&config, &overrides).unwrap();
         assert!(settings.skip_bursts);
+    }
+
+    #[test]
+    fn resolve_burst_overrides_beat_config() {
+        let config = ConfigFile {
+            burst_window_seconds: 5.0,
+            burst_threshold: 30,
+            ..ConfigFile::default()
+        };
+
+        // Both overrides present: CLI wins for both.
+        let overrides = ConfigOverrides {
+            burst_window_seconds: Some(1.25),
+            burst_threshold: Some(8),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.burst_window_seconds, 1.25);
+        assert_eq!(settings.burst_threshold, 8);
+
+        // Only window override: threshold keeps the config value.
+        let overrides = ConfigOverrides {
+            burst_window_seconds: Some(0.0),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.burst_window_seconds, 0.0);
+        assert_eq!(settings.burst_threshold, 30);
+
+        // Only threshold override: window keeps the config value.
+        let overrides = ConfigOverrides {
+            burst_threshold: Some(64),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.burst_window_seconds, 5.0);
+        assert_eq!(settings.burst_threshold, 64);
+
+        // No overrides: config values are kept.
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.burst_window_seconds, 5.0);
+        assert_eq!(settings.burst_threshold, 30);
     }
 
     #[test]

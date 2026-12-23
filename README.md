@@ -95,8 +95,10 @@ What a run does:
 | `--folder-format <PATTERN>` | Override only the relative folder pattern. Use `.` to place files directly in the destination root. |
 | `--file-format <PATTERN>` | Override only the filename pattern, which must end in `.{ext}`. |
 | `--missing-date <skip\|mtime>` | Override the missing-date policy. |
-| `--skip-bursts` | Skip later frames of a burst (same photo capture second, camera Make/Model and source folder). This is the default. |
+| `--skip-bursts` | Enable burst/similar grouping (default). Later frames of a burst are skipped and the best-quality frame is kept. |
 | `--keep-bursts` | Import every burst frame instead of skipping later frames. Mutually exclusive with `--skip-bursts`. |
+| `--burst-window <SECONDS>` | Capture-time window used to find inferred burst candidates (default `2`; must be finite and non-negative). |
+| `--burst-threshold <DISTANCE>` | Maximum 64-bit perceptual-hash Hamming distance for inferred burst similarity, `0`–`64` (default `12`). |
 | `-h`, `--help` | Display complete usage, configuration values, naming tokens and examples without traversing or requiring ExifTool. |
 | `-V`, `--version` | Display `pixmov 0.1.0` without traversing. |
 
@@ -125,6 +127,8 @@ template = "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{
 missing_date = "skip"
 log_level = "info"
 skip_bursts = true
+burst_window_seconds = 2
+burst_threshold = 12
 ```
 
 | Key | Allowed values | Default |
@@ -133,9 +137,12 @@ skip_bursts = true
 | `missing_date` | `skip`, `mtime` | `skip` |
 | `log_level` | `info`, `skipped`, `error`, `issues` | `info` |
 | `skip_bursts` | boolean `true` / `false` | `true` |
+| `burst_window_seconds` | finite non-negative number | `2` |
+| `burst_threshold` | integer `0`–`64` | `12` |
 
-Unknown keys, malformed syntax, non-string values (except boolean
-`skip_bursts`) and invalid values fail before any media or log file is created. The conventional filename is
+Unknown keys, malformed syntax, wrong value types (except boolean
+`skip_bursts` and numeric burst keys) and invalid values fail before any media
+or log file is created. The conventional filename is
 `pixmov.conf`, but `--config` accepts any path regardless of extension.
 
 ## Naming templates
@@ -213,25 +220,49 @@ Capture date precedence and reported provenance:
 - Provider failures (missing ExifTool, unreadable file, malformed JSON, invalid
   media) are operational per-item failures, not missing dates.
 
-### Burst skipping
+### Burst and similar-photo detection
 
-Burst frames are often written with the same capture second and no sub-second
-EXIF component while still being distinct photos (different bytes). With
-`skip_bursts = true` (the default), Pixmov keeps the **first** photo frame in
-stable source path order and skips later frames that share all of:
+Burst frames are often written with the same or nearby capture time while
+still being distinct photos (different bytes). With `skip_bursts = true` (the
+default), Pixmov groups photos in two stages:
 
-- the same source relative folder,
-- the same capture second (`DateTimeOriginal` wall time truncated to seconds),
-- the same trimmed camera `Make` and `Model` (missing values match missing
-  values).
+1. **Explicit burst identifiers** — verified provider fields take priority:
+   Apple `BurstUUID` (`Apple:BurstUUID`), Google Camera
+   `XMP-GCamera:BurstID`, and `XMP-GCreations:CameraBurstID`. Photos sharing a
+   non-empty identifier (and camera identity) are grouped regardless of time
+   or visual difference.
+2. **Inferred bursts** — photos without an explicit identifier are grouped
+   only when they share the same camera identity (trimmed Make, Model and
+   Serial), their capture timestamps (including `SubSecTimeOriginal`) fall
+   within `burst_window_seconds`, and their 64-bit perceptual dHash values
+   differ by at most `burst_threshold` Hamming distance. Candidate discovery
+   is indexed by camera + time and only temporal neighbours are decoded.
+   Leader/representative clustering compares each candidate to a fixed cluster
+   anchor, preventing transitive chains of unrelated photos.
 
-Skipped frames are reported as `SKIP <source> [burst] -> <kept target>` and
-counted in the `Bursts` counter (and as skips for report filtering). Only
-photos participate; videos and files with missing dates are unaffected.
-Content duplicates still take precedence over burst handling, and existing
-destination files are never deleted. Disable burst skipping per run with
-`--keep-bursts` or persistently with `skip_bursts = false` in `pixmov.conf`.
-If the first frame fails, a later frame can become the kept representative.
+For every group of two or more frames, Pixmov chooses the **best-quality**
+frame using a heuristic from the thumbnail (Laplacian-variance sharpness,
+exposure and pixel resolution; ties break to stable source path order), keeps
+that frame, and skips the other frames. Skipped frames are reported as
+`SKIP <source> [burst] -> <kept target>` and counted in the `Bursts` counter.
+
+Visual features come from ExifTool embedded previews/thumbnails when present,
+falling back to the Rust `image` decoder for JPEG/PNG/TIFF; photos without
+decodeable pixels simply cannot participate in inferred grouping (explicit
+IDs still work). If a photo has no reliable capture timestamp (`mtime`
+fallback), visually matching frames are classified as **similar**, not burst:
+they are reported as `SKIP <source> [similar] -> <kept target>` and counted in
+the `Similar` counter.
+
+Only photos participate; videos and files with missing dates are unaffected.
+Content duplicates still take precedence over burst/similar grouping, and
+existing destination files are never deleted. If the kept frame fails, later
+frames can still be processed. Disable grouping per run with `--keep-bursts`
+or persistently with `skip_bursts = false` in `pixmov.conf`; tune inference
+with `--burst-window`/`--burst-threshold` or the matching config keys.
+Perceptual hashes, quality metrics, explicit burst IDs and relation markers
+(`burst`/`similar`) are persisted on kept destination files in the schema-v2
+index (`user_version = 2`; v1 indexes are migrated automatically).
 
 ## Duplicate detection, collisions and the SQLite cache
 
@@ -330,6 +361,7 @@ Status: completed
 Scanned: 7  Transferred: 3  Would transfer: 0
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
 Bursts: 0
+Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
 Elapsed: 0.012s
@@ -341,7 +373,8 @@ Elapsed: 0.012s
 | `transferred` | New files fully published (real run only). |
 | `would_transfer` | New files scheduled (dry run only). |
 | `duplicates` | Supported files skipped for verified matching content. |
-| `bursts` | Unique photo frames skipped after an earlier kept frame in the same burst group. |
+| `bursts` | Photo frames skipped in a detected burst group (explicit ID or inferred camera/time/visual match); the best-quality frame is kept. |
+| `similars` | Photo frames skipped after a visually similar frame when reliable capture timestamps are unavailable (`mtime` fallback); not counted as bursts. |
 | `unsupported` | Regular files with unlisted extensions. |
 | `missing_date` | Unique media skipped because no valid date was available. |
 | `special` | Symlinks and non-regular entries skipped. |
@@ -350,8 +383,8 @@ Elapsed: 0.012s
 | `bytes_transferred` | Payload bytes of files fully published this run. |
 | `bytes_planned` | Payload bytes of files scheduled by a dry run. |
 
-`scanned = transferred + would_transfer + duplicates + bursts + unsupported +
-missing_date + special + failed`. `run_errors` is separate. Status is
+`scanned = transferred + would_transfer + duplicates + bursts + similars +
+unsupported + missing_date + special + failed`. `run_errors` is separate. Status is
 `completed`, `partial-error`, or `interrupted`; exit codes are `0`, `1`, `130`.
 
 Item lines (console and reports):
@@ -361,6 +394,7 @@ COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-orig
 PLAN a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 SKIP b/IMG_0002.jpg [burst] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
+SKIP b/IMG_0003.jpg [similar] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 SKIP notes.txt [unsupported]
 SKIP unknown.png [missing-date]
 SKIP link [special]
@@ -378,7 +412,7 @@ level, start time and roots; the footer records end time, complete summary and
 index diagnostics regardless of filter. The report is filtered only by
 `log_level`/`--log-level`:
 
-| Level | Transfers / plans | Skips (duplicates, bursts, unsupported, missing-date, special) | File and run errors |
+| Level | Transfers / plans | Skips (duplicates, bursts, similars, unsupported, missing-date, special) | File and run errors |
 | --- | --- | --- | --- |
 | `info` (default) | Yes | Yes | Yes |
 | `skipped` | No | Yes | No |
@@ -412,9 +446,9 @@ The coverage gate requires `cargo-llvm-cov` and matching LLVM tools
 modules and run deterministically without ExifTool. Integration tests under
 `crates/pixmov-cli/tests/` invoke the compiled binary and require ExifTool plus
 the synthetic fixtures under `probe/fixtures/` and `probe/section8/` (regenerate
-them with `python3 probe/generate_fixtures.py` and
-`python3 probe/generate_section8.py`; requires `ffmpeg`, macOS `sips` and
-`exiftool`).
+them with `python3 probe/generate_fixtures.py`,
+`python3 probe/generate_section8.py` and `python3 probe/generate_burst_fixtures.py`;
+requires `ffmpeg`, macOS `sips` and `exiftool`).
 
 The large-collection benchmark (`python3 probe/benchmark.py`) builds a 100,000
 file nested destination, exercises cold/warm index reconciliation, digest cache
@@ -458,10 +492,17 @@ evidence to `evidence/pm-01e/benchmark.txt`.
 - **Files skipped as `[duplicate]` unexpectedly** — duplicates are based on full
   content, not names. Use `--dry-run` to see the existing path; only files with
   different bytes are copied.
-- **Burst frames skipped as `[burst]`** — by default later photos with the same
-  capture second, camera Make/Model and source folder are skipped after the
-  first frame is kept. Use `--keep-bursts` or `skip_bursts = false` to import
-  every frame. Already imported destination files are never deleted.
+- **Burst frames skipped as `[burst]`** — by default photos sharing an explicit
+  burst ID, or (inferred) the same camera identity, capture timestamps within
+  `burst_window_seconds` and perceptual hash distance within
+  `burst_threshold`, are grouped; the best-quality frame is kept and the rest
+  are skipped. Use `--keep-bursts` or `skip_bursts = false` to import every
+  frame; widen/narrow grouping with `--burst-window` and `--burst-threshold`.
+  Already imported destination files are never deleted.
+- **Frames skipped as `[similar]`** — these were visually matched after a kept
+  frame but lacked a reliable capture timestamp (for example `mtime`
+  fallback), so Pixmov conservatively labels them similar rather than burst.
+  Use `--keep-bursts` to import all frames.
 
 ## Scope and limitations
 

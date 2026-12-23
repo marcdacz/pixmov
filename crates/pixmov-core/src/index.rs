@@ -15,7 +15,7 @@ pub const INDEX_FILE_NAME: &str = "index.sqlite3";
 /// Name of the write lock file inside the state directory.
 pub const LOCK_FILE_NAME: &str = "lock";
 /// Schema version written by this build of pixmov.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Errors surfaced by destination fingerprint index operations.
 #[derive(Debug, thiserror::Error)]
@@ -236,7 +236,16 @@ CREATE TABLE media_files (
     mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec >= 0 AND mtime_nsec <= 999999999),
     ctime_sec INTEGER NOT NULL,
     ctime_nsec INTEGER NOT NULL CHECK (ctime_nsec >= 0 AND ctime_nsec <= 999999999),
-    blake3 BLOB CHECK (blake3 IS NULL OR length(blake3) = 32)
+    blake3 BLOB CHECK (blake3 IS NULL OR length(blake3) = 32),
+    perceptual_hash INTEGER,
+    perceptual_algo TEXT,
+    quality_score REAL,
+    quality_sharpness REAL,
+    quality_exposure REAL,
+    quality_pixels INTEGER,
+    burst_id TEXT,
+    relation TEXT,
+    related_path BLOB
 );
 CREATE INDEX media_files_size_hash ON media_files (size_bytes, blake3);
 ";
@@ -253,6 +262,40 @@ const V1_COLUMNS: [&str; 9] = [
     "ctime_nsec",
     "blake3",
 ];
+
+/// Expected column names of `media_files` in schema v2, in order.
+const V2_COLUMNS: [&str; 18] = [
+    "relative_path",
+    "size_bytes",
+    "device_id",
+    "file_id",
+    "mtime_sec",
+    "mtime_nsec",
+    "ctime_sec",
+    "ctime_nsec",
+    "blake3",
+    "perceptual_hash",
+    "perceptual_algo",
+    "quality_score",
+    "quality_sharpness",
+    "quality_exposure",
+    "quality_pixels",
+    "burst_id",
+    "relation",
+    "related_path",
+];
+
+/// Schema classification of an existing index database, as determined by
+/// [`inspect_schema`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaState {
+    /// No schema applied yet; the database is empty and needs initialization.
+    Fresh,
+    /// Valid schema v1 database; eligible for in-place migration to v2.
+    V1,
+    /// Valid schema v2 database, current for this build.
+    V2,
+}
 
 /// Open a destination fingerprint index, in memory or persistently on disk.
 pub struct Index {
@@ -273,8 +316,9 @@ impl Index {
         })
     }
 
-    /// Open (or create) the persistent index for `dest`. When `rebuild` is
-    /// set, a corrupt existing index is moved aside and recreated; an
+    /// Open (or create) the persistent index for `dest`. A schema v1 database
+    /// is migrated in place to the current schema before use. When `rebuild`
+    /// is set, a corrupt existing index is moved aside and recreated; an
     /// unsupported schema version is never recovered.
     pub fn open_persistent(dest: &Path, rebuild: bool) -> Result<Index, IndexError> {
         ensure_state_dir(dest)?;
@@ -284,12 +328,19 @@ impl Index {
             Ok(_) => {
                 let conn = Connection::open(&p).map_err(IndexError::map_sqlite)?;
                 match inspect_schema(&conn) {
-                    Ok(true) => {
+                    Ok(SchemaState::Fresh) => {
                         conn.execute_batch("PRAGMA journal_mode = DELETE;")
                             .map_err(IndexError::map_sqlite)?;
                         init_schema(&conn)?;
                     }
-                    Ok(false) => {
+                    Ok(SchemaState::V1) => {
+                        conn.execute_batch("PRAGMA journal_mode = DELETE;")
+                            .map_err(IndexError::map_sqlite)?;
+                        // Migrate before any rebuild-driven row deletion so a
+                        // failed migration never discards existing data.
+                        migrate_v1_to_v2(&conn)?;
+                    }
+                    Ok(SchemaState::V2) => {
                         conn.execute_batch("PRAGMA journal_mode = DELETE;")
                             .map_err(IndexError::map_sqlite)?;
                     }
@@ -371,9 +422,9 @@ fn init_schema(conn: &Connection) -> Result<(), IndexError> {
     Ok(())
 }
 
-/// Inspect an existing database. `Ok(true)` means fresh/empty and needs init;
-/// `Ok(false)` means a valid schema v1 database.
-fn inspect_schema(conn: &Connection) -> Result<bool, IndexError> {
+/// Inspect an existing database and classify it against the schemas this
+/// build knows about.
+fn inspect_schema(conn: &Connection) -> Result<SchemaState, IndexError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(IndexError::map_sqlite)?;
@@ -392,7 +443,7 @@ fn inspect_schema(conn: &Connection) -> Result<bool, IndexError> {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(IndexError::map_sqlite)?;
         return if names.is_empty() {
-            Ok(true)
+            Ok(SchemaState::Fresh)
         } else {
             Err(IndexError::Corrupt)
         };
@@ -424,16 +475,49 @@ fn inspect_schema(conn: &Connection) -> Result<bool, IndexError> {
         .map_err(IndexError::map_sqlite)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(IndexError::map_sqlite)?;
-    if columns.len() != V1_COLUMNS.len()
-        || columns
-            .iter()
-            .zip(V1_COLUMNS)
-            .any(|(got, want)| got != want)
+    let expected: &[&str] = if version == 1 {
+        &V1_COLUMNS
+    } else {
+        &V2_COLUMNS
+    };
+    if columns.len() != expected.len()
+        || columns.iter().zip(expected).any(|(got, want)| got != want)
     {
         Err(IndexError::Corrupt)
+    } else if version == 1 {
+        Ok(SchemaState::V1)
     } else {
-        Ok(false)
+        Ok(SchemaState::V2)
     }
+}
+
+/// Upgrade a schema v1 database in place to schema v2: add the new nullable
+/// columns to `media_files` and stamp `user_version`, all in one transaction.
+fn migrate_v1_to_v2(conn: &Connection) -> Result<(), IndexError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(IndexError::map_sqlite)?;
+    for (name, decl) in [
+        ("perceptual_hash", "INTEGER"),
+        ("perceptual_algo", "TEXT"),
+        ("quality_score", "REAL"),
+        ("quality_sharpness", "REAL"),
+        ("quality_exposure", "REAL"),
+        ("quality_pixels", "INTEGER"),
+        ("burst_id", "TEXT"),
+        ("relation", "TEXT"),
+        ("related_path", "BLOB"),
+    ] {
+        tx.execute(
+            &format!("ALTER TABLE media_files ADD COLUMN {name} {decl}"),
+            [],
+        )
+        .map_err(IndexError::map_sqlite)?;
+    }
+    tx.pragma_update(None, "user_version", 2)
+        .map_err(IndexError::map_sqlite)?;
+    tx.commit().map_err(IndexError::map_sqlite)?;
+    Ok(())
 }
 
 /// Move a corrupt index (and its journal, if present) aside into the state
@@ -505,12 +589,12 @@ pub fn open_for_dry_run(dest: &Path, rebuild: bool) -> Result<Index, IndexError>
         }
     };
     match inspect_schema(&conn) {
-        Ok(true) => Index::open_in_memory(),
-        Ok(false) => {
+        Ok(SchemaState::Fresh) => Index::open_in_memory(),
+        Ok(state @ (SchemaState::V1 | SchemaState::V2)) => {
             if rebuild {
                 return Index::open_in_memory();
             }
-            let mem = copy_index_rows(&conn)?;
+            let mem = copy_index_rows(&conn, state)?;
             drop(conn);
             Ok(mem)
         }
@@ -524,31 +608,93 @@ pub fn open_for_dry_run(dest: &Path, rebuild: bool) -> Result<Index, IndexError>
     }
 }
 
-/// Copy every row of a readable schema v1 index into a fresh in-memory index
-/// inside one transaction. Rows whose device/file identifiers are not
-/// canonical non-negative u64 values are skipped (filesystem reconciliation
-/// will re-discover them); digests whose length is not 32 bytes become NULL.
-fn copy_index_rows(src: &Connection) -> Result<Index, IndexError> {
+/// SELECT statement for schema v1 sources: the nine legacy columns only.
+const COPY_SELECT_V1_SQL: &str = "\
+SELECT relative_path, size_bytes, device_id, file_id, mtime_sec, mtime_nsec, \
+ ctime_sec, ctime_nsec, blake3 FROM media_files";
+
+/// SELECT statement for schema v2 sources: all eighteen columns.
+const COPY_SELECT_V2_SQL: &str = "\
+SELECT relative_path, size_bytes, device_id, file_id, mtime_sec, mtime_nsec, \
+ ctime_sec, ctime_nsec, blake3, perceptual_hash, perceptual_algo, quality_score, \
+ quality_sharpness, quality_exposure, quality_pixels, burst_id, relation, related_path \
+ FROM media_files";
+
+/// One source row parsed during a dry-run snapshot copy. Feature fields are
+/// `None` for schema v1 sources, which have no feature columns.
+struct CopiedRow {
+    path_bytes: Vec<u8>,
+    size: i64,
+    device: String,
+    file: String,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    blake3: Option<Vec<u8>>,
+    perceptual_hash: Option<u64>,
+    perceptual_algo: Option<String>,
+    quality_score: Option<f64>,
+    quality_sharpness: Option<f64>,
+    quality_exposure: Option<f64>,
+    quality_pixels: Option<u64>,
+    burst_id: Option<String>,
+    relation: Option<String>,
+    related_path: Option<Vec<u8>>,
+}
+
+/// Copy every row of a readable schema v1 or v2 index into a fresh in-memory
+/// index inside one transaction. Schema v2 sources carry all eighteen columns
+/// over, including the stored features; schema v1 sources carry the nine
+/// legacy columns only, with every feature column NULL in the copy. Rows
+/// whose device/file identifiers are not canonical non-negative u64 values
+/// are skipped (filesystem reconciliation will re-discover them); digests
+/// whose length is not 32 bytes become NULL. A stored pixel count that is
+/// negative becomes NULL rather than skipping the row.
+fn copy_index_rows(src: &Connection, state: SchemaState) -> Result<Index, IndexError> {
     let mut mem = Index::open_in_memory()?;
-    let mut select = src
-        .prepare(
-            "SELECT relative_path, size_bytes, device_id, file_id, mtime_sec, mtime_nsec, \
-             ctime_sec, ctime_nsec, blake3 FROM media_files",
-        )
-        .map_err(IndexError::map_sqlite)?;
+    let select_sql = match state {
+        SchemaState::V1 => COPY_SELECT_V1_SQL,
+        SchemaState::V2 => COPY_SELECT_V2_SQL,
+        SchemaState::Fresh => unreachable!("fresh schemas have no rows to copy"),
+    };
+    let mut select = src.prepare(select_sql).map_err(IndexError::map_sqlite)?;
     let rows = select
         .query_map([], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<Vec<u8>>>(8)?,
-            ))
+            let mut copied = CopiedRow {
+                path_bytes: row.get(0)?,
+                size: row.get(1)?,
+                device: row.get(2)?,
+                file: row.get(3)?,
+                mtime_sec: row.get(4)?,
+                mtime_nsec: row.get(5)?,
+                ctime_sec: row.get(6)?,
+                ctime_nsec: row.get(7)?,
+                blake3: row.get(8)?,
+                perceptual_hash: None,
+                perceptual_algo: None,
+                quality_score: None,
+                quality_sharpness: None,
+                quality_exposure: None,
+                quality_pixels: None,
+                burst_id: None,
+                relation: None,
+                related_path: None,
+            };
+            if state == SchemaState::V2 {
+                copied.perceptual_hash = row.get::<_, Option<i64>>(9)?.map(|h| h as u64);
+                copied.perceptual_algo = row.get(10)?;
+                copied.quality_score = row.get(11)?;
+                copied.quality_sharpness = row.get(12)?;
+                copied.quality_exposure = row.get(13)?;
+                copied.quality_pixels = row
+                    .get::<_, Option<i64>>(14)?
+                    .and_then(|v| u64::try_from(v).ok());
+                copied.burst_id = row.get(15)?;
+                copied.relation = row.get(16)?;
+                copied.related_path = row.get(17)?;
+            }
+            Ok(copied)
         })
         .map_err(IndexError::map_sqlite)?;
     let tx = mem.conn.transaction().map_err(IndexError::map_sqlite)?;
@@ -556,29 +702,21 @@ fn copy_index_rows(src: &Connection) -> Result<Index, IndexError> {
         let mut insert = tx
             .prepare(
                 "INSERT OR REPLACE INTO media_files (relative_path, size_bytes, device_id, \
-                 file_id, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 file_id, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3, \
+                 perceptual_hash, perceptual_algo, quality_score, quality_sharpness, \
+                 quality_exposure, quality_pixels, burst_id, relation, related_path) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .map_err(IndexError::map_sqlite)?;
         for row in rows {
-            let (
-                path_bytes,
-                size,
-                device,
-                file,
-                mtime_sec,
-                mtime_nsec,
-                ctime_sec,
-                ctime_nsec,
-                blake3,
-            ) = row.map_err(IndexError::map_sqlite)?;
-            let Ok(device_id) = device.parse::<u64>() else {
+            let row = row.map_err(IndexError::map_sqlite)?;
+            let Ok(device_id) = row.device.parse::<u64>() else {
                 continue;
             };
-            let Ok(file_id) = file.parse::<u64>() else {
+            let Ok(file_id) = row.file.parse::<u64>() else {
                 continue;
             };
-            let digest: Option<[u8; 32]> = match blake3 {
+            let digest: Option<[u8; 32]> = match row.blake3 {
                 Some(bytes) if bytes.len() == 32 => {
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(&bytes);
@@ -588,15 +726,24 @@ fn copy_index_rows(src: &Connection) -> Result<Index, IndexError> {
             };
             insert
                 .execute(params![
-                    path_bytes,
-                    size,
+                    row.path_bytes,
+                    row.size,
                     device_id.to_string(),
                     file_id.to_string(),
-                    mtime_sec,
-                    mtime_nsec,
-                    ctime_sec,
-                    ctime_nsec,
+                    row.mtime_sec,
+                    row.mtime_nsec,
+                    row.ctime_sec,
+                    row.ctime_nsec,
                     digest.map(|d| d.to_vec()),
+                    row.perceptual_hash.map(|h| h as i64),
+                    row.perceptual_algo,
+                    row.quality_score,
+                    row.quality_sharpness,
+                    row.quality_exposure,
+                    row.quality_pixels.map(|p| p as i64),
+                    row.burst_id,
+                    row.relation,
+                    row.related_path,
                 ])
                 .map_err(IndexError::map_sqlite)?;
         }
@@ -619,7 +766,8 @@ impl Index {
     /// When `clear_first` is set, every indexed row is discarded before the
     /// inventory is applied. Indexed rows absent from `entries` are removed;
     /// rows with an unchanged signature keep their cached digest, and rows
-    /// whose signature differs have their digest invalidated.
+    /// whose signature differs have their digest and stored features
+    /// invalidated.
     pub fn reconcile(
         &mut self,
         entries: &[crate::scan::DestinationEntry],
@@ -658,7 +806,10 @@ impl Index {
                 .prepare(
                     "UPDATE media_files SET size_bytes = ?1, device_id = ?2, file_id = ?3, \
                      mtime_sec = ?4, mtime_nsec = ?5, ctime_sec = ?6, ctime_nsec = ?7, \
-                     blake3 = NULL WHERE relative_path = ?8",
+                     blake3 = NULL, perceptual_hash = NULL, perceptual_algo = NULL, \
+                     quality_score = NULL, quality_sharpness = NULL, quality_exposure = NULL, \
+                     quality_pixels = NULL, burst_id = NULL, relation = NULL, \
+                     related_path = NULL WHERE relative_path = ?8",
                 )
                 .map_err(IndexError::map_sqlite)?;
 
@@ -767,14 +918,19 @@ impl Index {
 // Part 5: size/digest queries and digest caching for transfer planning.
 
 /// Upsert shared by the digest-caching methods: refresh the signature
-/// columns and store the digest, keyed on the relative path.
+/// columns and store the digest, keyed on the relative path. Any previously
+/// cached digest and stored features are cleared, because new content
+/// invalidates them; [`Index::update_features`] then records fresh features.
 const CACHE_DIGEST_UPSERT_SQL: &str = "\
 INSERT INTO media_files (relative_path, size_bytes, device_id, file_id, mtime_sec, mtime_nsec, \
  ctime_sec, ctime_nsec, blake3) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
  ON CONFLICT(relative_path) DO UPDATE SET size_bytes = excluded.size_bytes, \
  device_id = excluded.device_id, file_id = excluded.file_id, mtime_sec = excluded.mtime_sec, \
  mtime_nsec = excluded.mtime_nsec, ctime_sec = excluded.ctime_sec, \
- ctime_nsec = excluded.ctime_nsec, blake3 = excluded.blake3";
+ ctime_nsec = excluded.ctime_nsec, blake3 = excluded.blake3, \
+ perceptual_hash = NULL, perceptual_algo = NULL, quality_score = NULL, \
+ quality_sharpness = NULL, quality_exposure = NULL, quality_pixels = NULL, \
+ burst_id = NULL, relation = NULL, related_path = NULL";
 
 /// Column layout of a `media_files` row fetched from the index.
 type IndexRowTuple = (
@@ -912,7 +1068,8 @@ impl Index {
     }
 
     /// Record a new signature for `relative_path`, invalidating its cached
-    /// digest. When `new_signature` is `None`, the row is removed instead.
+    /// digest and stored features. When `new_signature` is `None`, the row is
+    /// removed instead.
     pub fn invalidate(
         &mut self,
         relative_path: &Path,
@@ -925,7 +1082,10 @@ impl Index {
                     .execute(
                         "UPDATE media_files SET size_bytes = ?1, device_id = ?2, file_id = ?3, \
                          mtime_sec = ?4, mtime_nsec = ?5, ctime_sec = ?6, ctime_nsec = ?7, \
-                         blake3 = NULL WHERE relative_path = ?8",
+                         blake3 = NULL, perceptual_hash = NULL, perceptual_algo = NULL, \
+                         quality_score = NULL, quality_sharpness = NULL, quality_exposure = NULL, \
+                         quality_pixels = NULL, burst_id = NULL, relation = NULL, \
+                         related_path = NULL WHERE relative_path = ?8",
                         params![
                             sig.size_bytes as i64,
                             sig.device_id.to_string(),
@@ -952,7 +1112,9 @@ impl Index {
     }
 
     /// Cache the blake3 `digest` for `relative_path` together with its current
-    /// signature, replacing any existing row for that path.
+    /// signature, replacing any existing row for that path. Storing a digest
+    /// for an already indexed path also clears any previously stored features,
+    /// since the cached content has changed.
     pub fn cache_digest(
         &mut self,
         relative_path: &Path,
@@ -1023,6 +1185,170 @@ impl Index {
     }
 }
 
+// Part 6: stored feature persistence — perceptual hash, quality metrics, and
+// burst relation fields carried on indexed media rows.
+
+/// Visual and burst features persisted for one indexed media file. Every
+/// field is optional: files that have not been analyzed carry `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredFeatures {
+    /// 64-bit perceptual hash (dHash) of the frame.
+    pub perceptual_hash: Option<u64>,
+    /// Algorithm identifier that produced [`StoredFeatures::perceptual_hash`].
+    pub perceptual_algo: Option<String>,
+    /// Composite quality score.
+    pub quality_score: Option<f64>,
+    /// Sharpness metric (Laplacian variance over the thumbnail).
+    pub quality_sharpness: Option<f64>,
+    /// Exposure metric (mean luma versus mid-gray).
+    pub quality_exposure: Option<f64>,
+    /// Total pixel count of the original image.
+    pub quality_pixels: Option<u64>,
+    /// Burst this frame belongs to, when part of one.
+    pub burst_id: Option<String>,
+    /// Relation of this frame to its burst (for example `"burst"`).
+    pub relation: Option<String>,
+    /// Path of the related frame (for example the chosen burst frame),
+    /// relative to the destination root.
+    pub related_path: Option<PathBuf>,
+}
+
+impl StoredFeatures {
+    /// Build stored features from analyzed visual features. Burst-relation
+    /// fields are left unset; they are filled in by burst grouping.
+    pub fn from_visual(features: &crate::burst::VisualFeatures) -> Self {
+        Self {
+            perceptual_hash: Some(features.hash),
+            perceptual_algo: Some(crate::burst::PERCEPTUAL_ALGO.to_string()),
+            quality_score: Some(features.quality.score),
+            quality_sharpness: Some(features.quality.sharpness),
+            quality_exposure: Some(features.quality.exposure),
+            quality_pixels: Some(features.quality.resolution),
+            burst_id: None,
+            relation: None,
+            related_path: None,
+        }
+    }
+}
+
+/// Tuple layout of the nine feature columns of a `media_files` row.
+type StoredFeatureTuple = (
+    Option<i64>,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<Vec<u8>>,
+);
+
+/// Write the nine feature columns, keyed on the relative path.
+const UPDATE_FEATURES_SQL: &str = "\
+UPDATE media_files SET perceptual_hash = ?1, perceptual_algo = ?2, quality_score = ?3, \
+ quality_sharpness = ?4, quality_exposure = ?5, quality_pixels = ?6, burst_id = ?7, \
+ relation = ?8, related_path = ?9 WHERE relative_path = ?10";
+
+/// Read the nine feature columns for one relative path.
+const SELECT_FEATURES_SQL: &str = "\
+SELECT perceptual_hash, perceptual_algo, quality_score, quality_sharpness, \
+ quality_exposure, quality_pixels, burst_id, relation, related_path \
+ FROM media_files WHERE relative_path = ?1";
+
+impl Index {
+    /// Persist `features` for `relative_path`. The perceptual hash is stored
+    /// as a bit-cast signed integer; a pixel count that does not fit a SQLite
+    /// integer is rejected. Updating an unindexed path is a no-op.
+    pub fn update_features(
+        &mut self,
+        relative_path: &Path,
+        features: &StoredFeatures,
+    ) -> Result<(), IndexError> {
+        let pixels = match features.quality_pixels {
+            Some(pixels) => Some(
+                i64::try_from(pixels)
+                    .map_err(|_| IndexError::Sqlite("quality pixel count out of range".into()))?,
+            ),
+            None => None,
+        };
+        let blob = relative_to_blob(relative_path);
+        self.conn
+            .execute(
+                UPDATE_FEATURES_SQL,
+                params![
+                    features.perceptual_hash.map(|h| h as i64),
+                    features.perceptual_algo,
+                    features.quality_score,
+                    features.quality_sharpness,
+                    features.quality_exposure,
+                    pixels,
+                    features.burst_id,
+                    features.relation,
+                    features.related_path.as_deref().map(relative_to_blob),
+                    &blob[..],
+                ],
+            )
+            .map_err(IndexError::map_sqlite)?;
+        Ok(())
+    }
+
+    /// Read the stored features for `relative_path`, or `None` when that
+    /// path is not indexed. A negative stored pixel count is corruption.
+    pub fn features_for_path(
+        &self,
+        relative_path: &Path,
+    ) -> Result<Option<StoredFeatures>, IndexError> {
+        let blob = relative_to_blob(relative_path);
+        let row: Option<StoredFeatureTuple> = self
+            .conn
+            .query_row(SELECT_FEATURES_SQL, params![&blob[..]], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })
+            .optional()
+            .map_err(IndexError::map_sqlite)?;
+        let Some((
+            perceptual_hash,
+            perceptual_algo,
+            quality_score,
+            quality_sharpness,
+            quality_exposure,
+            quality_pixels,
+            burst_id,
+            relation,
+            related_path,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let quality_pixels = match quality_pixels {
+            Some(pixels) => Some(u64::try_from(pixels).map_err(|_| IndexError::Corrupt)?),
+            None => None,
+        };
+        Ok(Some(StoredFeatures {
+            perceptual_hash: perceptual_hash.map(|h| h as u64),
+            perceptual_algo,
+            quality_score,
+            quality_sharpness,
+            quality_exposure,
+            quality_pixels,
+            burst_id,
+            relation,
+            related_path: related_path.map(relative_from_blob),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests_state {
     use super::*;
@@ -1046,7 +1372,7 @@ mod tests_state {
     fn error_codes_and_map_sqlite() {
         assert_eq!(IndexError::Corrupt.code(), "INDEX_CORRUPT");
         assert_eq!(
-            IndexError::UnsupportedSchema(2).code(),
+            IndexError::UnsupportedSchema(3).code(),
             "INDEX_SCHEMA_UNSUPPORTED"
         );
         assert_eq!(IndexError::Busy.code(), "INDEX_BUSY");
@@ -1241,7 +1567,7 @@ mod tests_open {
             .unwrap();
         assert_eq!(
             columns,
-            V1_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
+            V2_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
         );
         drop(stmt);
         drop(conn);
@@ -1263,7 +1589,7 @@ mod tests_open {
         let idx = Index::open_persistent(dest, false).unwrap();
         assert_eq!(idx.count_rows().unwrap(), 0);
         drop(idx);
-        assert_eq!(raw_user_version(&index_path(dest)), 1);
+        assert_eq!(raw_user_version(&index_path(dest)), 2);
     }
 
     #[test]
@@ -1272,12 +1598,12 @@ mod tests_open {
         let dest = tmp.path();
         ensure_state_dir(dest).unwrap();
         let conn = Connection::open(index_path(dest)).unwrap();
-        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
         drop(conn);
         for rebuild in [false, true] {
             assert!(matches!(
                 Index::open_persistent(dest, rebuild),
-                Err(IndexError::UnsupportedSchema(2))
+                Err(IndexError::UnsupportedSchema(3))
             ));
         }
         assert!(index_path(dest).exists());
@@ -1323,7 +1649,7 @@ mod tests_open {
         let idx = Index::open_persistent(dest, true).unwrap();
         assert_eq!(idx.count_rows().unwrap(), 0);
         drop(idx);
-        assert_eq!(raw_user_version(&index_path(dest)), 1);
+        assert_eq!(raw_user_version(&index_path(dest)), 2);
         let backups: Vec<PathBuf> = fs::read_dir(state_dir(dest))
             .unwrap()
             .filter_map(Result::ok)
@@ -1338,6 +1664,71 @@ mod tests_open {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), original);
+        assert!(validate_state_dir(dest).is_ok());
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_preserving_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        ensure_state_dir(dest).unwrap();
+        {
+            let conn = Connection::open(index_path(dest)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE media_files (
+                    relative_path BLOB NOT NULL PRIMARY KEY,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    device_id TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    mtime_sec INTEGER NOT NULL,
+                    mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec >= 0 AND mtime_nsec <= 999999999),
+                    ctime_sec INTEGER NOT NULL,
+                    ctime_nsec INTEGER NOT NULL CHECK (ctime_nsec >= 0 AND ctime_nsec <= 999999999),
+                    blake3 BLOB CHECK (blake3 IS NULL OR length(blake3) = 32)
+                );
+                CREATE INDEX media_files_size_hash ON media_files (size_bytes, blake3);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_files (relative_path, size_bytes, device_id, file_id, \
+                 mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3) \
+                 VALUES (?1, 100, '1', '2', 1, 2, 3, 4, ?2)",
+                rusqlite::params![&b"clip.mov"[..], &[7u8; 32][..]],
+            )
+            .unwrap();
+        }
+        let idx = Index::open_persistent(dest, false).unwrap();
+        let row = idx.row_for_path(Path::new("clip.mov")).unwrap().unwrap();
+        assert_eq!(row.relative_path, PathBuf::from("clip.mov"));
+        assert_eq!(
+            row.signature,
+            FileSignature {
+                size_bytes: 100,
+                device_id: 1,
+                file_id: 2,
+                mtime_sec: 1,
+                mtime_nsec: 2,
+                ctime_sec: 3,
+                ctime_nsec: 4,
+            }
+        );
+        assert_eq!(row.digest, Some([7u8; 32]));
+        drop(idx);
+        assert_eq!(raw_user_version(&index_path(dest)), 2);
+        let conn = Connection::open(index_path(dest)).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(media_files)").unwrap();
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            V2_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
+        );
+        drop(stmt);
+        drop(conn);
         assert!(validate_state_dir(dest).is_ok());
     }
 }
@@ -1794,15 +2185,15 @@ mod tests_dry_run {
         let dest = tmp.path();
         ensure_state_dir(dest).unwrap();
         let conn = Connection::open(index_path(dest)).unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
         drop(conn);
         assert!(matches!(
             open_for_dry_run(dest, false),
-            Err(IndexError::UnsupportedSchema(2))
+            Err(IndexError::UnsupportedSchema(3))
         ));
         assert!(matches!(
             open_for_dry_run(dest, true),
-            Err(IndexError::UnsupportedSchema(2))
+            Err(IndexError::UnsupportedSchema(3))
         ));
         let tmp2 = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
@@ -1824,6 +2215,41 @@ mod tests_dry_run {
         drop(idx);
         let idx2 = open_for_dry_run(dest, false).unwrap();
         assert_eq!(idx2.count_rows().unwrap(), 0);
+    }
+
+    #[test]
+    fn dry_run_snapshot_preserves_v2_features() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        let mut idx = Index::open_persistent(dest, false).unwrap();
+        idx.reconcile(&[entry("a.jpg", sig(10, 1, 1))], false)
+            .unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 1), &[1u8; 32])
+            .unwrap();
+        let features = StoredFeatures {
+            perceptual_hash: Some(0x1234),
+            perceptual_algo: Some("dhash64-v1".into()),
+            quality_score: Some(1.5),
+            quality_sharpness: Some(2.0),
+            quality_exposure: Some(0.8),
+            quality_pixels: Some(100),
+            burst_id: Some("bid".into()),
+            relation: Some("burst".into()),
+            related_path: Some(PathBuf::from("kept.jpg")),
+        };
+        idx.update_features(Path::new("a.jpg"), &features).unwrap();
+        drop(idx);
+        let before = snapshot(&state_dir(dest));
+        let ro = open_for_dry_run(dest, false).unwrap();
+        assert_eq!(
+            ro.features_for_path(Path::new("a.jpg")).unwrap(),
+            Some(features)
+        );
+        assert_eq!(
+            ro.row_for_path(Path::new("a.jpg")).unwrap().unwrap().digest,
+            Some([1u8; 32])
+        );
+        assert_eq!(snapshot(&state_dir(dest)), before);
     }
 }
 
@@ -1892,5 +2318,154 @@ mod tests_robustness {
         let row = idx.row_for_path(Path::new("a.jpg")).unwrap().unwrap();
         assert_eq!(row.digest, Some([1u8; 32]));
         assert!(idx.row_for_path(Path::new("b.jpg")).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests_features {
+    use super::*;
+
+    fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
+        FileSignature {
+            size_bytes: size,
+            device_id: 1,
+            file_id: 2,
+            mtime_sec: mtime,
+            mtime_nsec: 0,
+            ctime_sec: ctime,
+            ctime_nsec: 0,
+        }
+    }
+
+    #[test]
+    fn features_roundtrip() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let entry = crate::scan::DestinationEntry {
+            relative_path: PathBuf::from("a.jpg"),
+            signature: sig(100, 1, 3),
+        };
+        idx.reconcile(&[entry], false).unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 3), &[1u8; 32])
+            .unwrap();
+        let vf = crate::burst::VisualFeatures {
+            hash: 0x1234_5678_9abc_def0,
+            quality: crate::burst::Quality {
+                sharpness: 1.5,
+                exposure: 0.75,
+                resolution: 100,
+                score: 9.0,
+            },
+        };
+        let mut features = StoredFeatures::from_visual(&vf);
+        features.burst_id = Some("burst-1".to_string());
+        features.relation = Some("burst".to_string());
+        features.related_path = Some(PathBuf::from("kept.jpg"));
+        idx.update_features(Path::new("a.jpg"), &features).unwrap();
+        assert_eq!(
+            idx.features_for_path(Path::new("a.jpg")).unwrap(),
+            Some(features)
+        );
+        assert!(idx
+            .features_for_path(Path::new("missing.jpg"))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn update_features_changes_values() {
+        let mut idx = Index::open_in_memory().unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(100, 1, 1), &[1u8; 32])
+            .unwrap();
+        let first = StoredFeatures {
+            perceptual_hash: Some(11),
+            perceptual_algo: Some(crate::burst::PERCEPTUAL_ALGO.to_string()),
+            quality_score: Some(9.0),
+            quality_sharpness: Some(1.5),
+            quality_exposure: Some(0.75),
+            quality_pixels: Some(100),
+            ..StoredFeatures::default()
+        };
+        idx.update_features(Path::new("a.jpg"), &first).unwrap();
+        let second = StoredFeatures {
+            perceptual_hash: Some(22),
+            ..StoredFeatures::default()
+        };
+        idx.update_features(Path::new("a.jpg"), &second).unwrap();
+        assert!(idx
+            .update_features(Path::new("missing.jpg"), &second)
+            .is_ok());
+        assert_eq!(
+            idx.features_for_path(Path::new("a.jpg")).unwrap(),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn clearing_paths_reset_features() {
+        let mut idx = Index::open_in_memory().unwrap();
+        idx.reconcile(
+            &[crate::scan::DestinationEntry {
+                relative_path: PathBuf::from("a.jpg"),
+                signature: sig(10, 1, 1),
+            }],
+            false,
+        )
+        .unwrap();
+        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 1), &[1u8; 32])
+            .unwrap();
+        let features = StoredFeatures {
+            perceptual_hash: Some(5),
+            relation: Some("burst".into()),
+            ..StoredFeatures::default()
+        };
+        idx.update_features(Path::new("a.jpg"), &features).unwrap();
+        // A changed signature clears both the digest and the features.
+        idx.reconcile(
+            &[crate::scan::DestinationEntry {
+                relative_path: PathBuf::from("a.jpg"),
+                signature: sig(10, 1, 2),
+            }],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            idx.features_for_path(Path::new("a.jpg")).unwrap(),
+            Some(StoredFeatures::default())
+        );
+        assert_eq!(
+            idx.row_for_path(Path::new("a.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            None
+        );
+        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 2), &[1u8; 32])
+            .unwrap();
+        idx.update_features(Path::new("a.jpg"), &features).unwrap();
+        // Invalidation clears the features but records the new signature.
+        idx.invalidate(Path::new("a.jpg"), Some(&sig(10, 1, 3)))
+            .unwrap();
+        assert_eq!(
+            idx.features_for_path(Path::new("a.jpg")).unwrap(),
+            Some(StoredFeatures::default())
+        );
+        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 3), &[1u8; 32])
+            .unwrap();
+        idx.update_features(Path::new("a.jpg"), &features).unwrap();
+        // Re-caching a digest for an indexed path clears the features while
+        // keeping the fresh digest.
+        idx.cache_digest(Path::new("a.jpg"), &sig(10, 1, 4), &[9u8; 32])
+            .unwrap();
+        assert_eq!(
+            idx.features_for_path(Path::new("a.jpg")).unwrap(),
+            Some(StoredFeatures::default())
+        );
+        assert_eq!(
+            idx.row_for_path(Path::new("a.jpg"))
+                .unwrap()
+                .unwrap()
+                .digest,
+            Some([9u8; 32])
+        );
     }
 }

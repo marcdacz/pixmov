@@ -1,5 +1,6 @@
 //! Run setup: options, resolved roots, and event/result plumbing.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -12,7 +13,9 @@ use chrono::Utc;
 use crate::config::{LogLevel, MissingDatePolicy};
 use crate::duplicate::{check_duplicate, DuplicateError, DuplicateOutcome};
 use crate::duplicate::{compare_files, hash_file, virtual_signature};
-use crate::index::{acquire_lock, open_for_dry_run, DestinationLock, Index, IndexError};
+use crate::index::{
+    acquire_lock, open_for_dry_run, DestinationLock, Index, IndexError, StoredFeatures,
+};
 use crate::metadata::CaptureDate;
 use crate::metadata::{
     lowercase_extension, select_capture_date, validate_media_format, MediaKind, MetadataProvider,
@@ -45,6 +48,8 @@ pub struct RunOptions {
     pub log_level: LogLevel,
     pub missing_date: MissingDatePolicy,
     pub template: NameTemplate,
+    pub burst_window_seconds: f64,
+    pub burst_threshold: u32,
 }
 
 /// An error raised while preparing a run, with a stable machine-readable code.
@@ -84,6 +89,8 @@ pub struct PreparedRun {
     pub log_level: LogLevel,
     pub missing_date: MissingDatePolicy,
     pub template: NameTemplate,
+    pub burst_window_seconds: f64,
+    pub burst_threshold: u32,
 }
 
 /// Receives per-item and per-run-error events during a transfer.
@@ -415,6 +422,8 @@ pub fn validate_setup(
         log_level: options.log_level,
         missing_date: options.missing_date,
         template: options.template.clone(),
+        burst_window_seconds: options.burst_window_seconds,
+        burst_threshold: options.burst_threshold,
     })
 }
 
@@ -525,43 +534,6 @@ fn setup_environment(
     Ok((index, lock, entries))
 }
 
-/// Identity of a burst group: the directory, capture second, and camera
-/// make/model of one item. Used to decide which items belong to the same
-/// burst.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BurstKey {
-    directory: PathBuf,
-    second: chrono::NaiveDateTime,
-    make: Option<String>,
-    model: Option<String>,
-}
-
-/// Normalize a camera identity field: trim surrounding whitespace and treat
-/// empty strings as absent.
-fn camera_identity(value: Option<&str>) -> Option<String> {
-    value
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Build the burst-group key for one item: its source parent directory, the
-/// capture second, and the trimmed camera make/model.
-fn burst_key_for(
-    source_relative: &Path,
-    date: &crate::metadata::CaptureDate,
-    raw: &crate::metadata::RawMetadata,
-) -> BurstKey {
-    BurstKey {
-        directory: source_relative
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .to_path_buf(),
-        second: date.datetime,
-        make: camera_identity(raw.camera_make.as_deref()),
-        model: camera_identity(raw.camera_model.as_deref()),
-    }
-}
-
 /// Shared state threaded through the transfer engine for one run.
 struct EngineState<'a> {
     prepared: &'a PreparedRun,
@@ -571,7 +543,6 @@ struct EngineState<'a> {
     diagnostics: IndexDiagnostics,
     timings: Timings,
     counters: RunCounters,
-    burst_seen: std::collections::HashMap<BurstKey, PathBuf>,
     last_success_target: Option<PathBuf>,
     sink: &'a mut dyn EventSink,
     cancel: &'a AtomicBool,
@@ -596,6 +567,7 @@ impl EngineState<'_> {
             }
             ItemStatus::Duplicate { .. }
             | ItemStatus::Burst { .. }
+            | ItemStatus::Similar { .. }
             | ItemStatus::Unsupported
             | ItemStatus::MissingDate
             | ItemStatus::Special
@@ -627,6 +599,135 @@ impl EngineState<'_> {
                 false
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-phase photo burst planning.
+// ---------------------------------------------------------------------------
+
+/// How one photo relates to the kept frame of its burst group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelationKind {
+    Burst,
+    Similar,
+}
+
+/// One source photo staged for two-phase planning, carrying everything the
+/// second phase needs: identity, metadata, and the planned target.
+#[derive(Debug, Clone)]
+struct PlannedPhoto {
+    source_relative: PathBuf,
+    source_abs: PathBuf,
+    source_sig: FileSignature,
+    preflight_digest: Option<[u8; 32]>,
+    rendered: PathBuf,
+    date: crate::metadata::CaptureDate,
+    raw: crate::metadata::RawMetadata,
+    explicit_burst_id: Option<String>,
+    camera: (Option<String>, Option<String>, Option<String>),
+    timestamp: chrono::NaiveDateTime,
+    reliable_capture: bool,
+    features: Option<crate::burst::VisualFeatures>,
+    reserved_target: Option<PathBuf>,
+    relation: Option<RelationKind>,
+}
+
+/// The role a planned photo will play once its burst group is resolved.
+#[derive(Debug, Clone)]
+enum PhotoRole {
+    Keep,
+    Burst {
+        kept_target: PathBuf,
+    },
+    Similar {
+        kept_target: PathBuf,
+    },
+    Skipped {
+        relation: RelationKind,
+        kept_index: usize,
+    },
+}
+
+/// One entry of the run plan: either a fully resolved item outcome, or a
+/// pending photo awaiting burst-group resolution.
+// Boxing the pending variant would change the planned shape; the size
+// difference is acceptable.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+enum PhotoPlan {
+    Item(ItemRecord),
+    Pending {
+        photo: PlannedPhoto,
+        role: PhotoRole,
+    },
+}
+
+/// Normalize an identity field: trim surrounding whitespace and treat empty
+/// strings as absent.
+fn normalized_identity(value: Option<&str>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Build the camera identity key for burst grouping: trimmed make, model,
+/// and serial number.
+fn camera_identity_key(
+    raw: &crate::metadata::RawMetadata,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        normalized_identity(raw.camera_make.as_deref()),
+        normalized_identity(raw.camera_model.as_deref()),
+        normalized_identity(raw.camera_serial.as_deref()),
+    )
+}
+
+/// Composite quality score of a pending photo's visual features; 0.0 when
+/// the plan is not pending or features have not been extracted yet.
+fn photo_score(plan: &PhotoPlan) -> f64 {
+    match plan {
+        PhotoPlan::Pending { photo, .. } => photo
+            .features
+            .as_ref()
+            .map(|f| f.quality.score)
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Whether two capture timestamps fall within `window_seconds` of each other.
+fn within_window(a: chrono::NaiveDateTime, b: chrono::NaiveDateTime, window_seconds: f64) -> bool {
+    match (a - b).num_nanoseconds() {
+        Some(n) => (n.unsigned_abs() as f64) <= window_seconds * 1e9,
+        None => false,
+    }
+}
+
+/// Extract visual features for `plans[idx]` when it is a pending photo
+/// without features yet. Provider errors are treated as missing features.
+fn ensure_photo_features(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+    plans: &mut [(PathBuf, PhotoPlan)],
+    idx: usize,
+) {
+    let (needs, path, raw) = match &plans[idx].1 {
+        PhotoPlan::Pending { photo, .. } => (
+            photo.features.is_none(),
+            photo.source_abs.clone(),
+            photo.raw.clone(),
+        ),
+        _ => return,
+    };
+    if !needs {
+        return;
+    }
+    let start = Instant::now();
+    let features = provider.visual_features(&path, &raw).unwrap_or(None);
+    state.timings.metadata_extraction += start.elapsed();
+    if let PhotoPlan::Pending { photo, .. } = &mut plans[idx].1 {
+        photo.features = features;
     }
 }
 
@@ -675,6 +776,7 @@ fn transfer_error_code(error: &TransferError) -> &'static str {
 ///
 /// Returns `true` when processing should continue; `false` when the item
 /// failed or the report could not be written.
+#[allow(clippy::too_many_arguments)]
 fn plan_dry_run(
     state: &mut EngineState<'_>,
     source_relative: &Path,
@@ -683,6 +785,7 @@ fn plan_dry_run(
     rendered: &Path,
     date: &CaptureDate,
     preflight_digest: Option<[u8; 32]>,
+    reserved_target: Option<PathBuf>,
 ) -> bool {
     // The target's existing parents must be real directories under the
     // destination root.
@@ -700,20 +803,23 @@ fn plan_dry_run(
         );
     }
     // Reserve a free target name under the destination root.
-    let target_rel = match state
-        .reservations
-        .reserve_target(&state.prepared.destination_root, rendered)
-    {
-        Ok(t) => t,
-        Err(e) => {
-            return emit_failed(
-                state,
-                source_relative,
-                "TARGET_COLLISION_FAILED",
-                e.to_string(),
-                source_sig.size_bytes,
-            )
-        }
+    let target_rel = match reserved_target {
+        Some(t) => t,
+        None => match state
+            .reservations
+            .reserve_target(&state.prepared.destination_root, rendered)
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return emit_failed(
+                    state,
+                    source_relative,
+                    "TARGET_COLLISION_FAILED",
+                    e.to_string(),
+                    source_sig.size_bytes,
+                )
+            }
+        },
     };
     // Determine the source digest. When hashing ourselves, re-check the
     // source signature so a file that changed mid-plan is rejected.
@@ -791,6 +897,7 @@ fn plan_dry_run(
 ///
 /// Returns `true` when processing should continue; `false` when the item
 /// failed or the report could not be written.
+#[allow(clippy::too_many_arguments)]
 fn copy_real(
     state: &mut EngineState<'_>,
     source_relative: &Path,
@@ -799,6 +906,7 @@ fn copy_real(
     rendered: &Path,
     date: &CaptureDate,
     preflight_digest: Option<[u8; 32]>,
+    reserved_target: Option<PathBuf>,
 ) -> bool {
     // The target's parents must be real directories under the destination
     // root; create any missing ones.
@@ -820,20 +928,23 @@ fn copy_real(
         }
     };
     // Reserve a free target name under the destination root.
-    let mut target_rel = match state
-        .reservations
-        .reserve_target(&state.prepared.destination_root, rendered)
-    {
-        Ok(t) => t,
-        Err(e) => {
-            return emit_failed(
-                state,
-                source_relative,
-                "TARGET_COLLISION_FAILED",
-                e.to_string(),
-                source_sig.size_bytes,
-            )
-        }
+    let mut target_rel = match reserved_target {
+        Some(t) => t,
+        None => match state
+            .reservations
+            .reserve_target(&state.prepared.destination_root, rendered)
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return emit_failed(
+                    state,
+                    source_relative,
+                    "TARGET_COLLISION_FAILED",
+                    e.to_string(),
+                    source_sig.size_bytes,
+                )
+            }
+        },
     };
     loop {
         let target_abs = state.prepared.destination_root.join(&target_rel);
@@ -1158,24 +1269,6 @@ fn process_media(
         });
     };
 
-    // Burst skipping (photos only): when a frame with this burst key has
-    // already succeeded, emit a Burst record pointing at the kept frame's
-    // target instead of transferring this one. Otherwise remember the key so
-    // the first successful frame registers it below.
-    let burst_key = if state.prepared.skip_bursts && kind == MediaKind::Photo {
-        let key = burst_key_for(source_relative, &date, &raw);
-        if let Some(kept) = state.burst_seen.get(&key).cloned() {
-            return state.emit_item(&ItemRecord {
-                source: source_relative.to_path_buf(),
-                status: ItemStatus::Burst { kept },
-                size_bytes: size,
-            });
-        }
-        Some(key)
-    } else {
-        None
-    };
-
     // Render the target path from the capture date and extension.
     let rendered = match state.prepared.template.render(&date, &ext) {
         Ok(p) => p,
@@ -1217,7 +1310,7 @@ fn process_media(
     }
 
     // Plan or copy the item.
-    let continued = if state.prepared.dry_run {
+    if state.prepared.dry_run {
         plan_dry_run(
             state,
             source_relative,
@@ -1226,6 +1319,7 @@ fn process_media(
             &rendered,
             &date,
             preflight_digest,
+            None,
         )
     } else {
         copy_real(
@@ -1236,19 +1330,667 @@ fn process_media(
             &rendered,
             &date,
             preflight_digest,
+            None,
         )
-    };
-    // Register the first successful frame of a burst: its target becomes the
-    // kept target for every later frame sharing this burst key. Failed frames
-    // clear last_success_target in emit_item, so a later frame can be kept.
-    if continued {
-        if let Some(key) = burst_key {
-            if let Some(target) = state.last_success_target.take() {
-                state.burst_seen.insert(key, target);
+    }
+}
+
+/// Phase one of the two-phase photo plan: for every photo entry in
+/// `source_inventory` (in source order), sign the source, run duplicate
+/// detection, extract and validate metadata, select the capture date, and
+/// render the target path. Each entry becomes either a resolved item outcome
+/// or a [`PhotoPlan::Pending`] photo awaiting burst-group resolution.
+///
+/// An index error during duplicate detection emits the run-level error and
+/// aborts the plan with `Err(())`. A cancellation request stops planning
+/// early; the entries planned so far are returned.
+fn plan_photo_entries(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+    source_inventory: &crate::scan::SourceInventory,
+) -> Result<Vec<(PathBuf, PhotoPlan)>, ()> {
+    let mut plans: Vec<(PathBuf, PhotoPlan)> = Vec::new();
+    for entry in &source_inventory.entries {
+        if state.is_cancelled() {
+            break;
+        }
+        if !matches!(entry.kind, SourceEntryKind::Media(MediaKind::Photo)) {
+            continue;
+        }
+        let relative_path = &entry.relative_path;
+
+        // Resolve the source path and capture its initial signature.
+        let source_abs = state.prepared.source_root.join(relative_path);
+        let source_sig = match signature_of_regular_file(&source_abs) {
+            Ok(s) => s,
+            Err(e) => {
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(
+                        relative_path,
+                        "SOURCE_READ_FAILED",
+                        e.to_string(),
+                        0,
+                    )),
+                ));
+                continue;
+            }
+        };
+        let size = source_sig.size_bytes;
+
+        // Check the source against the destination index; a duplicate short
+        // circuits the entry, and index failures abort the plan.
+        let dup_start = Instant::now();
+        let dup = check_duplicate(
+            &state.prepared.destination_root,
+            &source_abs,
+            &source_sig,
+            &mut state.index,
+            state.prepared.verify_duplicates,
+            &mut state.diagnostics,
+        );
+        state.timings.duplicate_detection += dup_start.elapsed();
+        let preflight_digest = match dup {
+            Ok(DuplicateOutcome::Duplicate { existing }) => {
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(ItemRecord {
+                        source: relative_path.clone(),
+                        status: ItemStatus::Duplicate { existing },
+                        size_bytes: size,
+                    }),
+                ));
+                continue;
+            }
+            Ok(DuplicateOutcome::Unique { preflight_digest }) => preflight_digest,
+            Err(DuplicateError::Index(e)) => {
+                let _ = state.emit_run_error(e.code(), e.to_string());
+                return Err(());
+            }
+            Err(e) => {
+                let code = match &e {
+                    DuplicateError::SourceChanged(_) => "SOURCE_CHANGED",
+                    DuplicateError::CandidateChanged(_) => "CANDIDATE_CHANGED",
+                    DuplicateError::Io(_) => "DUPLICATE_CHECK_FAILED",
+                    // Unreachable: the Index variant is handled above.
+                    DuplicateError::Index(_) => "INDEX_ERROR",
+                };
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(relative_path, code, e.to_string(), size)),
+                ));
+                continue;
+            }
+        };
+
+        // Extract raw metadata, validate it against the file extension, and
+        // select the capture date under the configured missing-date policy.
+        let meta_start = Instant::now();
+        let raw = match provider.read_raw(&source_abs) {
+            Ok(r) => r,
+            Err(e) => {
+                state.timings.metadata_extraction += meta_start.elapsed();
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(
+                        relative_path,
+                        "METADATA_FAILED",
+                        e.to_string(),
+                        size,
+                    )),
+                ));
+                continue;
+            }
+        };
+        if let Err(e) = validate_media_format(&source_abs, &raw) {
+            state.timings.metadata_extraction += meta_start.elapsed();
+            plans.push((
+                relative_path.clone(),
+                PhotoPlan::Item(failed_record(
+                    relative_path,
+                    "INVALID_MEDIA",
+                    e.to_string(),
+                    size,
+                )),
+            ));
+            continue;
+        }
+        let ext = match lowercase_extension(&source_abs) {
+            Some(e) => e,
+            None => {
+                state.timings.metadata_extraction += meta_start.elapsed();
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(
+                        relative_path,
+                        "INVALID_MEDIA",
+                        "missing or non-UTF-8 file extension".to_string(),
+                        size,
+                    )),
+                ));
+                continue;
+            }
+        };
+        let date = select_capture_date(
+            MediaKind::Photo,
+            &raw,
+            state.prepared.missing_date,
+            source_sig.modified_system_time(),
+        );
+        state.timings.metadata_extraction += meta_start.elapsed();
+        let Some(date) = date else {
+            plans.push((
+                relative_path.clone(),
+                PhotoPlan::Item(ItemRecord {
+                    source: relative_path.clone(),
+                    status: ItemStatus::MissingDate,
+                    size_bytes: size,
+                }),
+            ));
+            continue;
+        };
+
+        // Render the target path from the capture date and extension.
+        let rendered = match state.prepared.template.render(&date, &ext) {
+            Ok(p) => p,
+            Err(e) => {
+                let code = match e {
+                    TemplateError::TargetPathTooLong => "TARGET_PATH_TOO_LONG",
+                    TemplateError::ReservedPath => "RESERVED_TARGET",
+                    _ => "TEMPLATE_RENDER_FAILED",
+                };
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(relative_path, code, e.to_string(), size)),
+                ));
+                continue;
+            }
+        };
+
+        // Revalidate the source signature after metadata extraction so a file
+        // that changed mid-processing is rejected before staging.
+        match signature_of_regular_file(&source_abs) {
+            Ok(s) if s == source_sig => {}
+            Ok(_) => {
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(
+                        relative_path,
+                        "SOURCE_CHANGED",
+                        format!(
+                            "Source file changed after metadata extraction: {}",
+                            source_abs.display()
+                        ),
+                        size,
+                    )),
+                ));
+                continue;
+            }
+            Err(e) => {
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(failed_record(
+                        relative_path,
+                        "SOURCE_READ_FAILED",
+                        e.to_string(),
+                        size,
+                    )),
+                ));
+                continue;
+            }
+        }
+
+        // Stage the photo for phase two, pending burst-group resolution.
+        let explicit_burst_id = raw
+            .explicit_burst_id()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let camera = camera_identity_key(&raw);
+        let timestamp = crate::burst::effective_timestamp(&date, &raw);
+        let reliable_capture = date.provenance != crate::metadata::DateProvenance::MtimeUtc;
+        let photo = PlannedPhoto {
+            source_relative: relative_path.clone(),
+            source_abs,
+            source_sig,
+            preflight_digest,
+            rendered,
+            date,
+            raw,
+            explicit_burst_id,
+            camera,
+            timestamp,
+            reliable_capture,
+            features: None,
+            reserved_target: None,
+            relation: None,
+        };
+        plans.push((
+            relative_path.clone(),
+            PhotoPlan::Pending {
+                photo,
+                role: PhotoRole::Keep,
+            },
+        ));
+    }
+    Ok(plans)
+}
+
+/// Phase two of the two-phase photo plan: group the pending photos into
+/// burst groups and mark every group's members.
+///
+/// Photos carrying an explicit burst id group by (burst id, camera identity)
+/// into [`RelationKind::Burst`] groups of two or more; every pending photo
+/// with an explicit burst id is excluded from inferred grouping, even when
+/// its explicit group is a singleton. The remaining photos are grouped by
+/// camera identity in two passes: reliable-capture photos into
+/// [`RelationKind::Burst`] groups, then mtime-timestamped photos into
+/// [`RelationKind::Similar`] groups. Within a camera bucket, frames are
+/// ordered by timestamp and a frame joins the first cluster whose anchor is
+/// within the burst window and whose anchor hash is within the burst
+/// threshold; anchors never change, so membership is anti-transitive.
+///
+/// In each group, the member with the highest quality score (ties broken by
+/// the earliest plan index) keeps the frame with its relation recorded;
+/// every other member is marked [`PhotoRole::Skipped`] pointing at the kept
+/// index.
+fn group_photo_plans(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+    plans: &mut [(PathBuf, PhotoPlan)],
+) {
+    use std::collections::{HashMap, HashSet};
+
+    // Camera identity key for grouping: trimmed make, model, serial.
+    type CameraKey = (Option<String>, Option<String>, Option<String>);
+
+    // Pending photos are the only grouping candidates.
+    let pending: Vec<usize> = (0..plans.len())
+        .filter(|i| matches!(plans[*i].1, PhotoPlan::Pending { .. }))
+        .collect();
+
+    // Explicit groups: pending photos sharing an explicit burst id and
+    // camera identity. Every explicitly grouped photo is recorded as an
+    // explicit member (excluding it from inferred grouping), even when its
+    // group is a singleton.
+    let mut explicit_groups: HashMap<(String, CameraKey), Vec<usize>> = HashMap::new();
+    let mut explicit_member: HashSet<usize> = HashSet::new();
+    for &idx in &pending {
+        if let PhotoPlan::Pending { photo, .. } = &plans[idx].1 {
+            if let Some(id) = photo.explicit_burst_id.as_ref() {
+                explicit_member.insert(idx);
+                explicit_groups
+                    .entry((id.clone(), photo.camera.clone()))
+                    .or_default()
+                    .push(idx);
             }
         }
     }
-    continued
+    let mut groups_to_mark: Vec<(Vec<usize>, RelationKind)> = Vec::new();
+    for members in explicit_groups.values() {
+        if members.len() >= 2 {
+            groups_to_mark.push((members.clone(), RelationKind::Burst));
+        }
+    }
+
+    // Inferred grouping, twice: reliable-capture photos form Burst groups,
+    // then mtime-timestamped photos form Similar groups.
+    let window = state.prepared.burst_window_seconds;
+    for (reliable, relation) in [(true, RelationKind::Burst), (false, RelationKind::Similar)] {
+        let mut camera_buckets: HashMap<CameraKey, Vec<usize>> = HashMap::new();
+        for &idx in &pending {
+            if explicit_member.contains(&idx) {
+                continue;
+            }
+            if let PhotoPlan::Pending { photo, .. } = &plans[idx].1 {
+                if photo.reliable_capture == reliable {
+                    camera_buckets
+                        .entry(photo.camera.clone())
+                        .or_default()
+                        .push(idx);
+                }
+            }
+        }
+        for bucket in camera_buckets.values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            // Order the bucket by (timestamp, plan index).
+            let mut ordered: Vec<usize> = bucket.clone();
+            ordered.sort_by(|&a, &b| match (&plans[a].1, &plans[b].1) {
+                (PhotoPlan::Pending { photo: pa, .. }, PhotoPlan::Pending { photo: pb, .. }) => {
+                    (pa.timestamp, a).cmp(&(pb.timestamp, b))
+                }
+                _ => std::cmp::Ordering::Equal,
+            });
+
+            // Mark frames that have a temporally adjacent neighbor.
+            let mut ts: Vec<chrono::NaiveDateTime> = Vec::with_capacity(ordered.len());
+            for &idx in &ordered {
+                if let PhotoPlan::Pending { photo, .. } = &plans[idx].1 {
+                    ts.push(photo.timestamp);
+                }
+            }
+            let mut has_neighbor = vec![false; ts.len()];
+            for k in 1..ts.len() {
+                if within_window(ts[k], ts[k - 1], window) {
+                    has_neighbor[k] = true;
+                    has_neighbor[k - 1] = true;
+                }
+            }
+
+            // Cluster adjacent frames by similarity to a fixed anchor.
+            let mut clusters: Vec<(usize, Vec<usize>)> = Vec::new();
+            for (pos, &idx) in ordered.iter().enumerate() {
+                if !has_neighbor[pos] {
+                    continue;
+                }
+                ensure_photo_features(state, provider, plans, idx);
+                let (hash, candidate_ts) = match &plans[idx].1 {
+                    PhotoPlan::Pending { photo, .. } => match &photo.features {
+                        Some(f) => (f.hash, photo.timestamp),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                let mut anchor_cluster: Option<usize> = None;
+                for (ci, &(anchor, _)) in clusters.iter().enumerate() {
+                    let (a_hash, a_ts) = match &plans[anchor].1 {
+                        PhotoPlan::Pending { photo, .. } => match &photo.features {
+                            Some(f) => (f.hash, photo.timestamp),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    if within_window(a_ts, candidate_ts, window)
+                        && crate::burst::hamming_distance(a_hash, hash)
+                            <= state.prepared.burst_threshold
+                    {
+                        anchor_cluster = Some(ci);
+                        break;
+                    }
+                }
+                match anchor_cluster {
+                    Some(ci) => clusters[ci].1.push(idx),
+                    None => clusters.push((idx, vec![idx])),
+                }
+            }
+            for (_, members) in clusters {
+                if members.len() >= 2 {
+                    groups_to_mark.push((members, relation));
+                }
+            }
+        }
+    }
+
+    // Mark each group: the best-scoring member keeps the frame, every other
+    // member is skipped in favor of the kept index.
+    for (members, relation) in groups_to_mark {
+        for &idx in &members {
+            ensure_photo_features(state, provider, plans, idx);
+        }
+        let mut best = members[0];
+        let mut best_score = photo_score(&plans[best].1);
+        for &idx in &members {
+            let score = photo_score(&plans[idx].1);
+            if score > best_score || (score == best_score && idx < best) {
+                best = idx;
+                best_score = score;
+            }
+        }
+        for &idx in &members {
+            if let PhotoPlan::Pending { photo, role } = &mut plans[idx].1 {
+                if idx == best {
+                    photo.relation = Some(relation);
+                } else {
+                    *role = PhotoRole::Skipped {
+                        relation,
+                        kept_index: best,
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Finalize the two-phase photo plan after burst-group resolution.
+///
+/// First pass (in plan order): every pending photo with role
+/// [`PhotoRole::Keep`] that is a group representative (its relation is set,
+/// because skipped frames resolve against its reserved target) reserves a
+/// free target; a reservation failure replaces the plan with a failed item
+/// record. A kept photo without a relation keeps no reservation here; its
+/// target is reserved at execution time instead. Second pass: every pending
+/// photo with role [`PhotoRole::Skipped`] copies its kept frame's reserved
+/// target into a [`PhotoRole::Burst`] or [`PhotoRole::Similar`] role; when
+/// the kept plan is no longer pending or has no reserved target, the plan
+/// becomes a failed item record.
+// The `&mut Vec` receiver is the planned interface for the caller; the body
+// only needs slice operations, so callers can also pass `&mut vec` directly.
+#[allow(clippy::ptr_arg)]
+fn finalize_photo_plans(state: &mut EngineState<'_>, plans: &mut Vec<(PathBuf, PhotoPlan)>) {
+    // First pass: reserve a target for every kept pending photo that is a
+    // group representative (skipped frames resolve against its reserved
+    // target), in order. A kept photo without a relation keeps no
+    // reservation here; its target is reserved at execution time.
+    for (rel, plan) in plans.iter_mut() {
+        match plan {
+            PhotoPlan::Pending {
+                photo,
+                role: PhotoRole::Keep,
+            } if photo.relation.is_some() => {
+                match state
+                    .reservations
+                    .reserve_target(&state.prepared.destination_root, &photo.rendered)
+                {
+                    Ok(t) => photo.reserved_target = Some(t),
+                    Err(e) => {
+                        let size = photo.source_sig.size_bytes;
+                        *plan = PhotoPlan::Item(failed_record(
+                            rel,
+                            "TARGET_COLLISION_FAILED",
+                            e.to_string(),
+                            size,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Second pass: resolve skipped frames from their kept frame's reserved
+    // target. The needed values are copied out first so `plans` can be
+    // mutated below without overlapping borrows.
+    for i in 0..plans.len() {
+        let skipped = match &plans[i].1 {
+            PhotoPlan::Pending {
+                photo,
+                role:
+                    PhotoRole::Skipped {
+                        relation,
+                        kept_index,
+                    },
+            } => Some((
+                *relation,
+                photo.source_sig.size_bytes,
+                match &plans[*kept_index].1 {
+                    PhotoPlan::Pending {
+                        photo: kept_photo, ..
+                    } => kept_photo.reserved_target.clone(),
+                    _ => None,
+                },
+            )),
+            _ => None,
+        };
+        let Some((relation, size, kept_target)) = skipped else {
+            continue;
+        };
+        match kept_target {
+            Some(t) => {
+                let role = match relation {
+                    RelationKind::Burst => PhotoRole::Burst { kept_target: t },
+                    RelationKind::Similar => PhotoRole::Similar { kept_target: t },
+                };
+                if let PhotoPlan::Pending { role: r, .. } = &mut plans[i].1 {
+                    *r = role;
+                }
+            }
+            None => {
+                let rel = plans[i].0.clone();
+                plans[i].1 = PhotoPlan::Item(failed_record(
+                    &rel,
+                    "TARGET_COLLISION_FAILED",
+                    "Kept burst frame has no reserved target".to_string(),
+                    size,
+                ));
+            }
+        }
+    }
+}
+
+/// Execute one entry of the photo plan: resolved item outcomes are emitted
+/// as-is, while a pending photo rechecks duplicates against the current
+/// destination, applies its resolved burst role, plans (dry run) or copies
+/// (real run) the item, and persists the photo's visual and burst features
+/// against the target just materialized.
+///
+/// Returns `true` when processing should continue; `false` when the item
+/// failed or the report could not be written.
+fn execute_photo_plan(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+    plan: PhotoPlan,
+) -> bool {
+    // Metadata extraction already happened in phase one; the provider is not
+    // needed to execute a planned entry.
+    let _ = &provider;
+    match plan {
+        PhotoPlan::Item(record) => state.emit_item(&record),
+        PhotoPlan::Pending { photo, role } => {
+            // Recheck the source against the destination index: files may
+            // have changed between planning and execution. A duplicate
+            // short-circuits the item, and index failures abort the run.
+            let dup_start = Instant::now();
+            let dup = check_duplicate(
+                &state.prepared.destination_root,
+                &photo.source_abs,
+                &photo.source_sig,
+                &mut state.index,
+                state.prepared.verify_duplicates,
+                &mut state.diagnostics,
+            );
+            state.timings.duplicate_detection += dup_start.elapsed();
+            let preflight = match dup {
+                Ok(DuplicateOutcome::Duplicate { existing }) => {
+                    return state.emit_item(&ItemRecord {
+                        source: photo.source_relative.clone(),
+                        status: ItemStatus::Duplicate { existing },
+                        size_bytes: photo.source_sig.size_bytes,
+                    });
+                }
+                Ok(DuplicateOutcome::Unique { preflight_digest }) => {
+                    preflight_digest.or(photo.preflight_digest)
+                }
+                Err(DuplicateError::Index(e)) => {
+                    let _ = state.emit_run_error(e.code(), e.to_string());
+                    return false;
+                }
+                Err(e) => {
+                    let code = match &e {
+                        DuplicateError::SourceChanged(_) => "SOURCE_CHANGED",
+                        DuplicateError::CandidateChanged(_) => "CANDIDATE_CHANGED",
+                        DuplicateError::Io(_) => "DUPLICATE_CHECK_FAILED",
+                        // Unreachable: the Index variant is handled above.
+                        DuplicateError::Index(_) => "INDEX_ERROR",
+                    };
+                    return emit_failed(
+                        state,
+                        &photo.source_relative,
+                        code,
+                        e.to_string(),
+                        photo.source_sig.size_bytes,
+                    );
+                }
+            };
+
+            // Apply the resolved burst role: skipped or non-kept frames are
+            // emitted against the kept frame's target instead of copying.
+            match role {
+                PhotoRole::Burst { kept_target } => {
+                    return state.emit_item(&ItemRecord {
+                        source: photo.source_relative.clone(),
+                        status: ItemStatus::Burst { kept: kept_target },
+                        size_bytes: photo.source_sig.size_bytes,
+                    });
+                }
+                PhotoRole::Similar { kept_target } => {
+                    return state.emit_item(&ItemRecord {
+                        source: photo.source_relative.clone(),
+                        status: ItemStatus::Similar { kept: kept_target },
+                        size_bytes: photo.source_sig.size_bytes,
+                    });
+                }
+                PhotoRole::Keep => {}
+                PhotoRole::Skipped { .. } => {
+                    return emit_failed(
+                        state,
+                        &photo.source_relative,
+                        "TARGET_COLLISION_FAILED",
+                        "Unresolved burst plan".to_string(),
+                        photo.source_sig.size_bytes,
+                    );
+                }
+            }
+
+            // Plan (dry run) or copy (real run) the item using the target
+            // reserved during burst-group resolution.
+            let reserved = photo.reserved_target.clone();
+            let cont = if state.prepared.dry_run {
+                plan_dry_run(
+                    state,
+                    &photo.source_relative,
+                    &photo.source_abs,
+                    &photo.source_sig,
+                    &photo.rendered,
+                    &photo.date,
+                    preflight,
+                    reserved,
+                )
+            } else {
+                copy_real(
+                    state,
+                    &photo.source_relative,
+                    &photo.source_abs,
+                    &photo.source_sig,
+                    &photo.rendered,
+                    &photo.date,
+                    preflight,
+                    reserved,
+                )
+            };
+            // Persist the photo's visual and burst features against the
+            // target that was just materialized.
+            if cont {
+                if let Some(target) = state.last_success_target.take() {
+                    let mut stored = match &photo.features {
+                        Some(f) => StoredFeatures::from_visual(f),
+                        None => StoredFeatures::default(),
+                    };
+                    stored.burst_id = photo.explicit_burst_id.clone();
+                    stored.relation = photo.relation.map(|r| match r {
+                        RelationKind::Burst => "burst".to_string(),
+                        RelationKind::Similar => "similar".to_string(),
+                    });
+                    if let Err(e) = state.index.update_features(&target, &stored) {
+                        let _ = state.emit_run_error("INDEX_UPDATE_FAILED", e.to_string());
+                        return false;
+                    }
+                }
+            }
+            cont
+        }
+    }
 }
 
 /// Execute one prepared transfer run: set up the engine environment,
@@ -1312,7 +2054,6 @@ pub fn execute(
         diagnostics,
         timings,
         counters,
-        burst_seen: std::collections::HashMap::new(),
         last_success_target: None,
         sink,
         cancel,
@@ -1327,9 +2068,29 @@ pub fn execute(
         }
     }
 
+    // Phase one and two of the photo plan run before any entry is executed,
+    // so burst groups can be resolved across the whole source tree. An index
+    // error aborts planning and skips the entry loop.
+    let mut photo_plans: std::collections::HashMap<PathBuf, PhotoPlan> = HashMap::new();
+    let mut planning_ok = true;
+    if state.report_write_error.is_none() && prepared.skip_bursts {
+        match plan_photo_entries(&mut state, provider, &source_inventory) {
+            Ok(mut plans) => {
+                group_photo_plans(&mut state, provider, &mut plans);
+                finalize_photo_plans(&mut state, &mut plans);
+                for (rel, plan) in plans {
+                    photo_plans.insert(rel, plan);
+                }
+            }
+            Err(()) => {
+                planning_ok = false;
+            }
+        }
+    }
+
     // Process every discovered entry, skipping unsupported and special files
     // and transferring (or planning) media items.
-    if state.report_write_error.is_none() {
+    if state.report_write_error.is_none() && planning_ok {
         for entry in &source_inventory.entries {
             if state.is_cancelled() {
                 break;
@@ -1352,6 +2113,20 @@ pub fn execute(
                         size_bytes: 0,
                     };
                     if !state.emit_item(&rec) {
+                        break;
+                    }
+                }
+                SourceEntryKind::Media(MediaKind::Photo) if prepared.skip_bursts => {
+                    if let Some(plan) = photo_plans.remove(&entry.relative_path) {
+                        if !execute_photo_plan(&mut state, provider, plan) {
+                            break;
+                        }
+                    } else if !process_media(
+                        &mut state,
+                        provider,
+                        &entry.relative_path,
+                        MediaKind::Photo,
+                    ) {
                         break;
                     }
                 }
@@ -1427,6 +2202,8 @@ mod tests_support {
             log_level: LogLevel::Info,
             missing_date: MissingDatePolicy::Skip,
             template: default_template(),
+            burst_window_seconds: 2.0,
+            burst_threshold: 12,
         }
     }
 
@@ -1458,18 +2235,34 @@ mod tests_support {
     /// Type alias for the boxed metadata handler used by test providers.
     pub type Handler = Box<dyn Fn(&Path) -> Result<RawMetadata, MetadataError>>;
 
+    /// Type alias for the optional boxed visual-features handler.
+    pub type VisualHandler = Box<dyn Fn(&Path) -> Option<crate::burst::VisualFeatures>>;
+
     /// A [`MetadataProvider`] backed by a boxed closure.
     pub struct TestProvider {
         pub handler: Handler,
+        pub visual: Option<VisualHandler>,
     }
 
     impl TestProvider {
         pub fn new(handler: Handler) -> Self {
-            Self { handler }
+            Self {
+                handler,
+                visual: None,
+            }
         }
         /// Provider returning `raw_for` with a fixed optional date.
         pub fn with_date(date: Option<String>) -> Self {
             Self::new(Box::new(move |path| Ok(raw_for(path, date.as_deref()))))
+        }
+        /// Attach an optional visual-features handler.
+        #[allow(dead_code)] // reserved for upcoming visual-burst tests
+        pub fn with_visual(
+            mut self,
+            visual: impl Fn(&Path) -> Option<crate::burst::VisualFeatures> + 'static,
+        ) -> Self {
+            self.visual = Some(Box::new(visual));
+            self
         }
     }
 
@@ -1480,13 +2273,22 @@ mod tests_support {
         fn read_raw(&self, path: &Path) -> Result<RawMetadata, MetadataError> {
             (self.handler)(path)
         }
+        fn visual_features(
+            &self,
+            path: &Path,
+            _raw: &RawMetadata,
+        ) -> Result<Option<crate::burst::VisualFeatures>, MetadataError> {
+            Ok(self.visual.as_ref().and_then(|f| f(path)))
+        }
     }
 
-    /// Collecting [`EventSink`]; `fail_item_call` errors on that `on_item` call.
+    /// Collecting [`EventSink`]; `fail_item_call` errors on that `on_item` call,
+    /// and `cancel_after_item` raises the flag once that many items are collected.
     pub struct CollectSink {
         pub items: Vec<ItemRecord>,
         pub run_errors: Vec<RunErrorRecord>,
         pub fail_item_call: Option<usize>,
+        pub cancel_after_item: Option<(usize, std::sync::Arc<AtomicBool>)>,
         item_calls: usize,
     }
 
@@ -1496,6 +2298,7 @@ mod tests_support {
                 items: Vec::new(),
                 run_errors: Vec::new(),
                 fail_item_call: None,
+                cancel_after_item: None,
                 item_calls: 0,
             }
         }
@@ -1513,6 +2316,11 @@ mod tests_support {
                 return Err(io::Error::other("simulated report write failure"));
             }
             self.items.push(record.clone());
+            if let Some((n, flag)) = &self.cancel_after_item {
+                if self.items.len() == *n {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             Ok(())
         }
         fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
@@ -2130,14 +2938,11 @@ mod tests_cancel_report {
         write_file(&source, "b.jpg", b"bbb");
         let dest = root.join("Events");
         let cancel = Arc::new(AtomicBool::new(false));
-        let c2 = cancel.clone();
-        let provider = TestProvider::new(Box::new(move |p| {
-            c2.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(raw_for(p, Some("2012:09:09 07:36:11")))
-        }));
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
         let opts = options(&source, &dest, false);
         let prepared = prepared(&opts, &provider);
         let mut sink = CollectSink::new();
+        sink.cancel_after_item = Some((1, cancel.clone()));
         let result = execute(&prepared, &provider, &mut sink, &cancel);
         assert_eq!(result.exit_code(), 130);
         assert_eq!(result.summary.status, RunStatus::Interrupted);
@@ -2194,6 +2999,8 @@ mod tests_cancel_report {
             log_level: LogLevel::Info,
             missing_date: MissingDatePolicy::Skip,
             template: default_template(),
+            burst_window_seconds: 2.0,
+            burst_threshold: 12,
         };
         let provider = TestProvider::with_date(None);
         let mut sink = FailingSink;
@@ -2664,103 +3471,360 @@ mod tests_index_update {
 }
 
 #[cfg(test)]
-mod tests_burst {
+mod tests_burst_enhanced {
     use super::tests_support::*;
     use super::*;
-    use crate::metadata::{DateProvenance, RawMetadata};
+    use crate::burst::{Quality, VisualFeatures};
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
     use crate::report::{ItemStatus, RunStatus};
+    use std::fs;
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
-    fn cam_raw(p: &Path) -> RawMetadata {
-        let mut r = raw_for(p, Some("2012:09:09 07:36:11"));
-        r.camera_make = Some("Samsung".into());
-        r.camera_model = Some("GT-N7105".into());
-        r
+    fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
+        crate::burst::VisualFeatures {
+            hash,
+            quality: crate::burst::Quality {
+                sharpness: score,
+                exposure: 1.0,
+                resolution: 100,
+                score,
+            },
+        }
+    }
+
+    /// Collect regular files under `dir`, skipping the index state directory.
+    fn media_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
+                    media_files(&path, out);
+                }
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Fixture visual features by photo name. `a2` is sharp and 3 bits from
+    /// `a1`'s hash (joins its cluster); `a3` is 13 bits from the `a1` anchor
+    /// (over the threshold of 12, so it starts its own cluster).
+    fn photo_feat(p: &Path) -> Option<VisualFeatures> {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let (hash, score) = match name {
+            "a1.jpg" => (0x0, 1.0),
+            "a2.jpg" => (0x7, 5.0),
+            "a3.jpg" => (0x1FFF, 2.0),
+            "a4.jpg" => (0x0, 1.0),
+            "a5.jpg" => (0x0, 1.0),
+            _ => (0, 0.0),
+        };
+        Some(VisualFeatures {
+            hash,
+            quality: Quality {
+                sharpness: score,
+                exposure: 1.0,
+                resolution: 100,
+                score,
+            },
+        })
     }
 
     #[test]
-    fn burst_skips_later_frames_real_and_dry() {
-        const TARGET: &str = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
-        let provider = TestProvider::new(Box::new(|p| Ok(cam_raw(p))));
-
-        // Real run: p1 is kept; p2 and p3 burst-skip to its target.
-        let root = tempdir().unwrap();
-        let (source, dest) = (root.path().join("card"), root.path().join("Events"));
+    fn explicit_burst_groups_and_keeps_best_quality_with_persisted_features() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
         write_file(&source, "a/p1.jpg", b"one");
-        write_file(&source, "a/p2.jpg", b"two");
-        write_file(&source, "a/p3.jpg", b"three");
+        write_file(&source, "b/p2.jpg", b"two");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "p1.jpg" {
+                    "2012:09:09 07:36:11"
+                } else {
+                    "2012:09:09 08:00:00"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.burst_id_google = Some("BURST-1".into());
+                Ok(raw)
+            }))
+            .with_visual(|p: &Path| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name == "p2.jpg" {
+                    Some(feat(0xdead, 5.0))
+                } else {
+                    Some(feat(0xbeef, 1.0))
+                }
+            });
         let opts = options(&source, &dest, false);
         let prepared = prepared(&opts, &provider);
         let mut sink = CollectSink::new();
         let cancel = AtomicBool::new(false);
         let res = execute(&prepared, &provider, &mut sink, &cancel);
-        assert_eq!(res.exit_code(), 0);
-        assert_eq!(res.summary.status, RunStatus::Completed);
-        let c = &res.summary.counters;
         assert_eq!(
-            (c.scanned, c.transferred, c.bursts, c.duplicates),
-            (3, 1, 2, 0)
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
         );
-        assert_eq!((c.failed, c.run_errors, c.bytes_transferred), (0, 0, 3));
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert_eq!(c.bytes_transferred, 3);
         assert!(c.arithmetic_valid());
-        assert_eq!(sink.items.len(), 3);
+
+        let kept = "2012/09_Sep/2012-09-09/2012-09-09 08.00.00.jpg";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("a/p1.jpg"));
         assert_eq!(
             sink.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert_eq!(sink.items[1].source, Path::new("b/p2.jpg"));
+        assert_eq!(
+            sink.items[1].status,
             ItemStatus::Transferred {
-                target: TARGET.into(),
-                provenance: DateProvenance::ExifOriginal
+                target: kept.into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+
+        let mut media = Vec::new();
+        media_files(&dest, &mut media);
+        assert_eq!(media, vec![dest.join(kept)]);
+        assert_eq!(fs::read(dest.join(kept)).unwrap(), b"two");
+
+        let index = Index::open_persistent(&dest, false).unwrap();
+        let stored = index.features_for_path(Path::new(kept)).unwrap().unwrap();
+        assert_eq!(stored.perceptual_hash, Some(0xdead));
+        assert_eq!(
+            stored.perceptual_algo,
+            Some(crate::burst::PERCEPTUAL_ALGO.to_string())
+        );
+        assert_eq!(stored.burst_id, Some("BURST-1".into()));
+        assert_eq!(stored.relation, Some("burst".into()));
+        assert_eq!(stored.quality_score, Some(5.0));
+    }
+
+    #[test]
+    fn inferred_burst_requires_camera_window_similarity_and_leader_clustering() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let dest = dir.path().join("Events");
+        write_file(&source, "a/a1.jpg", b"1");
+        write_file(&source, "a/a2.jpg", b"2");
+        write_file(&source, "a/a3.jpg", b"3");
+        write_file(&source, "a/a4.jpg", b"4");
+        write_file(&source, "a/a5.jpg", b"5");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "a4.jpg" {
+                    "2012:09:09 07:36:20"
+                } else if name == "a3.jpg" {
+                    "2012:09:09 07:36:12"
+                } else {
+                    "2012:09:09 07:36:11"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some(if name == "a5.jpg" { "ModelY" } else { "ModelX" }.into());
+                Ok(raw)
+            }))
+            .with_visual(photo_feat);
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (5, 4, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert_eq!(c.bytes_transferred, 4);
+        assert!(c.arithmetic_valid());
+
+        // a2 (score 5.0) keeps the {a1, a2} pair; a3 is 13 bits from the a1
+        // anchor (over threshold); a4 is outside the window; a5's model differs.
+        let dir = "2012/09_Sep/2012-09-09";
+        let kept = format!("{dir}/2012-09-09 07.36.11.jpg");
+        assert_eq!(sink.items.len(), 5);
+        assert_eq!(sink.items[0].source, Path::new("a/a1.jpg"));
+        assert_eq!(sink.items[1].source, Path::new("a/a2.jpg"));
+        assert_eq!(sink.items[2].source, Path::new("a/a3.jpg"));
+        assert_eq!(sink.items[3].source, Path::new("a/a4.jpg"));
+        assert_eq!(sink.items[4].source, Path::new("a/a5.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Burst {
+                kept: kept.clone().into()
             }
         );
         assert_eq!(
             sink.items[1].status,
-            ItemStatus::Burst {
-                kept: TARGET.into()
+            ItemStatus::Transferred {
+                target: kept.into(),
+                provenance: DateProvenance::ExifOriginal,
             }
         );
         assert_eq!(
             sink.items[2].status,
-            ItemStatus::Burst {
-                kept: TARGET.into()
+            ItemStatus::Transferred {
+                target: format!("{dir}/2012-09-09 07.36.12.jpg").into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+        assert_eq!(
+            sink.items[3].status,
+            ItemStatus::Transferred {
+                target: format!("{dir}/2012-09-09 07.36.20.jpg").into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+        let ItemStatus::Transferred { target, .. } = &sink.items[4].status else {
+            panic!("unexpected a5 status: {:?}", sink.items[4].status)
+        };
+        assert!(target.ends_with("2012-09-09 07.36.11__2.jpg"), "{target:?}");
+
+        let mut media = Vec::new();
+        media_files(&dest, &mut media);
+        assert_eq!(media.len(), 4);
+    }
+
+    #[test]
+    fn mtime_fallback_visual_matches_are_similar_not_burst() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let m1 = write_file(&source, "a/m1.jpg", b"1");
+        let m2 = write_file(&source, "a/m2.jpg", b"2");
+        let dest = dir.path().join("Events");
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_347_176_171);
+        for p in [&m1, &m2] {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+        }
+        let provider = TestProvider::with_date(None).with_visual(|p: &Path| {
+            match p.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+                "m1.jpg" => Some(feat(0, 5.0)),
+                "m2.jpg" => Some(feat(1, 1.0)),
+                _ => None,
+            }
+        });
+        let mut opts = options(&source, &dest, false);
+        opts.missing_date = crate::config::MissingDatePolicy::Mtime;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!(
+            (c.scanned, c.transferred, c.similars, c.bursts),
+            (2, 1, 1, 0)
+        );
+        assert_eq!((c.failed, c.run_errors, c.bytes_transferred), (0, 0, 1));
+        assert!(c.arithmetic_valid());
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: target.into(),
+                provenance: DateProvenance::MtimeUtc
+            }
+        );
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Similar {
+                kept: target.into()
+            }
+        );
+        let index = Index::open_persistent(&dest, false).unwrap();
+        let stored = index.features_for_path(Path::new(target)).unwrap().unwrap();
+        assert_eq!(stored.relation, Some("similar".into()));
+        assert_eq!(stored.perceptual_hash, Some(0));
+        assert_eq!(stored.quality_score, Some(5.0));
+    }
+
+    #[test]
+    fn duplicates_take_precedence_and_skip_bursts_false_imports_all() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/d1.jpg", b"same");
+        write_file(&source, "a/d2.jpg", b"same");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()))
+            .with_visual(|_| Some(feat(7, 1.0)));
+        let prep = prepared(&options(&source, &dest, false), &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prep, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!(
+            (c.scanned, c.transferred, c.duplicates, c.bursts),
+            (2, 1, 1, 0)
+        );
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        assert_eq!(sink.items.len(), 2);
+        let prov = DateProvenance::ExifOriginal;
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: target.into(),
+                provenance: prov
+            }
+        );
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Duplicate {
+                existing: target.into()
             }
         );
 
-        // Dry run on a fresh destination: same plan, nothing is written.
-        let root2 = tempdir().unwrap();
-        let (source2, dest2) = (root2.path().join("card"), root2.path().join("Events"));
-        write_file(&source2, "a/p1.jpg", b"one");
-        write_file(&source2, "a/p2.jpg", b"two");
-        write_file(&source2, "a/p3.jpg", b"three");
-        let opts2 = options(&source2, &dest2, true);
-        let prepared2 = tests_support::prepared(&opts2, &provider);
+        let dir2 = tempdir().unwrap();
+        let source2 = dir2.path().join("card");
+        write_file(&source2, "a/s1.jpg", b"1");
+        write_file(&source2, "a/s2.jpg", b"2");
+        let dest2 = dir2.path().join("Events");
+        let provider2 = TestProvider::with_date(Some("2012:09:09 07:36:11".into()))
+            .with_visual(|_| Some(feat(7, 1.0)));
+        let mut opts2 = options(&source2, &dest2, false);
+        opts2.skip_bursts = false;
+        let prep2 = prepared(&opts2, &provider2);
         let mut sink2 = CollectSink::new();
-        let res2 = execute(&prepared2, &provider, &mut sink2, &cancel);
-        assert_eq!(res2.exit_code(), 0);
-        let c2 = &res2.summary.counters;
+        let res2 = execute(&prep2, &provider2, &mut sink2, &cancel);
         assert_eq!(
-            (c2.scanned, c2.transferred, c2.would_transfer, c2.bursts),
-            (3, 0, 1, 2)
+            (res2.exit_code(), res2.summary.status),
+            (0, RunStatus::Completed)
         );
-        assert_eq!(c2.bytes_planned, 3);
+        let c2 = &res2.summary.counters;
+        assert_eq!((c2.scanned, c2.transferred, c2.bursts), (2, 2, 0));
+        assert_eq!(sink2.items.len(), 2);
         assert_eq!(
             sink2.items[0].status,
-            ItemStatus::WouldTransfer {
-                target: TARGET.into(),
-                provenance: DateProvenance::ExifOriginal
+            ItemStatus::Transferred {
+                target: target.into(),
+                provenance: prov
             }
         );
         assert_eq!(
             sink2.items[1].status,
-            ItemStatus::Burst {
-                kept: TARGET.into()
+            ItemStatus::Transferred {
+                target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg".into(),
+                provenance: prov
             }
         );
-        assert_eq!(
-            sink2.items[2].status,
-            ItemStatus::Burst {
-                kept: TARGET.into()
-            }
-        );
-        assert!(!dest2.exists());
     }
 }

@@ -37,6 +37,10 @@ CONFIGURATION
     log_level      Report filter: \"info\" (default), \"skipped\", \"error\" or \"issues\".
     skip_bursts    Skip burst frames (boolean, default true). Set false, or
                    pass --keep-bursts, to import every burst frame.
+    burst_window_seconds  Burst candidate capture-time window in seconds
+                          (number, default 2).
+    burst_threshold       Maximum perceptual-hash Hamming distance for burst
+                          similarity (integer 0-64, default 12).
 
   Precedence: CLI options override the configuration file, which overrides defaults.
 
@@ -47,6 +51,8 @@ CONFIGURATION
     missing_date = \"skip\"
     log_level = \"info\"
     skip_bursts = true
+    burst_window_seconds = 2
+    burst_threshold = 12
 
 NAMING
 
@@ -89,13 +95,25 @@ DUPLICATE DETECTION
 
 BURSTS
 
-  A burst is a group of photos captured in the same second by the same
-  camera (same Make and Model) from the same source folder. By default the
-  first frame of a burst is kept and later frames are skipped, printed as
-  \"SKIP <file> [burst] -> <kept target>\"; the summary's Bursts counter
-  tallies them. \"--skip-bursts\" states the default explicitly;
-  \"--keep-bursts\" (or skip_bursts = false in the configuration) imports
-  every burst frame. Videos are never burst-skipped.
+  Photos from the same source folder are grouped into bursts. Photos with
+  an explicit burst ID (Apple BurstUUID, Google BurstID, or GCreations
+  CameraBurstID) group together regardless of capture time or visual
+  similarity. Without an explicit ID, photos form an inferred burst only
+  when they share the same camera identity (Make, Model, Serial), their
+  capture timestamps fall within burst_window_seconds of each other
+  (SubSecTimeOriginal adds sub-second precision), and their perceptual
+  hashes (dHash64) differ by a Hamming distance <= burst_threshold.
+  Frames cluster around a fixed leader/representative, so near-identical
+  frames never chain transitively into one group.
+
+  By default the best-quality frame of each group (scored by sharpness,
+  exposure, and resolution) is kept and later frames are skipped, printed
+  as \"SKIP <file> [burst] -> <kept target>\"; duplicate detection takes
+  precedence over burst grouping. Photos without a reliable capture date
+  (mtime fallback) are classified \"[similar]\" instead. \"--skip-bursts\"
+  states the default explicitly; \"--keep-bursts\" (or skip_bursts = false
+  in the configuration) imports every burst frame. Videos are never
+  burst-skipped. The summary prints Bursts: and Similar: counters.
 
 LOG LEVELS
 
@@ -205,6 +223,18 @@ struct Cli {
     )]
     keep_bursts: bool,
     #[arg(
+        long = "burst-window",
+        value_name = "SECONDS",
+        help = "Burst candidate capture-time window in seconds (default: 2)"
+    )]
+    burst_window: Option<String>,
+    #[arg(
+        long = "burst-threshold",
+        value_name = "DISTANCE",
+        help = "Maximum perceptual-hash Hamming distance for burst similarity, 0-64 (default: 12)"
+    )]
+    burst_threshold: Option<String>,
+    #[arg(
         long = "config",
         value_name = "PATH",
         help = "Read configuration from PATH (conventional name: pixmov.conf)"
@@ -270,6 +300,35 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         ),
         None => None,
     };
+    let burst_window = match &cli.burst_window {
+        Some(value) => {
+            let seconds = value.trim().parse::<f64>().ok();
+            match seconds {
+                Some(v) if v.is_finite() && v >= 0.0 => Some(v),
+                _ => {
+                    return Err(CliFailure::new(
+                        "INVALID_BURST_WINDOW",
+                        "Invalid --burst-window value; expected a finite non-negative number of seconds.",
+                        2,
+                    ))
+                }
+            }
+        }
+        None => None,
+    };
+    let burst_threshold = match &cli.burst_threshold {
+        Some(value) => match value.trim().parse::<u32>() {
+            Ok(v) if v <= 64 => Some(v),
+            _ => {
+                return Err(CliFailure::new(
+                    "INVALID_BURST_THRESHOLD",
+                    "Invalid --burst-threshold value; expected an integer between 0 and 64.",
+                    2,
+                ))
+            }
+        },
+        None => None,
+    };
     let config = match &cli.config {
         Some(path) => {
             load_config_file(path).map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?
@@ -289,6 +348,8 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         } else {
             None
         },
+        burst_window_seconds: burst_window,
+        burst_threshold,
     };
     let settings = resolve_settings(&config, &overrides)
         .map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?;
@@ -305,6 +366,8 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         log_level: settings.log_level,
         missing_date: settings.missing_date,
         template,
+        burst_window_seconds: settings.burst_window_seconds,
+        burst_threshold: settings.burst_threshold,
     })
 }
 
@@ -533,6 +596,8 @@ mod tests_help_options {
             "-q",
             "--skip-bursts",
             "--keep-bursts",
+            "--burst-window",
+            "--burst-threshold",
             "--log-file",
             "--log-level",
             "--verify-duplicates",
@@ -550,7 +615,11 @@ mod tests_help_options {
             "missing_date",
             "log_level",
             "skip_bursts",
+            "burst_window_seconds",
+            "burst_threshold",
             "Bursts",
+            "Similar:",
+            "dHash64",
             "{YYYY}",
             "{MMM}",
             "{ext}",
@@ -595,6 +664,8 @@ mod tests_help_options {
         assert_eq!(options.missing_date, MissingDatePolicy::Skip);
         assert_eq!(options.log_level, LogLevel::Info);
         assert!(options.skip_bursts);
+        assert_eq!(options.burst_window_seconds, 2.0);
+        assert_eq!(options.burst_threshold, 12);
         assert!(!options.dry_run && !options.verify_duplicates && !options.rebuild_index);
         assert!(options.log_file.is_none());
         let options = resolve_options(&cli(&[
@@ -613,12 +684,18 @@ mod tests_help_options {
             ".",
             "--file-format",
             "{YYYY}.{ext}",
+            "--burst-window",
+            "1.5",
+            "--burst-threshold",
+            "8",
         ]))
         .expect("overrides");
         assert!(options.dry_run && options.verify_duplicates && options.rebuild_index);
         assert!(options.skip_bursts);
         assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(options.log_level, LogLevel::Issues);
+        assert_eq!(options.burst_window_seconds, 1.5);
+        assert_eq!(options.burst_threshold, 8);
         assert_eq!(options.template.folder_pattern(), "");
         assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
         let options = resolve_options(&cli(&[
@@ -707,6 +784,22 @@ mod tests_help_options {
                 &["pixmov", "src", "dst", "--file-format", "bad.jpg"],
                 "INVALID_TEMPLATE",
             ),
+            (
+                &["pixmov", "src", "dst", "--burst-window", "abc"],
+                "INVALID_BURST_WINDOW",
+            ),
+            (
+                &["pixmov", "src", "dst", "--burst-window=-1"],
+                "INVALID_BURST_WINDOW",
+            ),
+            (
+                &["pixmov", "src", "dst", "--burst-threshold", "65"],
+                "INVALID_BURST_THRESHOLD",
+            ),
+            (
+                &["pixmov", "src", "dst", "--burst-threshold", "abc"],
+                "INVALID_BURST_THRESHOLD",
+            ),
         ];
         for (args, code) in cases {
             let failure = resolve_options(&cli(args)).expect_err(code);
@@ -741,6 +834,31 @@ mod tests_help_options {
         ]))
         .expect("CLI overrides config skip_bursts");
         assert!(options.skip_bursts);
+        let burstconf = dir.path().join("burst.conf");
+        std::fs::write(
+            &burstconf,
+            "burst_window_seconds = 3.5\nburst_threshold = 20\n",
+        )
+        .unwrap();
+        let burstconf_arg = burstconf.to_str().unwrap();
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", burstconf_arg]))
+            .expect("config burst settings");
+        assert_eq!(options.burst_window_seconds, 3.5);
+        assert_eq!(options.burst_threshold, 20);
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            burstconf_arg,
+            "--burst-window",
+            "1.5",
+            "--burst-threshold",
+            "8",
+        ]))
+        .expect("CLI overrides config burst settings");
+        assert_eq!(options.burst_window_seconds, 1.5);
+        assert_eq!(options.burst_threshold, 8);
         let notbool = dir.path().join("notbool.conf");
         std::fs::write(&notbool, "skip_bursts = \"yes\"\n").unwrap();
         let failure = resolve_options(&cli(&[
@@ -751,6 +869,30 @@ mod tests_help_options {
             notbool.to_str().unwrap(),
         ]))
         .expect_err("non-boolean skip_bursts");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+        let badnum = dir.path().join("badnum.conf");
+        std::fs::write(&badnum, "burst_window_seconds = \"2\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            badnum.to_str().unwrap(),
+        ]))
+        .expect_err("non-number burst_window_seconds");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+        let badint = dir.path().join("badint.conf");
+        std::fs::write(&badint, "burst_threshold = \"12\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            badint.to_str().unwrap(),
+        ]))
+        .expect_err("non-integer burst_threshold");
         assert_eq!(failure.code, "CONFIG_ERROR");
         assert_eq!(failure.exit_code, 2);
     }

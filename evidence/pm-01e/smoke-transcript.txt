@@ -28,9 +28,11 @@ SKIP unknown.png [missing-date]
 Status: completed
 Scanned: 7  Transferred: 3  Would transfer: 0
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
+Bursts: 0
+Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 0.199s
+Elapsed: 1.749s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -39,9 +41,9 @@ Source payload bytes read for preflight hashing: 11000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
-Elapsed (index refresh): 0.002s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 0.168s
+Elapsed (index refresh): 0.005s
+Elapsed (duplicate detection): 0.002s
+Elapsed (metadata extraction): 1.708s
 Elapsed (transfer): 0.027s
 exit=0
 
@@ -49,9 +51,9 @@ exit=0
 Pixmov report
 real
 Log level: info
-Start: 2026-12-22T23:53:47Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-Nq1ku2/card
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-Nq1ku2/Events
+Start: 2026-12-23T08:15:58Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-dDCTsl/card
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-dDCTsl/Events
 COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 COPY b/IMG_0002.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]
@@ -59,13 +61,15 @@ COPY b/clip.MOV -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-key
 SKIP b/old.mp4 [duplicate] -> misc/archived.mp4
 SKIP notes.txt [unsupported]
 SKIP unknown.png [missing-date]
-End: 2026-12-22T23:53:47Z
+End: 2026-12-23T08:16:00Z
 Status: completed
 Scanned: 7  Transferred: 3  Would transfer: 0
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
+Bursts: 0
+Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 0.199s
+Elapsed: 1.749s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -74,9 +78,9 @@ Source payload bytes read for preflight hashing: 11000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
-Elapsed (index refresh): 0.002s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 0.168s
+Elapsed (index refresh): 0.005s
+Elapsed (duplicate detection): 0.002s
+Elapsed (metadata extraction): 1.708s
 Elapsed (transfer): 0.027s
 
 === after real run tree
@@ -114,9 +118,11 @@ SKIP unknown.png [missing-date]
 Status: completed
 Scanned: 7  Transferred: 0  Would transfer: 0
 Duplicates: 5  Unsupported: 1  Missing date: 1  Special: 0
+Bursts: 0
+Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 0
-Elapsed: 0.041s
+Elapsed: 0.166s
 Index diagnostics
 Destination media paths inspected: 4
 Cached digests reused during refresh: 4
@@ -125,9 +131,9 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 0
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.000s
-Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.040s
+Elapsed (index refresh): 0.001s
+Elapsed (duplicate detection): 0.001s
+Elapsed (metadata extraction): 0.164s
 Elapsed (transfer): 0.000s
 exit=0
 
@@ -142,9 +148,11 @@ SKIP unknown.png [missing-date]
 Status: completed
 Scanned: 7  Transferred: 0  Would transfer: 3
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
+Bursts: 0
+Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 0.166s
+Elapsed: 1.679s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -153,9 +161,9 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.000s
-Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.165s
+Elapsed (index refresh): 0.001s
+Elapsed (duplicate detection): 0.001s
+Elapsed (metadata extraction): 1.674s
 Elapsed (transfer): 0.000s
 exit=0
 
@@ -164,7 +172,7 @@ Events-dry file contents byte-identical before/after dry run
 Events-dry/.pixmov exists: no
 
 === help flags check
-Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. --dry-run plans the import without any writes, and source originals are always left untouched.
+Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.
 
 Usage: pixmov [OPTIONS] <SOURCE> <DESTINATION>
 
@@ -180,7 +188,10 @@ Options:
           Plan imports without destination, index or media writes
 
   -v, --verbose
-          Print one line per item and the summary
+          Print one line per item (default; kept for compatibility)
+
+  -q, --quiet
+          Hide per-item lines; failures and the summary still print
 
       --log-file <PATH>
           Write a filtered itemized UTF-8 report to a new file
@@ -193,6 +204,18 @@ Options:
 
       --rebuild-index
           Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)
+
+      --skip-bursts
+          Skip later burst frames from the same camera/folder/second (default)
+
+      --keep-bursts
+          Import every burst frame instead of skipping later frames
+
+      --burst-window <SECONDS>
+          Burst candidate capture-time window in seconds (default: 2)
+
+      --burst-threshold <DISTANCE>
+          Maximum perceptual-hash Hamming distance for burst similarity, 0-64 (default: 12)
 
       --config <PATH>
           Read configuration from PATH (conventional name: pixmov.conf)
@@ -209,18 +232,3 @@ Options:
       --missing-date <POLICY>
           Missing capture date policy: skip (default) or mtime
 
-  -h, --help
-          Print help (see a summary with '-h')
-
-  -V, --version
-          Print version
-
-CONFIGURATION
-
-  pixmov reads optional TOML settings from the file given by --config
-  (conventional name: pixmov.conf). Supported keys:
-
-    template       Complete destination naming template.
-                   Default: {YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}
-    missing_date   Missing capture date policy: "skip" (default) or "mtime".
-    log_level      Report filter: "info" (default), "skipped", "error" or "issues".

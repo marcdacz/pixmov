@@ -142,6 +142,34 @@ pub struct RawMetadata {
     pub camera_make: Option<String>,
     /// Camera model (`IFD0:Model`), used for burst grouping.
     pub camera_model: Option<String>,
+    /// Camera serial number (`ExifIFD:SerialNumber`).
+    pub camera_serial: Option<String>,
+    /// EXIF `SubSecTimeOriginal`.
+    pub subsec_time_original: Option<String>,
+    /// EXIF `Orientation`.
+    pub orientation: Option<String>,
+    /// Apple burst identifier (`Apple:BurstUUID`).
+    pub burst_id_apple: Option<String>,
+    /// Google burst identifier (`XMP-GCamera:BurstID`).
+    pub burst_id_google: Option<String>,
+    /// GCam burst identifier (`XMP-GCreations:CameraBurstID`).
+    pub burst_id_gcreations: Option<String>,
+}
+
+impl RawMetadata {
+    /// Return the first non-empty burst identifier (trimmed) among the
+    /// Apple, Google, and GCam sources, in that priority order.
+    pub fn explicit_burst_id(&self) -> Option<&str> {
+        [
+            self.burst_id_apple.as_deref(),
+            self.burst_id_google.as_deref(),
+            self.burst_id_gcreations.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+    }
 }
 
 /// Errors raised while probing external metadata tools or interpreting results.
@@ -170,6 +198,17 @@ pub trait MetadataProvider {
     fn check_available(&self) -> Result<(), MetadataError>;
     /// Read all raw metadata known for `path`.
     fn read_raw(&self, path: &Path) -> Result<RawMetadata, MetadataError>;
+
+    /// Extract visual features for burst grouping from `path`. The default
+    /// implementation reports no features.
+    fn visual_features(
+        &self,
+        path: &Path,
+        raw: &RawMetadata,
+    ) -> Result<Option<crate::burst::VisualFeatures>, MetadataError> {
+        let _ = (path, raw);
+        Ok(None)
+    }
 }
 
 /// Parse a UTC offset such as `Z`, `+08:00`, `-0500`, or `+08`. Whitespace
@@ -422,6 +461,12 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
         quicktime_create_date: field("QuickTime:CreateDate"),
         camera_make: field("IFD0:Make"),
         camera_model: field("IFD0:Model"),
+        subsec_time_original: field("ExifIFD:SubSecTimeOriginal"),
+        orientation: field("IFD0:Orientation"),
+        camera_serial: field("ExifIFD:SerialNumber"),
+        burst_id_apple: field("Apple:BurstUUID"),
+        burst_id_google: field("XMP-GCamera:BurstID"),
+        burst_id_gcreations: field("XMP-GCreations:CameraBurstID"),
     })
 }
 
@@ -539,6 +584,12 @@ impl MetadataProvider for ExifToolProvider {
             .arg("-QuickTime:CreateDate")
             .arg("-Make")
             .arg("-Model")
+            .arg("-SubSecTimeOriginal")
+            .arg("-Orientation")
+            .arg("-SerialNumber")
+            .arg("-Apple:BurstUUID")
+            .arg("-XMP-GCamera:BurstID")
+            .arg("-XMP-GCreations:CameraBurstID")
             .arg(std::ffi::OsString::from(absolute))
             .output()
             .map_err(|e| MetadataError::Spawn(e.to_string()))?;
@@ -563,6 +614,16 @@ impl MetadataProvider for ExifToolProvider {
             MetadataError::MalformedOutput(format!("ExifTool output was not valid UTF-8: {e}"))
         })?;
         parse_exiftool_json(&stdout)
+    }
+
+    /// Extract visual features by delegating to [`crate::burst::extract_visual_features`].
+    fn visual_features(
+        &self,
+        path: &Path,
+        raw: &RawMetadata,
+    ) -> Result<Option<crate::burst::VisualFeatures>, MetadataError> {
+        crate::burst::extract_visual_features(&self.binary, path, raw.orientation.as_deref())
+            .map_err(MetadataError::Unavailable)
     }
 }
 
@@ -924,6 +985,12 @@ mod tests_json {
         "QuickTime:CreateDate": "2011:01:02 03:04:05",
         "IFD0:Make": "Samsung",
         "IFD0:Model": "GT-N7105",
+        "ExifIFD:SubSecTimeOriginal": "123456",
+        "IFD0:Orientation": "Horizontal (normal)",
+        "ExifIFD:SerialNumber": "SERIAL123",
+        "Apple:BurstUUID": "apple-burst-uuid",
+        "XMP-GCamera:BurstID": "google-burst-id",
+        "XMP-GCreations:CameraBurstID": "gcreations-burst-id",
         "SourceFile": "/ignored/x.jpg",
         "Extra": 42
     }]"#;
@@ -956,6 +1023,55 @@ mod tests_json {
         );
         assert_eq!(raw.camera_make.as_deref(), Some("Samsung"));
         assert_eq!(raw.camera_model.as_deref(), Some("GT-N7105"));
+        assert_eq!(raw.subsec_time_original.as_deref(), Some("123456"));
+        assert_eq!(raw.orientation.as_deref(), Some("Horizontal (normal)"));
+        assert_eq!(raw.camera_serial.as_deref(), Some("SERIAL123"));
+        assert_eq!(raw.burst_id_apple.as_deref(), Some("apple-burst-uuid"));
+        assert_eq!(raw.burst_id_google.as_deref(), Some("google-burst-id"));
+        assert_eq!(
+            raw.burst_id_gcreations.as_deref(),
+            Some("gcreations-burst-id")
+        );
+    }
+
+    #[test]
+    fn explicit_burst_id_priority_trim_and_empty() {
+        let raw = RawMetadata {
+            ..Default::default()
+        };
+        assert_eq!(raw.explicit_burst_id(), None);
+
+        let raw = RawMetadata {
+            burst_id_apple: Some("  apple-id  ".to_string()),
+            burst_id_google: Some("google-id".to_string()),
+            burst_id_gcreations: Some("gc-id".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(raw.explicit_burst_id(), Some("apple-id"));
+
+        let raw = RawMetadata {
+            burst_id_apple: Some("   ".to_string()),
+            burst_id_google: Some("google-id".to_string()),
+            burst_id_gcreations: Some("gc-id".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(raw.explicit_burst_id(), Some("google-id"));
+
+        let raw = RawMetadata {
+            burst_id_apple: Some(String::new()),
+            burst_id_google: Some("  ".to_string()),
+            burst_id_gcreations: Some(" gc-id ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(raw.explicit_burst_id(), Some("gc-id"));
+
+        let raw = RawMetadata {
+            burst_id_apple: Some(String::new()),
+            burst_id_google: Some("   ".to_string()),
+            burst_id_gcreations: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(raw.explicit_burst_id(), None);
     }
 
     #[test]
@@ -1084,6 +1200,15 @@ mod tests_provider {
         assert!(cap.contains("-QuickTime:CreateDate"), "capture: {cap}");
         assert!(cap.contains("-Make"), "capture: {cap}");
         assert!(cap.contains("-Model"), "capture: {cap}");
+        assert!(cap.contains("-SubSecTimeOriginal"), "capture: {cap}");
+        assert!(cap.contains("-Orientation"), "capture: {cap}");
+        assert!(cap.contains("-SerialNumber"), "capture: {cap}");
+        assert!(cap.contains("-Apple:BurstUUID"), "capture: {cap}");
+        assert!(cap.contains("-XMP-GCamera:BurstID"), "capture: {cap}");
+        assert!(
+            cap.contains("-XMP-GCreations:CameraBurstID"),
+            "capture: {cap}"
+        );
     }
 
     #[test]

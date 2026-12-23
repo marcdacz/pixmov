@@ -1,5 +1,6 @@
 //! Pixmov transfer core.
 
+pub mod burst;
 pub mod config;
 pub mod duplicate;
 pub mod engine;
