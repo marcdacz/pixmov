@@ -12,6 +12,11 @@ date fallback was added. Presentation extension at revision `d2cf88d`: interacti
 TUI dashboard (default on interactive terminals with plain fallback when stdout
 is not a TTY or with `--quiet`), NDJSON `--output json` mode, additive engine
 phase/source-scanned/planning-progress events, and TUI/JSON/runtime tests.
+TUI polish at revision `3f369fb`: small 3x23 inline pixel-art PIXMOV logo in the
+header (no extra vertical space), activity rows always show source and
+destination/skip info (details adds sizes), explicit `Filter:`/`Follow:` labels
+with `PAUSED (Space to resume)`, and an ANSI visual completion box (status
+headline, 100% bar, summary counters, throughput and index line) in scrollback.
 Plan revision: PM-01 revision 1, finalized 2026-12-22. Validation date:
 2026-12-23 (local time; UTC logs 2026-12-22T23:xxZ).
 
@@ -116,10 +121,10 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 242 tests total):
+Commands: `cargo test --workspace` (all pass, 246 tests total):
 
 - `pixmov-core` unit tests: 197
-- `pixmov-cli` unit tests: 28 (CLI/output modes, JSON sink, TUI model/render/runtime)
+- `pixmov-cli` unit tests: 32 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures): 17
   - `burst_detection.rs` 3, `cli_contract.rs` 3, `cli_interrupt.rs` 1,
@@ -217,9 +222,9 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | File | Lines covered / total | Line % | Region % | Function % |
 | --- | ---: | ---: | ---: | ---: |
 | pixmov-cli/src/json.rs | 323 / 337 | 95.85% | 91.63% | 90.00% |
-| pixmov-cli/src/main.rs | 1215 / 1278 | 95.07% | 92.88% | 87.76% |
+| pixmov-cli/src/main.rs | 1215 / 1280 | 94.92% | 92.88% | 87.76% |
 | pixmov-cli/src/tui/model.rs | 594 / 630 | 94.29% | 94.49% | 95.74% |
-| pixmov-cli/src/tui/render.rs | 647 / 697 | 92.83% | 92.35% | 100.00% |
+| pixmov-cli/src/tui/render.rs | 935 / 993 | 94.16% | 93.71% | 100.00% |
 | pixmov-cli/src/tui/run.rs | 203 / 369 | 55.01% | 58.59% | 40.54% |
 | pixmov-core/src/burst.rs | 259 / 268 | 96.64% | 97.74% | 100.00% |
 | pixmov-core/src/config.rs | 751 / 752 | 99.87% | 99.89% | 100.00% |
@@ -233,13 +238,13 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
 | **Core crate total** | **7999 / 8683** | **92.12%** | **92.29%** | **94.01%** |
-| **CLI crate total** | **2982 / 3311** | **90.06%** | **89.15%** | **83.16%** |
-| **Workspace total** | **10981 / 11994** | **91.55%** | **91.44%** | **91.46%** |
+| **CLI crate total** | **3270 / 3609** | **90.61%** | **89.76%** | **84.69%** |
+| **Workspace total** | **11269 / 12292** | **91.68%** | **91.57%** | **91.66%** |
 
 Presentation extension coverage note: `tui/run.rs` is 55.01% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (90.06%) and the workspace gate (91.55%).
+per-crate line threshold (90.61%) and the workspace gate (91.68%).
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
 lowest at 81.83%; its remaining uncovered lines are defensive error/race arcs

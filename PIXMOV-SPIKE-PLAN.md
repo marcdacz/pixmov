@@ -526,8 +526,11 @@ The TUI provides phase/progress/ETA, live statistics, rolling 60 s throughput,
 bounded colour-coded activity log, filters/scroll/freeze/details/help, safe
 q/Ctrl+C cancellation and terminal restoration, with final summary in
 scrollback. Engine changes are additive EventSink progress/phase events only;
-dedup/burst/copy behavior is unchanged. Evidence: `evidence/pm-01e/tui-smoke.txt`,
-`tui-benchmark.txt`, `REPORT.md`.
+dedup/burst/copy behavior is unchanged. Follow-up TUI polish at revision
+`3f369fb`: small inline pixel-art PIXMOV logo, activity rows show source and
+destination, explicit Filter/Follow labels, and visual ANSI completion box.
+Evidence: `evidence/pm-01e/tui-smoke.txt`, `tui-benchmark.txt`, `tui-sample.png`,
+`REPORT.md`.
 
 Further owner follow-ups at revisions `e079479`, `f2faf03`, `98f9e3e`: the
 missing-date fallback is enabled by default and `missing_date = "mtime"` now
