@@ -39,6 +39,7 @@ pub struct RunOptions {
     pub destination: PathBuf,
     pub dry_run: bool,
     pub verify_duplicates: bool,
+    pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
     pub log_level: LogLevel,
@@ -77,6 +78,7 @@ pub struct PreparedRun {
     pub destination_root: PathBuf,
     pub dry_run: bool,
     pub verify_duplicates: bool,
+    pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
     pub log_level: LogLevel,
@@ -407,6 +409,7 @@ pub fn validate_setup(
         destination_root,
         dry_run: options.dry_run,
         verify_duplicates: options.verify_duplicates,
+        skip_bursts: options.skip_bursts,
         rebuild_index: options.rebuild_index,
         log_file,
         log_level: options.log_level,
@@ -522,6 +525,43 @@ fn setup_environment(
     Ok((index, lock, entries))
 }
 
+/// Identity of a burst group: the directory, capture second, and camera
+/// make/model of one item. Used to decide which items belong to the same
+/// burst.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BurstKey {
+    directory: PathBuf,
+    second: chrono::NaiveDateTime,
+    make: Option<String>,
+    model: Option<String>,
+}
+
+/// Normalize a camera identity field: trim surrounding whitespace and treat
+/// empty strings as absent.
+fn camera_identity(value: Option<&str>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Build the burst-group key for one item: its source parent directory, the
+/// capture second, and the trimmed camera make/model.
+fn burst_key_for(
+    source_relative: &Path,
+    date: &crate::metadata::CaptureDate,
+    raw: &crate::metadata::RawMetadata,
+) -> BurstKey {
+    BurstKey {
+        directory: source_relative
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf(),
+        second: date.datetime,
+        make: camera_identity(raw.camera_make.as_deref()),
+        model: camera_identity(raw.camera_model.as_deref()),
+    }
+}
+
 /// Shared state threaded through the transfer engine for one run.
 struct EngineState<'a> {
     prepared: &'a PreparedRun,
@@ -531,6 +571,8 @@ struct EngineState<'a> {
     diagnostics: IndexDiagnostics,
     timings: Timings,
     counters: RunCounters,
+    burst_seen: std::collections::HashMap<BurstKey, PathBuf>,
+    last_success_target: Option<PathBuf>,
     sink: &'a mut dyn EventSink,
     cancel: &'a AtomicBool,
     report_write_error: Option<String>,
@@ -546,6 +588,19 @@ impl EngineState<'_> {
     /// could not be written.
     fn emit_item(&mut self, record: &ItemRecord) -> bool {
         self.counters.record_item(&record.status, record.size_bytes);
+        // Track the last successfully (re-)materialized target for later
+        // slices; any non-transfer outcome clears it.
+        self.last_success_target = match &record.status {
+            ItemStatus::Transferred { target, .. } | ItemStatus::WouldTransfer { target, .. } => {
+                Some(target.clone())
+            }
+            ItemStatus::Duplicate { .. }
+            | ItemStatus::Burst { .. }
+            | ItemStatus::Unsupported
+            | ItemStatus::MissingDate
+            | ItemStatus::Special
+            | ItemStatus::Failed { .. } => None,
+        };
         match self.sink.on_item(record) {
             Ok(()) => true,
             Err(e) => {
@@ -1103,6 +1158,24 @@ fn process_media(
         });
     };
 
+    // Burst skipping (photos only): when a frame with this burst key has
+    // already succeeded, emit a Burst record pointing at the kept frame's
+    // target instead of transferring this one. Otherwise remember the key so
+    // the first successful frame registers it below.
+    let burst_key = if state.prepared.skip_bursts && kind == MediaKind::Photo {
+        let key = burst_key_for(source_relative, &date, &raw);
+        if let Some(kept) = state.burst_seen.get(&key).cloned() {
+            return state.emit_item(&ItemRecord {
+                source: source_relative.to_path_buf(),
+                status: ItemStatus::Burst { kept },
+                size_bytes: size,
+            });
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     // Render the target path from the capture date and extension.
     let rendered = match state.prepared.template.render(&date, &ext) {
         Ok(p) => p,
@@ -1144,7 +1217,7 @@ fn process_media(
     }
 
     // Plan or copy the item.
-    if state.prepared.dry_run {
+    let continued = if state.prepared.dry_run {
         plan_dry_run(
             state,
             source_relative,
@@ -1164,7 +1237,18 @@ fn process_media(
             &date,
             preflight_digest,
         )
+    };
+    // Register the first successful frame of a burst: its target becomes the
+    // kept target for every later frame sharing this burst key. Failed frames
+    // clear last_success_target in emit_item, so a later frame can be kept.
+    if continued {
+        if let Some(key) = burst_key {
+            if let Some(target) = state.last_success_target.take() {
+                state.burst_seen.insert(key, target);
+            }
+        }
     }
+    continued
 }
 
 /// Execute one prepared transfer run: set up the engine environment,
@@ -1228,6 +1312,8 @@ pub fn execute(
         diagnostics,
         timings,
         counters,
+        burst_seen: std::collections::HashMap::new(),
+        last_success_target: None,
         sink,
         cancel,
         report_write_error: None,
@@ -1335,6 +1421,7 @@ mod tests_support {
             destination: destination.to_path_buf(),
             dry_run,
             verify_duplicates: false,
+            skip_bursts: true,
             rebuild_index: false,
             log_file: None,
             log_level: LogLevel::Info,
@@ -2101,6 +2188,7 @@ mod tests_cancel_report {
             destination_root: root.join("notdir"),
             dry_run: false,
             verify_duplicates: false,
+            skip_bursts: true,
             rebuild_index: false,
             log_file: None,
             log_level: LogLevel::Info,
@@ -2329,6 +2417,10 @@ mod tests_media_edges {
         }
         let mut opts2 = opts.clone();
         opts2.missing_date = MissingDatePolicy::Mtime;
+        // Both files share one mtime second and folder, which the burst
+        // logic would collapse; disable burst skipping so the test keeps
+        // exercising the mtime date policy.
+        opts2.skip_bursts = false;
         let (result2, sink2) = run(&opts2, &provider, &cancel);
         assert_eq!(
             (result2.exit_code(), result2.summary.status),
@@ -2568,5 +2660,107 @@ mod tests_index_update {
             ItemStatus::Duplicate { existing } if existing == target_rel
         ));
         assert_eq!(fs::read(&published).unwrap(), b"abc");
+    }
+}
+
+#[cfg(test)]
+mod tests_burst {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::{DateProvenance, RawMetadata};
+    use crate::report::{ItemStatus, RunStatus};
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    fn cam_raw(p: &Path) -> RawMetadata {
+        let mut r = raw_for(p, Some("2012:09:09 07:36:11"));
+        r.camera_make = Some("Samsung".into());
+        r.camera_model = Some("GT-N7105".into());
+        r
+    }
+
+    #[test]
+    fn burst_skips_later_frames_real_and_dry() {
+        const TARGET: &str = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        let provider = TestProvider::new(Box::new(|p| Ok(cam_raw(p))));
+
+        // Real run: p1 is kept; p2 and p3 burst-skip to its target.
+        let root = tempdir().unwrap();
+        let (source, dest) = (root.path().join("card"), root.path().join("Events"));
+        write_file(&source, "a/p1.jpg", b"one");
+        write_file(&source, "a/p2.jpg", b"two");
+        write_file(&source, "a/p3.jpg", b"three");
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(
+            (c.scanned, c.transferred, c.bursts, c.duplicates),
+            (3, 1, 2, 0)
+        );
+        assert_eq!((c.failed, c.run_errors, c.bytes_transferred), (0, 0, 3));
+        assert!(c.arithmetic_valid());
+        assert_eq!(sink.items.len(), 3);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: TARGET.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Burst {
+                kept: TARGET.into()
+            }
+        );
+        assert_eq!(
+            sink.items[2].status,
+            ItemStatus::Burst {
+                kept: TARGET.into()
+            }
+        );
+
+        // Dry run on a fresh destination: same plan, nothing is written.
+        let root2 = tempdir().unwrap();
+        let (source2, dest2) = (root2.path().join("card"), root2.path().join("Events"));
+        write_file(&source2, "a/p1.jpg", b"one");
+        write_file(&source2, "a/p2.jpg", b"two");
+        write_file(&source2, "a/p3.jpg", b"three");
+        let opts2 = options(&source2, &dest2, true);
+        let prepared2 = tests_support::prepared(&opts2, &provider);
+        let mut sink2 = CollectSink::new();
+        let res2 = execute(&prepared2, &provider, &mut sink2, &cancel);
+        assert_eq!(res2.exit_code(), 0);
+        let c2 = &res2.summary.counters;
+        assert_eq!(
+            (c2.scanned, c2.transferred, c2.would_transfer, c2.bursts),
+            (3, 0, 1, 2)
+        );
+        assert_eq!(c2.bytes_planned, 3);
+        assert_eq!(
+            sink2.items[0].status,
+            ItemStatus::WouldTransfer {
+                target: TARGET.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(
+            sink2.items[1].status,
+            ItemStatus::Burst {
+                kept: TARGET.into()
+            }
+        );
+        assert_eq!(
+            sink2.items[2].status,
+            ItemStatus::Burst {
+                kept: TARGET.into()
+            }
+        );
+        assert!(!dest2.exists());
     }
 }

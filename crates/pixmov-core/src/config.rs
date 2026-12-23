@@ -1,10 +1,11 @@
 //! Configuration loading, parsing, and effective-settings resolution.
 //!
-//! Configuration files are TOML with a small, fixed set of string keys:
-//! `template`, `missing_date`, and `log_level`. Comment lines starting with
-//! `#` are ignored by the TOML parser. CLI-style overrides are merged on top
-//! of the file configuration by [`resolve_settings`], where CLI values win
-//! over file values, and file values win over defaults.
+//! Configuration files are TOML with a small, fixed set of keys:
+//! `template`, `missing_date`, and `log_level` (strings), plus `skip_bursts`
+//! (boolean). Comment lines starting with `#` are ignored by the TOML
+//! parser. CLI-style overrides are merged on top of the file configuration
+//! by [`resolve_settings`], where CLI values win over file values, and file
+//! values win over defaults.
 
 use std::fs;
 use std::path::Path;
@@ -113,6 +114,8 @@ pub struct ConfigFile {
     pub missing_date: MissingDatePolicy,
     /// Reporting verbosity.
     pub log_level: LogLevel,
+    /// Whether burst captures are skipped.
+    pub skip_bursts: bool,
 }
 
 impl Default for ConfigFile {
@@ -121,6 +124,7 @@ impl Default for ConfigFile {
             template: DEFAULT_TEMPLATE.to_string(),
             missing_date: MissingDatePolicy::Skip,
             log_level: LogLevel::Info,
+            skip_bursts: true,
         }
     }
 }
@@ -138,6 +142,8 @@ pub struct ConfigOverrides {
     pub missing_date: Option<MissingDatePolicy>,
     /// Log-level override.
     pub log_level: Option<LogLevel>,
+    /// Burst-skipping override.
+    pub skip_bursts: Option<bool>,
 }
 
 /// Configuration after merging file settings with CLI overrides.
@@ -151,6 +157,8 @@ pub struct EffectiveSettings {
     pub missing_date: MissingDatePolicy,
     /// Reporting verbosity.
     pub log_level: LogLevel,
+    /// Whether burst captures are skipped.
+    pub skip_bursts: bool,
 }
 
 /// Errors produced while loading or resolving configuration.
@@ -168,6 +176,9 @@ pub enum ConfigError {
     /// A configuration key was given a non-string value.
     #[error("Configuration key `{key}` must be a string value.")]
     NonStringValue { key: String },
+    /// A configuration key was given a non-boolean value.
+    #[error("Configuration key `{key}` must be a boolean value.")]
+    NonBooleanValue { key: String },
     /// The log level value is not one of the known levels.
     #[error("Invalid log level `{0}`. Expected one of: info, skipped, error, issues.")]
     InvalidLogLevel(String),
@@ -181,9 +192,10 @@ pub enum ConfigError {
 
 /// Parse configuration from a TOML string.
 ///
-/// Only the keys `template`, `missing_date`, and `log_level` are allowed, and
-/// every value must be a string. An empty (or comment-only) document yields
-/// the default configuration.
+/// Only the keys `template`, `missing_date`, `log_level`, and `skip_bursts`
+/// are allowed. The first three must be strings; `skip_bursts` must be a
+/// boolean. An empty (or comment-only) document yields the default
+/// configuration.
 pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     let table = match text.parse::<toml::Table>() {
         Ok(table) => table,
@@ -193,21 +205,33 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     // Reject unknown keys before inspecting values so that the error does not
     // depend on map iteration order.
     for key in table.keys() {
-        if !matches!(key.as_str(), "template" | "missing_date" | "log_level") {
+        if !matches!(
+            key.as_str(),
+            "template" | "missing_date" | "log_level" | "skip_bursts"
+        ) {
             return Err(ConfigError::UnknownKey(key.clone()));
         }
     }
 
     let mut config = ConfigFile::default();
     for (key, value) in table {
-        let value = value
-            .as_str()
-            .ok_or_else(|| ConfigError::NonStringValue { key: key.clone() })?;
         match key.as_str() {
-            "template" => config.template = value.to_string(),
-            "missing_date" => config.missing_date = MissingDatePolicy::parse(value)?,
-            "log_level" => config.log_level = LogLevel::parse(value)?,
-            _ => unreachable!("keys are validated above"),
+            "skip_bursts" => {
+                config.skip_bursts = value
+                    .as_bool()
+                    .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
+            }
+            _ => {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| ConfigError::NonStringValue { key: key.clone() })?;
+                match key.as_str() {
+                    "template" => config.template = value.to_string(),
+                    "missing_date" => config.missing_date = MissingDatePolicy::parse(value)?,
+                    "log_level" => config.log_level = LogLevel::parse(value)?,
+                    _ => unreachable!("keys are validated above"),
+                }
+            }
         }
     }
     Ok(config)
@@ -257,6 +281,7 @@ pub fn resolve_settings(
         file_format: file,
         missing_date: overrides.missing_date.unwrap_or(config.missing_date),
         log_level: overrides.log_level.unwrap_or(config.log_level),
+        skip_bursts: overrides.skip_bursts.unwrap_or(config.skip_bursts),
     })
 }
 
@@ -289,6 +314,7 @@ mod tests {
         assert_eq!(config.template, DEFAULT_TEMPLATE);
         assert_eq!(config.missing_date, MissingDatePolicy::Skip);
         assert_eq!(config.log_level, LogLevel::Info);
+        assert!(config.skip_bursts);
     }
 
     #[test]
@@ -299,6 +325,7 @@ mod tests {
         assert_eq!(overrides.file_format, None);
         assert_eq!(overrides.missing_date, None);
         assert_eq!(overrides.log_level, None);
+        assert_eq!(overrides.skip_bursts, None);
     }
 
     #[test]
@@ -472,6 +499,7 @@ template = \"x.ext\" # trailing comment
     fn parse_config_non_string_values() {
         let cases = [
             ("template = 42", "template"),
+            ("template = true", "template"),
             ("log_level = true", "log_level"),
             ("missing_date = [\"skip\"]", "missing_date"),
             ("[template]\nname = \"x\"", "template"),
@@ -482,6 +510,50 @@ template = \"x.ext\" # trailing comment
                 err,
                 ConfigError::NonStringValue {
                     key: key.to_string()
+                },
+                "input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_config_skip_bursts() {
+        // Omitted: the default is true.
+        assert!(parse_config_str("").unwrap().skip_bursts);
+        assert!(
+            parse_config_str("template = \"x.ext\"")
+                .unwrap()
+                .skip_bursts
+        );
+
+        // Explicit false and true.
+        let config = parse_config_str("skip_bursts = false").unwrap();
+        assert!(!config.skip_bursts);
+        let config = parse_config_str("skip_bursts = true").unwrap();
+        assert!(config.skip_bursts);
+
+        // Mixed with other keys; other defaults are kept.
+        let config = parse_config_str("template = \"x.ext\"\nskip_bursts = false").unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert!(!config.skip_bursts);
+        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.log_level, LogLevel::Info);
+    }
+
+    #[test]
+    fn parse_config_skip_bursts_non_boolean() {
+        let cases = [
+            "skip_bursts = \"true\"",
+            "skip_bursts = \"false\"",
+            "skip_bursts = 1",
+            "skip_bursts = 0",
+        ];
+        for text in cases {
+            let err = parse_config_str(text).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NonBooleanValue {
+                    key: "skip_bursts".to_string()
                 },
                 "input: {text:?}"
             );
@@ -566,6 +638,7 @@ template = \"x.ext\" # trailing comment
         );
         assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
         assert_eq!(settings.log_level, LogLevel::Info);
+        assert!(settings.skip_bursts);
     }
 
     #[test]
@@ -686,6 +759,55 @@ template = \"x.ext\" # trailing comment
         let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
         assert_eq!(settings.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(settings.log_level, LogLevel::Error);
+    }
+
+    #[test]
+    fn resolve_skip_bursts_follows_config_without_override() {
+        // Default config: effective value is true.
+        let settings =
+            resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
+        assert!(settings.skip_bursts);
+
+        // Config false without override: effective false.
+        let config = ConfigFile {
+            skip_bursts: false,
+            ..ConfigFile::default()
+        };
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(!settings.skip_bursts);
+
+        // Parsed config with skip_bursts = false flows through to effective.
+        let config = parse_config_str("skip_bursts = false").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(!config.skip_bursts);
+        assert!(!settings.skip_bursts);
+    }
+
+    #[test]
+    fn resolve_skip_bursts_override_beats_config() {
+        // Override false beats config true.
+        let config = ConfigFile {
+            skip_bursts: true,
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            skip_bursts: Some(false),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(!settings.skip_bursts);
+
+        // Override true beats config false.
+        let config = ConfigFile {
+            skip_bursts: false,
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            skip_bursts: Some(true),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(settings.skip_bursts);
     }
 
     #[test]

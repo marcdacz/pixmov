@@ -138,6 +138,10 @@ pub struct RawMetadata {
     pub quicktime_userdata_datetime_original: Option<String>,
     /// QuickTime `CreateDate` atom value.
     pub quicktime_create_date: Option<String>,
+    /// Camera manufacturer (`IFD0:Make`), used for burst grouping.
+    pub camera_make: Option<String>,
+    /// Camera model (`IFD0:Model`), used for burst grouping.
+    pub camera_model: Option<String>,
 }
 
 /// Errors raised while probing external metadata tools or interpreting results.
@@ -416,6 +420,8 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
         quicktime_keys_creation_date: field("Keys:CreationDate"),
         quicktime_userdata_datetime_original: field("UserData:DateTimeOriginal"),
         quicktime_create_date: field("QuickTime:CreateDate"),
+        camera_make: field("IFD0:Make"),
+        camera_model: field("IFD0:Model"),
     })
 }
 
@@ -531,6 +537,8 @@ impl MetadataProvider for ExifToolProvider {
             .arg("-Keys:CreationDate")
             .arg("-UserData:DateTimeOriginal")
             .arg("-QuickTime:CreateDate")
+            .arg("-Make")
+            .arg("-Model")
             .arg(std::ffi::OsString::from(absolute))
             .output()
             .map_err(|e| MetadataError::Spawn(e.to_string()))?;
@@ -914,6 +922,8 @@ mod tests_json {
         "Keys:CreationDate": "2012:09:09 07:36:11+08:00",
         "UserData:DateTimeOriginal": "2012:09:09 07:36:11+08:00",
         "QuickTime:CreateDate": "2011:01:02 03:04:05",
+        "IFD0:Make": "Samsung",
+        "IFD0:Model": "GT-N7105",
         "SourceFile": "/ignored/x.jpg",
         "Extra": 42
     }]"#;
@@ -944,6 +954,8 @@ mod tests_json {
             raw.quicktime_create_date.as_deref(),
             Some("2011:01:02 03:04:05")
         );
+        assert_eq!(raw.camera_make.as_deref(), Some("Samsung"));
+        assert_eq!(raw.camera_model.as_deref(), Some("GT-N7105"));
     }
 
     #[test]
@@ -1070,6 +1082,8 @@ mod tests_provider {
         assert!(cap.contains("-j -G1 -a -s"), "capture: {cap}");
         assert!(cap.contains(file.to_str().unwrap()), "capture: {cap}");
         assert!(cap.contains("-QuickTime:CreateDate"), "capture: {cap}");
+        assert!(cap.contains("-Make"), "capture: {cap}");
+        assert!(cap.contains("-Model"), "capture: {cap}");
     }
 
     #[test]

@@ -1,4 +1,8 @@
 //! pixmov CLI: argument definition, help text, and option/config resolution.
+//!
+//! Terminal item output is on by default (one line per item); `-q/--quiet`
+//! hides per-item lines while failures and the summary still print. `-v/--verbose`
+//! is accepted for compatibility and conflicts with `--quiet`.
 
 use clap::Parser;
 use pixmov_core::config::{
@@ -31,6 +35,8 @@ CONFIGURATION
                    Default: {YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}
     missing_date   Missing capture date policy: \"skip\" (default) or \"mtime\".
     log_level      Report filter: \"info\" (default), \"skipped\", \"error\" or \"issues\".
+    skip_bursts    Skip burst frames (boolean, default true). Set false, or
+                   pass --keep-bursts, to import every burst frame.
 
   Precedence: CLI options override the configuration file, which overrides defaults.
 
@@ -40,6 +46,7 @@ CONFIGURATION
     template = \"{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}\"
     missing_date = \"skip\"
     log_level = \"info\"
+    skip_bursts = true
 
 NAMING
 
@@ -80,6 +87,16 @@ DUPLICATE DETECTION
   before skipping. \"--rebuild-index\" discards cached fingerprints and
   rebuilds from destination contents (in memory with \"--dry-run\").
 
+BURSTS
+
+  A burst is a group of photos captured in the same second by the same
+  camera (same Make and Model) from the same source folder. By default the
+  first frame of a burst is kept and later frames are skipped, printed as
+  \"SKIP <file> [burst] -> <kept target>\"; the summary's Bursts counter
+  tallies them. \"--skip-bursts\" states the default explicitly;
+  \"--keep-bursts\" (or skip_bursts = false in the configuration) imports
+  every burst frame. Videos are never burst-skipped.
+
 LOG LEVELS
 
   --log-level filters the item records written to --log-file:
@@ -87,7 +104,8 @@ LOG LEVELS
     skipped   Only skipped files
     error     Only errors
     issues    Skipped files and errors
-  Terminal output is controlled by --verbose; errors always print regardless.
+  Terminal output prints one line per item by default; \"-q/--quiet\" hides
+  per-item lines. Failures and the summary always print regardless.
 
 EXIT STATUS
 
@@ -101,9 +119,11 @@ EXIT STATUS
 EXAMPLES
 
   Preview an import without writing anything:
-    pixmov ./camera-card /Volumes/Photos/Events --dry-run --verbose
+    pixmov ./camera-card /Volumes/Photos/Events --dry-run
   Import with an itemized report file:
     pixmov ./camera-card /Volumes/Photos/Events --log-file ./import-2026-12-22.log
+  Import quietly, hiding per-item lines but keeping failures and the summary:
+    pixmov ./camera-card /Volumes/Photos/Events --quiet
   Import using a configuration file:
     pixmov ./camera-card /Volumes/Photos/Events --config ./pixmov.conf
   Two-level naming, e.g. \"2012/09_Sep/2012-09-09 07.36.11.jpg\":
@@ -117,7 +137,7 @@ EXAMPLES
     name = "pixmov",
     version,
     about = "Copy-first, rsync-inspired media importer",
-    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. --dry-run plans the import without any writes, and source originals are always left untouched.",
+    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.",
     after_help = AFTER_HELP
 )]
 struct Cli {
@@ -140,9 +160,17 @@ struct Cli {
     #[arg(
         short = 'v',
         long = "verbose",
-        help = "Print one line per item and the summary"
+        help = "Print one line per item (default; kept for compatibility)",
+        conflicts_with = "quiet"
     )]
     verbose: bool,
+    #[arg(
+        short = 'q',
+        long = "quiet",
+        help = "Hide per-item lines; failures and the summary still print",
+        conflicts_with = "verbose"
+    )]
+    quiet: bool,
     #[arg(
         long = "log-file",
         value_name = "PATH",
@@ -165,6 +193,17 @@ struct Cli {
         help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)"
     )]
     rebuild_index: bool,
+    #[arg(
+        long = "skip-bursts",
+        help = "Skip later burst frames from the same camera/folder/second (default)"
+    )]
+    skip_bursts: bool,
+    #[arg(
+        long = "keep-bursts",
+        help = "Import every burst frame instead of skipping later frames",
+        conflicts_with = "skip_bursts"
+    )]
+    keep_bursts: bool,
     #[arg(
         long = "config",
         value_name = "PATH",
@@ -243,6 +282,13 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         file_format: cli.file_format.clone(),
         missing_date,
         log_level,
+        skip_bursts: if cli.skip_bursts {
+            Some(true)
+        } else if cli.keep_bursts {
+            Some(false)
+        } else {
+            None
+        },
     };
     let settings = resolve_settings(&config, &overrides)
         .map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?;
@@ -253,6 +299,7 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         destination: cli.destination.clone(),
         dry_run: cli.dry_run,
         verify_duplicates: cli.verify_duplicates,
+        skip_bursts: settings.skip_bursts,
         rebuild_index: cli.rebuild_index,
         log_file: cli.log_file.clone(),
         log_level: settings.log_level,
@@ -262,7 +309,8 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
 }
 
 /// Event sink that mirrors report records to the terminal and an optional
-/// log file, honoring `--verbose` and the configured report log level.
+/// log file, honoring terminal verbosity (item lines by default; `--quiet`
+/// hides them) and the configured report log level. Failures always print.
 struct CliSink<'a> {
     verbose: bool,
     log_level: LogLevel,
@@ -367,8 +415,11 @@ fn dispatch(
             return 1;
         }
     }
+    // Item lines print by default; --quiet hides them, --verbose keeps
+    // them (it is the default, kept for compatibility).
+    let verbose = cli.verbose || !cli.quiet;
     let mut sink = CliSink {
-        verbose: cli.verbose,
+        verbose,
         log_level: prepared.log_level,
         log_file,
         out,
@@ -478,6 +529,10 @@ mod tests_help_options {
         for needle in [
             "--dry-run",
             "--verbose",
+            "--quiet",
+            "-q",
+            "--skip-bursts",
+            "--keep-bursts",
             "--log-file",
             "--log-level",
             "--verify-duplicates",
@@ -494,6 +549,8 @@ mod tests_help_options {
             "pixmov.conf",
             "missing_date",
             "log_level",
+            "skip_bursts",
+            "Bursts",
             "{YYYY}",
             "{MMM}",
             "{ext}",
@@ -524,7 +581,9 @@ mod tests_help_options {
     }
     #[test]
     fn resolve_options_defaults_and_overrides() {
-        let options = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        let default_cli = cli(&["pixmov", "src", "dst"]);
+        assert!(!default_cli.verbose && !default_cli.quiet);
+        let options = resolve_options(&default_cli).expect("defaults");
         assert_eq!(
             options.template.folder_pattern(),
             "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}"
@@ -535,6 +594,7 @@ mod tests_help_options {
         );
         assert_eq!(options.missing_date, MissingDatePolicy::Skip);
         assert_eq!(options.log_level, LogLevel::Info);
+        assert!(options.skip_bursts);
         assert!(!options.dry_run && !options.verify_duplicates && !options.rebuild_index);
         assert!(options.log_file.is_none());
         let options = resolve_options(&cli(&[
@@ -556,6 +616,7 @@ mod tests_help_options {
         ]))
         .expect("overrides");
         assert!(options.dry_run && options.verify_duplicates && options.rebuild_index);
+        assert!(options.skip_bursts);
         assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(options.log_level, LogLevel::Issues);
         assert_eq!(options.template.folder_pattern(), "");
@@ -570,6 +631,22 @@ mod tests_help_options {
         .expect("template");
         assert_eq!(options.template.folder_pattern(), "");
         assert_eq!(options.template.file_pattern(), "{YYYY}.{ext}");
+        let options =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--keep-bursts"])).expect("keep-bursts");
+        assert!(!options.skip_bursts);
+        let options =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--skip-bursts"])).expect("skip-bursts");
+        assert!(options.skip_bursts);
+        for conflicting in [
+            vec!["pixmov", "src", "dst", "--skip-bursts", "--keep-bursts"],
+            vec!["pixmov", "src", "dst", "--verbose", "--quiet"],
+            vec!["pixmov", "src", "dst", "-v", "-q"],
+        ] {
+            assert!(
+                Cli::try_parse_from(conflicting.iter().map(OsString::from)).is_err(),
+                "args {conflicting:?} should conflict"
+            );
+        }
     }
     #[test]
     fn resolve_options_config_and_errors() {
@@ -646,6 +723,34 @@ mod tests_help_options {
             bad.to_str().unwrap(),
         ]))
         .expect_err("unknown key");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+        let nobursts = dir.path().join("nobursts.conf");
+        std::fs::write(&nobursts, "skip_bursts = false\n").unwrap();
+        let nobursts_arg = nobursts.to_str().unwrap();
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", nobursts_arg]))
+            .expect("config skip_bursts");
+        assert!(!options.skip_bursts);
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            nobursts_arg,
+            "--skip-bursts",
+        ]))
+        .expect("CLI overrides config skip_bursts");
+        assert!(options.skip_bursts);
+        let notbool = dir.path().join("notbool.conf");
+        std::fs::write(&notbool, "skip_bursts = \"yes\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            notbool.to_str().unwrap(),
+        ]))
+        .expect_err("non-boolean skip_bursts");
         assert_eq!(failure.code, "CONFIG_ERROR");
         assert_eq!(failure.exit_code, 2);
     }
@@ -874,6 +979,7 @@ mod tests_flow {
                     src_arg,
                     dest_arg,
                     "--dry-run",
+                    "--quiet",
                     "--log-file",
                     log.to_str().unwrap(),
                     "--log-level",
@@ -905,6 +1011,7 @@ mod tests_flow {
                 "--config",
                 conf_arg,
                 "--dry-run",
+                "--quiet",
                 "--log-file",
                 root.join("log-conf.txt").to_str().unwrap(),
             ],
@@ -924,6 +1031,7 @@ mod tests_flow {
                 "--config",
                 conf_arg,
                 "--dry-run",
+                "--quiet",
                 "--log-level",
                 "info",
                 "--log-file",
@@ -937,6 +1045,39 @@ mod tests_flow {
             counted(&fs::read_to_string(root.join("log-conf2.txt")).unwrap()),
             4
         );
+    }
+
+    #[test]
+    fn default_verbose_item_lines_and_quiet_suppresses_them() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"AAA").unwrap();
+        fs::write(src.join("notes.txt"), b"E").unwrap();
+        let dest = root.join("Events");
+        let (src_arg, dest_arg) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        // Default: item lines print without --verbose.
+        let (code, out, err) = run(
+            &["pixmov", src_arg, dest_arg, "--dry-run"],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("PLAN a.jpg -> "), "default output: {out}");
+        assert!(
+            out.contains("SKIP notes.txt [unsupported]"),
+            "default output: {out}"
+        );
+        // --quiet: no per-item lines, but the summary still prints.
+        let (code, out, err) = run(
+            &["pixmov", src_arg, dest_arg, "--dry-run", "--quiet"],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.contains("PLAN ") && !out.contains("SKIP ") && !out.contains("COPY "));
+        assert!(out.contains("Status: completed"));
     }
 }
 

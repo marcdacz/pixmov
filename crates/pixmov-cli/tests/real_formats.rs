@@ -176,6 +176,7 @@ fn all_real_formats_dates_and_collisions() {
         card.to_str().unwrap(),
         dest.to_str().unwrap(),
         "--verbose",
+        "--keep-bursts",
         "--log-file",
         log.to_str().unwrap(),
     ]);
@@ -236,6 +237,7 @@ fn all_real_formats_dates_and_collisions() {
         card.to_str().unwrap(),
         dest.to_str().unwrap(),
         "--verbose",
+        "--keep-bursts",
         "--log-file",
         log2.to_str().unwrap(),
     ]);

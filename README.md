@@ -84,7 +84,8 @@ What a run does:
 | `SOURCE` | Existing readable directory, recursively traversed. |
 | `DESTINATION` | Destination directory. A real run creates it and missing parents automatically, even when no media is eligible. Generated media folders are created as needed. |
 | `-n`, `--dry-run` | Plan the import without destination, index or media writes. A requested log file is still written (its parent directory must already exist). |
-| `-v`, `--verbose` | Print one line per item and include index diagnostics and timings. Otherwise print failures and the summary. |
+| `-v`, `--verbose` | Accepted for compatibility; item output is on by default (equivalent to the default behavior). |
+| `-q`, `--quiet` | Hide per-item lines; failures and the summary still print. Mutually exclusive with `--verbose`. |
 | `--log-file <PATH>` | Write a filtered itemized UTF-8 report to a new file. No implicit report file is created. |
 | `--log-level <info\|skipped\|error\|issues>` | Override the report filter from configuration. Default `info`. Invalid values fail before any writes. |
 | `--verify-duplicates` | Byte-compare matching digest candidates before skipping (strict mode). Default trusts a full BLAKE3-256 digest plus revalidated file signatures. |
@@ -94,6 +95,8 @@ What a run does:
 | `--folder-format <PATTERN>` | Override only the relative folder pattern. Use `.` to place files directly in the destination root. |
 | `--file-format <PATTERN>` | Override only the filename pattern, which must end in `.{ext}`. |
 | `--missing-date <skip\|mtime>` | Override the missing-date policy. |
+| `--skip-bursts` | Skip later frames of a burst (same photo capture second, camera Make/Model and source folder). This is the default. |
+| `--keep-bursts` | Import every burst frame instead of skipping later frames. Mutually exclusive with `--skip-bursts`. |
 | `-h`, `--help` | Display complete usage, configuration values, naming tokens and examples without traversing or requiring ExifTool. |
 | `-V`, `--version` | Display `pixmov 0.1.0` without traversing. |
 
@@ -121,6 +124,7 @@ entries and `#` comments:
 template = "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
 missing_date = "skip"
 log_level = "info"
+skip_bursts = true
 ```
 
 | Key | Allowed values | Default |
@@ -128,9 +132,10 @@ log_level = "info"
 | `template` | Complete folder + filename template | `{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}` |
 | `missing_date` | `skip`, `mtime` | `skip` |
 | `log_level` | `info`, `skipped`, `error`, `issues` | `info` |
+| `skip_bursts` | boolean `true` / `false` | `true` |
 
-Unknown keys, malformed syntax, non-string values and invalid values fail
-before any media or log file is created. The conventional filename is
+Unknown keys, malformed syntax, non-string values (except boolean
+`skip_bursts`) and invalid values fail before any media or log file is created. The conventional filename is
 `pixmov.conf`, but `--config` accepts any path regardless of extension.
 
 ## Naming templates
@@ -207,6 +212,26 @@ Capture date precedence and reported provenance:
   source modification time represented in UTC and reports `mtime-utc`.
 - Provider failures (missing ExifTool, unreadable file, malformed JSON, invalid
   media) are operational per-item failures, not missing dates.
+
+### Burst skipping
+
+Burst frames are often written with the same capture second and no sub-second
+EXIF component while still being distinct photos (different bytes). With
+`skip_bursts = true` (the default), Pixmov keeps the **first** photo frame in
+stable source path order and skips later frames that share all of:
+
+- the same source relative folder,
+- the same capture second (`DateTimeOriginal` wall time truncated to seconds),
+- the same trimmed camera `Make` and `Model` (missing values match missing
+  values).
+
+Skipped frames are reported as `SKIP <source> [burst] -> <kept target>` and
+counted in the `Bursts` counter (and as skips for report filtering). Only
+photos participate; videos and files with missing dates are unaffected.
+Content duplicates still take precedence over burst handling, and existing
+destination files are never deleted. Disable burst skipping per run with
+`--keep-bursts` or persistently with `skip_bursts = false` in `pixmov.conf`.
+If the first frame fails, a later frame can become the kept representative.
 
 ## Duplicate detection, collisions and the SQLite cache
 
@@ -293,15 +318,18 @@ duplicate detection, metadata extraction and transfer.
 
 ## Reporting and log levels
 
-Terminal output is independent of the report level. `--verbose` prints one
-line per item plus summary and diagnostics; without it, only failures and the
-summary are printed. Error lines are always printed to stderr. The summary is
-printed even for partial failures and handled interruptions:
+Terminal output is independent of the report level. Per-item output is **on by
+default**: one line per item plus summary and diagnostics. `-q`/`--quiet` hides
+per-item lines but keeps failures and the summary (the `-v`/`--verbose` flag is
+still accepted for compatibility and conflicts with `--quiet`). Error lines are
+always printed to stderr. The summary is printed even for partial failures and
+handled interruptions:
 
 ```text
 Status: completed
 Scanned: 7  Transferred: 3  Would transfer: 0
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
+Bursts: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
 Elapsed: 0.012s
@@ -313,6 +341,7 @@ Elapsed: 0.012s
 | `transferred` | New files fully published (real run only). |
 | `would_transfer` | New files scheduled (dry run only). |
 | `duplicates` | Supported files skipped for verified matching content. |
+| `bursts` | Unique photo frames skipped after an earlier kept frame in the same burst group. |
 | `unsupported` | Regular files with unlisted extensions. |
 | `missing_date` | Unique media skipped because no valid date was available. |
 | `special` | Symlinks and non-regular entries skipped. |
@@ -321,16 +350,17 @@ Elapsed: 0.012s
 | `bytes_transferred` | Payload bytes of files fully published this run. |
 | `bytes_planned` | Payload bytes of files scheduled by a dry run. |
 
-`scanned = transferred + would_transfer + duplicates + unsupported +
+`scanned = transferred + would_transfer + duplicates + bursts + unsupported +
 missing_date + special + failed`. `run_errors` is separate. Status is
 `completed`, `partial-error`, or `interrupted`; exit codes are `0`, `1`, `130`.
 
-Item lines (console in verbose mode and in reports):
+Item lines (console and reports):
 
 ```text
 COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 PLAN a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
+SKIP b/IMG_0002.jpg [burst] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 SKIP notes.txt [unsupported]
 SKIP unknown.png [missing-date]
 SKIP link [special]
@@ -348,7 +378,7 @@ level, start time and roots; the footer records end time, complete summary and
 index diagnostics regardless of filter. The report is filtered only by
 `log_level`/`--log-level`:
 
-| Level | Transfers / plans | Skips | File and run errors |
+| Level | Transfers / plans | Skips (duplicates, bursts, unsupported, missing-date, special) | File and run errors |
 | --- | --- | --- | --- |
 | `info` (default) | Yes | Yes | Yes |
 | `skipped` | No | Yes | No |
@@ -426,8 +456,12 @@ evidence to `evidence/pm-01e/benchmark.txt`.
   Use `missing_date = "mtime"` / `--missing-date mtime` for UTC mtime fallback,
   or fix metadata in the source.
 - **Files skipped as `[duplicate]` unexpectedly** — duplicates are based on full
-  content, not names. Use `--dry-run --verbose` to see the existing path; only
-  files with different bytes are copied.
+  content, not names. Use `--dry-run` to see the existing path; only files with
+  different bytes are copied.
+- **Burst frames skipped as `[burst]`** — by default later photos with the same
+  capture second, camera Make/Model and source folder are skipped after the
+  first frame is kept. Use `--keep-bursts` or `skip_bursts = false` to import
+  every frame. Already imported destination files are never deleted.
 
 ## Scope and limitations
 

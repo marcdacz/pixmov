@@ -83,6 +83,7 @@ fn success_dry_run_all_levels_and_config_override() {
             card_str,
             events_str,
             "--dry-run",
+            "--quiet",
             "--log-file",
             log.to_str().unwrap(),
             "--log-level",
@@ -138,6 +139,7 @@ fn success_dry_run_all_levels_and_config_override() {
         "--config",
         conf_str,
         "--dry-run",
+        "--quiet",
         "--log-file",
         tmp.join("conf.log").to_str().unwrap(),
     ]);
@@ -157,6 +159,7 @@ fn success_dry_run_all_levels_and_config_override() {
         "--config",
         conf_str,
         "--dry-run",
+        "--quiet",
         "--log-level",
         "info",
         "--log-file",
