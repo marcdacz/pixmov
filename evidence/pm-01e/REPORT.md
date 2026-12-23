@@ -8,7 +8,10 @@ default, and `f2faf03` / `98f9e3e` which use **local wall time** for
 `missing_date = "mtime"` (matching Finder/ExifTool display, provenance
 `mtime-local`), add explicit `missing_date = "mtime-utc"` (`mtime-utc`) for
 deterministic UTC naming, and keep `skip` as the opt-out. No filename-based
-date fallback was added.
+date fallback was added. Presentation extension at revision `d2cf88d`: interactive
+TUI dashboard (default on interactive terminals with plain fallback when stdout
+is not a TTY or with `--quiet`), NDJSON `--output json` mode, additive engine
+phase/source-scanned/planning-progress events, and TUI/JSON/runtime tests.
 Plan revision: PM-01 revision 1, finalized 2026-12-22. Validation date:
 2026-12-23 (local time; UTC logs 2026-12-22T23:xxZ).
 
@@ -113,10 +116,10 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 223 tests total):
+Commands: `cargo test --workspace` (all pass, 242 tests total):
 
-- `pixmov-core` unit tests: 195
-- `pixmov-cli` unit tests: 11
+- `pixmov-core` unit tests: 197
+- `pixmov-cli` unit tests: 28 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures): 17
   - `burst_detection.rs` 3, `cli_contract.rs` 3, `cli_interrupt.rs` 1,
@@ -133,6 +136,22 @@ wall time** (`FileModifyDate` as shown by Finder/ExifTool, provenance
 tests opt out explicitly to keep their original plan counters;
 `default_mtime.rs` runs the compiled CLI under a deterministic
 `TZ=Australia/Melbourne` and covers local default, UTC option and skip.
+
+Presentation extension (revision `d2cf88d`, owner-approved): `--output
+tui|plain|json` with TUI default on interactive terminals and plain fallback
+when non-TTY or `--quiet`; JSON emits NDJSON start/phase/source_scanned/
+planning_progress/item/run_error/summary events. The TUI shows phase-aware
+progress/ETA, live counters, rolling 60 s throughput chart, bounded
+colour-coded activity log (2,000 entries), filters/scrolling/details/help, safe
+cancel (q/Ctrl+C waits for the current item and exits 130), RAII terminal
+restoration plus panic hook, and prints the completion summary into normal
+scrollback. Engine changes were additive EventSink defaults
+(`on_phase`/`on_source_scanned`/`on_planning_progress`) with no changes to
+dedup/burst/copy decisions. PTY smoke evidence: `tui-smoke.txt` (dry-run
+dashboard + summary scrollback; `q` cancel during 251-photo import exit 130).
+Plain-vs-TUI presentation overhead benchmark (`tui-benchmark.txt`, 250-entry
+dry-run under a real PTY): plain 2.163 s / 26.62 MB RSS / 115.6 entries/s,
+TUI 2.173 s / 27.02 MB RSS / 115.0 entries/s (within noise; same CPU time).
 
 ## Owner-approved burst-detection extension (revision `d40f838`)
 
@@ -197,29 +216,38 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 
 | File | Lines covered / total | Line % | Region % | Function % |
 | --- | ---: | ---: | ---: | ---: |
-| pixmov-cli/src/main.rs | 1033 / 1073 | 96.27% | 94.98% | 87.80% |
+| pixmov-cli/src/json.rs | 323 / 337 | 95.85% | 91.63% | 90.00% |
+| pixmov-cli/src/main.rs | 1215 / 1278 | 95.07% | 92.88% | 87.76% |
+| pixmov-cli/src/tui/model.rs | 594 / 630 | 94.29% | 94.49% | 95.74% |
+| pixmov-cli/src/tui/render.rs | 647 / 697 | 92.83% | 92.35% | 100.00% |
+| pixmov-cli/src/tui/run.rs | 203 / 369 | 55.01% | 58.59% | 40.54% |
 | pixmov-core/src/burst.rs | 259 / 268 | 96.64% | 97.74% | 100.00% |
 | pixmov-core/src/config.rs | 751 / 752 | 99.87% | 99.89% | 100.00% |
 | pixmov-core/src/duplicate.rs | 574 / 619 | 92.73% | 90.39% | 83.87% |
-| pixmov-core/src/engine.rs | 2210 / 2700 | 81.85% | 86.27% | 87.14% |
+| pixmov-core/src/engine.rs | 2330 / 2850 | 81.75% | 86.21% | 87.90% |
 | pixmov-core/src/index.rs | 1671 / 1709 | 97.78% | 91.71% | 96.69% |
 | pixmov-core/src/lib.rs | 7 / 7 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/metadata.rs | 854 / 888 | 96.17% | 96.15% | 93.67% |
-| pixmov-core/src/report.rs | 489 / 489 | 100.00% | 100.00% | 100.00% |
+| pixmov-core/src/report.rs | 514 / 514 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/scan.rs | 248 / 253 | 98.02% | 97.44% | 91.30% |
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
-| **Core crate total** | **7854 / 8508** | **92.31%** | **92.39%** | **93.98%** |
-| **CLI crate total** | **1033 / 1073** | **96.27%** | **94.98%** | **87.80%** |
-| **Workspace total** | **8887 / 9581** | **92.76%** | **92.68%** | **93.58%** |
+| **Core crate total** | **7999 / 8683** | **92.12%** | **92.29%** | **94.01%** |
+| **CLI crate total** | **2982 / 3311** | **90.06%** | **89.15%** | **83.16%** |
+| **Workspace total** | **10981 / 11994** | **91.55%** | **91.44%** | **91.46%** |
+
+Presentation extension coverage note: `tui/run.rs` is 55.01% because the real
+alternate-screen/PTY event loop and terminal guard paths are exercised by the
+PTY smoke script rather than unit tests; the CLI crate still clears the 90%
+per-crate line threshold (90.06%) and the workspace gate (91.55%).
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
 lowest at 81.83%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
-variants, planning failure fallbacks). Other modules are 92–100% line-covered,
-and the aggregate exceeds the 90% gate by 2.76 points. Full per-line data is
-in the HTML report.
+variants, planning failure fallbacks). Other core modules are 92–100%
+line-covered; workspace aggregate exceeds the 90% gate by 1.55 points. Full
+per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)
 
@@ -256,6 +284,10 @@ and re-reading a 64 MiB file (64 KiB streaming buffers).
 - `evidence/pm-01e/coverage-gate.txt`, `coverage-summary.txt`: full coverage
   gate output and per-file summary (HTML at `target/llvm-cov/html`).
 - `evidence/pm-01e/benchmark.txt`: benchmark report and logs.
+- `evidence/pm-01e/tui-smoke.txt`: PTY TUI dashboard dry-run, terminal
+  restoration/summary scrollback and `q` cancellation (exit 130) transcript.
+- `evidence/pm-01e/tui-benchmark.txt`: plain vs TUI wall/CPU/RSS/throughput
+  overhead under a real PTY.
 - `evidence/pm-01e/readme-examples.txt`: compiled release binary output for the
   documented `--folder-format`/`--file-format`, `pixmov.conf` + `--log-level
   issues`, `--template` and `--missing-date mtime` examples (`probe/verify_examples.sh`).
