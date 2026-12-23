@@ -505,4 +505,18 @@ Deferred items include fuzzy deduplication, continuous filesystem monitoring, pe
 
 > Implement Pixmov from `PIXMOV-SPIKE-PLAN.md` (PM-01) in the approved workspace using finalized revision 1 as the scope authorization. Start with PM-01A and keep evidence of the real format, timestamp and filesystem probes. Follow PM-01B through PM-01E and the acceptance criteria. Use Rust with a reusable core and thin CLI binary. Preserve source originals; make dry run, persistent SQLite-backed full-content digest duplicate detection with optional strict verification, automatic destination folder creation, collision handling and report counters work end to end. Surface any required contract changes to the owner with probe evidence, and continue other authorized work. Provide full validation logs, passing unit-only line coverage of at least 90%, per-file coverage and scenario test evidence, implementation revision, reproducible CLI examples, comprehensive `--help`, and a repository-root `README.md`. Do not push without explicit permission. Keep private plan and test evidence outside public commits.
 
-**Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23). Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, and `smoke-transcript.txt`. Unit-only coverage: 92.73% lines (workspace), 187 tests passing (166 core unit, 8 CLI unit, 13 integration). No contract deviations were required, all formats/dates were verified in PM-01A, and the repository remains local (not pushed). Recording is not required for this CLI feature.
+**Owner-approved extension (2026-12-23):** After PM-01 validation the owner
+requested CLI burst/similar-photo handling and verbose-by-default output.
+Implemented at revision `d40f838`: explicit burst IDs (Apple BurstUUID, Google
+BurstID, GCreations CameraBurstID) plus inferred camera/time-window/perceptual
+dHash clustering with fixed-anchor anti-transitive clusters and best-quality
+frame selection; `[burst]`/`[similar]` outcomes and `Bursts`/`Similar`
+counters; `skip_bursts` (default true), `burst_window_seconds` (default 2),
+`burst_threshold` (default 12) config keys and matching CLI flags; SQLite
+schema v2 with automatic v1 migration and persisted perceptual/quality/burst
+relation columns; verbose item output by default with `-q/--quiet`. Evidence:
+`evidence/pm-01e/REPORT.md` (extension section), `probe/burst/`, and
+`tests/burst_detection.rs`. Thresholds are configurable; calibration on a large
+labelled real-world burst corpus remains a documented limitation.
+
+**Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23), with the owner-approved burst/similar-photo extension at revision `d40f838`. Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, and `smoke-transcript.txt`. Unit-only coverage: 92.73% lines (workspace), 187 tests passing (166 core unit, 8 CLI unit, 13 integration). No contract deviations were required, all formats/dates were verified in PM-01A, and the repository remains local (not pushed). Recording is not required for this CLI feature.
