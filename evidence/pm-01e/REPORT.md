@@ -3,9 +3,12 @@
 Implementation revision: `d08b635` for the original PM-01 scope; `d40f838`
 for the owner-approved burst-detection extension (explicit IDs, perceptual
 grouping, quality selection, schema v2, verbose default + `--quiet`); and
-`e079479` which makes the UTC file-modification-time missing-date fallback
-(`missing_date = "mtime"`) the default (explicit `skip` disables it; no
-filename-based date fallback was added).
+`e079479` which made the file-modification-time missing-date fallback the
+default, and `f2faf03` / `98f9e3e` which use **local wall time** for
+`missing_date = "mtime"` (matching Finder/ExifTool display, provenance
+`mtime-local`), add explicit `missing_date = "mtime-utc"` (`mtime-utc`) for
+deterministic UTC naming, and keep `skip` as the opt-out. No filename-based
+date fallback was added.
 Plan revision: PM-01 revision 1, finalized 2026-12-22. Validation date:
 2026-12-23 (local time; UTC logs 2026-12-22T23:xxZ).
 
@@ -110,10 +113,10 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 220 tests total):
+Commands: `cargo test --workspace` (all pass, 223 tests total):
 
-- `pixmov-core` unit tests: 193
-- `pixmov-cli` unit tests: 10
+- `pixmov-core` unit tests: 195
+- `pixmov-cli` unit tests: 11
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures): 17
   - `burst_detection.rs` 3, `cli_contract.rs` 3, `cli_interrupt.rs` 1,
@@ -121,12 +124,15 @@ Commands: `cargo test --workspace` (all pass, 220 tests total):
     `real_timezone.rs` 1, `section8_failure.rs` 1, `section8_flow.rs` 1,
     `section8_levels.rs` 3
 
-Owner follow-up (revision `e079479`): undated files (for example screenshots)
-are no longer skipped by default; `missing_date = "mtime"` is the default
-fallback using `FileModifyDate` in UTC with provenance `mtime-utc`. Explicit
-`missing_date = "skip"` / `--missing-date skip` restores missing-date skips.
-Worked-scenario tests opt out explicitly to keep their original plan counters;
-`default_mtime.rs` covers the new default and opt-out through the compiled CLI.
+Owner follow-up (revisions `e079479`, `f2faf03`, `98f9e3e`): undated files (for
+example screenshots) are no longer skipped by default. `missing_date = "mtime"`
+is the default fallback and uses the source file modification time in **local
+wall time** (`FileModifyDate` as shown by Finder/ExifTool, provenance
+`mtime-local`); `missing_date = "mtime-utc"` uses UTC wall time (`mtime-utc`);
+`missing_date = "skip"` / `--missing-date skip` restores skipping. Worked-scenario
+tests opt out explicitly to keep their original plan counters;
+`default_mtime.rs` runs the compiled CLI under a deterministic
+`TZ=Australia/Melbourne` and covers local default, UTC option and skip.
 
 ## Owner-approved burst-detection extension (revision `d40f838`)
 
@@ -191,28 +197,28 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 
 | File | Lines covered / total | Line % | Region % | Function % |
 | --- | ---: | ---: | ---: | ---: |
-| pixmov-cli/src/main.rs | 966 / 1006 | 96.02% | 94.63% | 87.50% |
+| pixmov-cli/src/main.rs | 1033 / 1073 | 96.27% | 94.98% | 87.80% |
 | pixmov-core/src/burst.rs | 259 / 268 | 96.64% | 97.74% | 100.00% |
-| pixmov-core/src/config.rs | 717 / 718 | 99.86% | 99.89% | 100.00% |
+| pixmov-core/src/config.rs | 751 / 752 | 99.87% | 99.89% | 100.00% |
 | pixmov-core/src/duplicate.rs | 574 / 619 | 92.73% | 90.39% | 83.87% |
-| pixmov-core/src/engine.rs | 2207 / 2697 | 81.83% | 86.27% | 87.14% |
+| pixmov-core/src/engine.rs | 2210 / 2700 | 81.85% | 86.27% | 87.14% |
 | pixmov-core/src/index.rs | 1671 / 1709 | 97.78% | 91.71% | 96.69% |
 | pixmov-core/src/lib.rs | 7 / 7 | 100.00% | 100.00% | 100.00% |
-| pixmov-core/src/metadata.rs | 826 / 860 | 96.05% | 96.04% | 93.51% |
+| pixmov-core/src/metadata.rs | 854 / 888 | 96.17% | 96.15% | 93.67% |
 | pixmov-core/src/report.rs | 489 / 489 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/scan.rs | 248 / 253 | 98.02% | 97.44% | 91.30% |
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
-| **Core crate total** | **7789 / 8443** | **92.25%** | **92.34%** | **93.95%** |
-| **CLI crate total** | **966 / 1006** | **96.02%** | **94.63%** | **87.50%** |
-| **Workspace total** | **8755 / 9449** | **92.66%** | **92.58%** | **93.54%** |
+| **Core crate total** | **7854 / 8508** | **92.31%** | **92.39%** | **93.98%** |
+| **CLI crate total** | **1033 / 1073** | **96.27%** | **94.98%** | **87.80%** |
+| **Workspace total** | **8887 / 9581** | **92.76%** | **92.68%** | **93.58%** |
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
 lowest at 81.83%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other modules are 92–100% line-covered,
-and the aggregate exceeds the 90% gate by 2.66 points. Full per-line data is
+and the aggregate exceeds the 90% gate by 2.76 points. Full per-line data is
 in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)
