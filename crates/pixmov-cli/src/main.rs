@@ -265,7 +265,7 @@ struct Cli {
     file_format: Option<String>,
     #[arg(
         long = "missing-date",
-        value_name = "<skip|mtime|mtime-utc>",
+        value_name = "skip|mtime|mtime-utc",
         help = "Missing capture date policy: mtime (default, local file modification time), mtime-utc, or skip"
     )]
     missing_date: Option<String>,
