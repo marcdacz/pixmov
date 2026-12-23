@@ -94,7 +94,7 @@ What a run does:
 | `--template <PATTERN>` | Override the complete folder and filename template. Mutually exclusive with `--folder-format`/`--file-format`. |
 | `--folder-format <PATTERN>` | Override only the relative folder pattern. Use `.` to place files directly in the destination root. |
 | `--file-format <PATTERN>` | Override only the filename pattern, which must end in `.{ext}`. |
-| `--missing-date <skip\|mtime>` | Override the missing-date policy. |
+| `--missing-date <skip\|mtime>` | Missing capture date policy. Default `mtime`: use the source file's UTC modification time when no valid capture metadata exists. Use `skip` to omit such files. |
 | `--skip-bursts` | Enable burst/similar grouping (default). Later frames of a burst are skipped and the best-quality frame is kept. |
 | `--keep-bursts` | Import every burst frame instead of skipping later frames. Mutually exclusive with `--skip-bursts`. |
 | `--burst-window <SECONDS>` | Capture-time window used to find inferred burst candidates (default `2`; must be finite and non-negative). |
@@ -124,7 +124,7 @@ entries and `#` comments:
 ```toml
 # pixmov.conf
 template = "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
-missing_date = "skip"
+missing_date = "mtime"   # default; use "skip" to omit undated files
 log_level = "info"
 skip_bursts = true
 burst_window_seconds = 2
@@ -134,7 +134,7 @@ burst_threshold = 12
 | Key | Allowed values | Default |
 | --- | --- | --- |
 | `template` | Complete folder + filename template | `{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}` |
-| `missing_date` | `skip`, `mtime` | `skip` |
+| `missing_date` | `skip`, `mtime` | `mtime` (UTC file modification time fallback) |
 | `log_level` | `info`, `skipped`, `error`, `issues` | `info` |
 | `skip_bursts` | boolean `true` / `false` | `true` |
 | `burst_window_seconds` | finite non-negative number | `2` |
@@ -214,9 +214,12 @@ Capture date precedence and reported provenance:
   (year 0, `1970-01-01 00:00:00`, `1904-01-01 00:00:00`) are excluded and the
   next field is tried. Fractions of seconds are truncated by the default
   template.
-- If every field is absent/invalid: `missing_date = "skip"` (default) skips the
-  file and counts it under `missing_date`; `missing_date = "mtime"` uses the
-  source modification time represented in UTC and reports `mtime-utc`.
+- If every field is absent/invalid: `missing_date = "mtime"` (the default)
+  uses the source filesystem modification time represented in UTC and reports
+  `mtime-utc` — this imports screenshots and other undated files without
+  relying on filenames. `missing_date = "skip"` (or `--missing-date skip`)
+  instead skips the file and counts it under `missing_date`. No current
+  timestamp or filename-derived time is substituted.
 - Provider failures (missing ExifTool, unreadable file, malformed JSON, invalid
   media) are operational per-item failures, not missing dates.
 
@@ -254,7 +257,8 @@ fallback), visually matching frames are classified as **similar**, not burst:
 they are reported as `SKIP <source> [similar] -> <kept target>` and counted in
 the `Similar` counter.
 
-Only photos participate; videos and files with missing dates are unaffected.
+Only photos participate; videos are unaffected, and files skipped by
+`missing_date = "skip"` do not enter grouping.
 Content duplicates still take precedence over burst/similar grouping, and
 existing destination files are never deleted. If the kept frame fails, later
 frames can still be processed. Disable grouping per run with `--keep-bursts`
@@ -486,9 +490,11 @@ evidence to `evidence/pm-01e/benchmark.txt`.
 - **`ERROR ... [UNSAFE_TARGET_PARENT]`** — an existing folder along the generated
   target path is a symlink or non-directory. Remove or replace it; Pixmov never
   follows such parents during publication.
-- **Item reported `[missing-date]`** — no valid embedded capture date exists.
-  Use `missing_date = "mtime"` / `--missing-date mtime` for UTC mtime fallback,
-  or fix metadata in the source.
+- **Item reported `[missing-date]`** — no valid embedded capture date exists
+  and the missing-date policy is `skip` (use `--missing-date mtime` or
+  `missing_date = "mtime"` for the default UTC file-modification-time fallback,
+  or fix metadata in the source). With the default `mtime` policy such files
+  are imported with `[mtime-utc]` provenance.
 - **Files skipped as `[duplicate]` unexpectedly** — duplicates are based on full
   content, not names. Use `--dry-run` to see the existing path; only files with
   different bytes are copied.

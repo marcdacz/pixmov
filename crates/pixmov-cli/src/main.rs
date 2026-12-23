@@ -33,7 +33,9 @@ CONFIGURATION
 
     template       Complete destination naming template.
                    Default: {YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}
-    missing_date   Missing capture date policy: \"skip\" (default) or \"mtime\".
+    missing_date   Missing capture date policy: \"mtime\" (default) or \"skip\";
+                   an explicit \"skip\" disables the UTC file-modification-time
+                   fallback.
     log_level      Report filter: \"info\" (default), \"skipped\", \"error\" or \"issues\".
     skip_bursts    Skip burst frames (boolean, default true). Set false, or
                    pass --keep-bursts, to import every burst frame.
@@ -48,6 +50,7 @@ CONFIGURATION
 
     # pixmov.conf
     template = \"{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}\"
+    # Default is \"mtime\" (UTC file modification time); \"skip\" disables the fallback.
     missing_date = \"skip\"
     log_level = \"info\"
     skip_bursts = true
@@ -155,7 +158,7 @@ EXAMPLES
     name = "pixmov",
     version,
     about = "Copy-first, rsync-inspired media importer",
-    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.",
+    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. Files without capture metadata default to the UTC file modification time; --missing-date skip disables the fallback. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.",
     after_help = AFTER_HELP
 )]
 struct Cli {
@@ -261,7 +264,7 @@ struct Cli {
     #[arg(
         long = "missing-date",
         value_name = "POLICY",
-        help = "Missing capture date policy: skip (default) or mtime"
+        help = "Missing capture date policy: mtime (default, UTC file modification time) or skip"
     )]
     missing_date: Option<String>,
 }
@@ -607,6 +610,7 @@ mod tests_help_options {
             "--folder-format",
             "--file-format",
             "--missing-date",
+            "mtime (default",
             "-n",
             "-v",
             "-h",
@@ -661,7 +665,7 @@ mod tests_help_options {
             options.template.file_pattern(),
             "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
         );
-        assert_eq!(options.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(options.log_level, LogLevel::Info);
         assert!(options.skip_bursts);
         assert_eq!(options.burst_window_seconds, 2.0);
@@ -1121,6 +1125,8 @@ mod tests_flow {
                     src_arg,
                     dest_arg,
                     "--dry-run",
+                    "--missing-date",
+                    "skip",
                     "--quiet",
                     "--log-file",
                     log.to_str().unwrap(),
@@ -1153,6 +1159,8 @@ mod tests_flow {
                 "--config",
                 conf_arg,
                 "--dry-run",
+                "--missing-date",
+                "skip",
                 "--quiet",
                 "--log-file",
                 root.join("log-conf.txt").to_str().unwrap(),
@@ -1173,6 +1181,8 @@ mod tests_flow {
                 "--config",
                 conf_arg,
                 "--dry-run",
+                "--missing-date",
+                "skip",
                 "--quiet",
                 "--log-level",
                 "info",
@@ -1187,6 +1197,57 @@ mod tests_flow {
             counted(&fs::read_to_string(root.join("log-conf2.txt")).unwrap()),
             4
         );
+    }
+
+    #[test]
+    fn default_mtime_fallback_imports_undated_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("unknown.png"), b"x").unwrap();
+        let dest = root.join("Events");
+        let (src_arg, dest_arg) = (src.to_str().unwrap(), dest.to_str().unwrap());
+        // Default policy: the UTC file-modification-time fallback plans the
+        // undated file instead of skipping it.
+        let (code, out, err) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--dry-run",
+                "--log-file",
+                root.join("dry.log").to_str().unwrap(),
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("PLAN unknown.png -> "),
+            "default output: {out}"
+        );
+        assert!(out.contains("[mtime-utc]"), "default output: {out}");
+        assert!(out.contains("Missing date: 0"), "default output: {out}");
+        // An explicit --missing-date skip disables the fallback.
+        let (code, out, err) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--dry-run",
+                "--missing-date",
+                "skip",
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("SKIP unknown.png [missing-date]"),
+            "skip output: {out}"
+        );
+        assert!(out.contains("Missing date: 1"), "skip output: {out}");
     }
 
     #[test]

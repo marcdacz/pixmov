@@ -13,7 +13,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 1.630s
+Elapsed: 0.415s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -22,9 +22,9 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.002s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 1.627s
+Elapsed (index refresh): 0.000s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 0.414s
 Elapsed (transfer): 0.000s
 exit=0
 
@@ -43,7 +43,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 1.667s
+Elapsed: 0.418s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -52,23 +52,23 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.001s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 1.664s
+Elapsed (index refresh): 0.000s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 0.417s
 Elapsed (transfer): 0.000s
 exit=0
 --- ./import.log
 Pixmov report
 dry-run
 Log level: issues
-Start: 2026-12-23T08:17:42Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-examples-9XJrU0/camera-card
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-examples-9XJrU0/Events
+Start: 2026-12-23T09:27:47Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-examples-T6yEEl/camera-card
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-examples-T6yEEl/Events
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 SKIP b/old.mp4 [duplicate] -> misc/archived.mp4
 SKIP notes.txt [unsupported]
 SKIP unknown.png [missing-date]
-End: 2026-12-23T08:17:43Z
+End: 2026-12-23T09:27:48Z
 Status: completed
 Scanned: 7  Transferred: 0  Would transfer: 3
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
@@ -76,7 +76,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 1.667s
+Elapsed: 0.418s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -85,9 +85,9 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.001s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 1.664s
+Elapsed (index refresh): 0.000s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 0.417s
 Elapsed (transfer): 0.000s
 
 === complete --template override (dry-run)
@@ -102,5 +102,9 @@ Status: completed
 exit=0
 
 === --missing-date mtime example (dry-run, unknown.png becomes planned)
-PLAN unknown.png -> 081740.png [mtime-utc]
+PLAN unknown.png -> 092747.png [mtime-utc]
+exit=0
+
+=== default missing-date policy (mtime/UTC fallback) on an undated PNG
+PLAN unknown.png -> 2014-05-13 06.53.20.png [mtime-utc]
 exit=0

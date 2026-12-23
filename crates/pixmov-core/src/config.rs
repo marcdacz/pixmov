@@ -131,7 +131,7 @@ impl Default for ConfigFile {
     fn default() -> Self {
         ConfigFile {
             template: DEFAULT_TEMPLATE.to_string(),
-            missing_date: MissingDatePolicy::Skip,
+            missing_date: MissingDatePolicy::Mtime,
             log_level: LogLevel::Info,
             skip_bursts: true,
             burst_window_seconds: DEFAULT_BURST_WINDOW_SECONDS,
@@ -376,7 +376,7 @@ mod tests {
     fn default_config_file() {
         let config = ConfigFile::default();
         assert_eq!(config.template, DEFAULT_TEMPLATE);
-        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(config.log_level, LogLevel::Info);
         assert!(config.skip_bursts);
         // Burst defaults come from the burst module.
@@ -384,6 +384,31 @@ mod tests {
         assert_eq!(config.burst_window_seconds, 2.0);
         assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
         assert_eq!(config.burst_threshold, 12);
+    }
+
+    #[test]
+    fn default_missing_date_is_mtime() {
+        // The default falls back to the file modification time (UTC).
+        assert_eq!(ConfigFile::default().missing_date, MissingDatePolicy::Mtime);
+
+        // Resolution without overrides keeps the default.
+        let settings =
+            resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::Mtime);
+
+        // Explicit skip in the config file still disables the fallback.
+        let config = parse_config_str("missing_date = \"skip\"").unwrap();
+        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
+
+        // A CLI skip override still disables the fallback.
+        let overrides = ConfigOverrides {
+            missing_date: Some(MissingDatePolicy::Skip),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
     }
 
     #[test]
@@ -526,7 +551,7 @@ burst_threshold = 20
     fn parse_config_partial_keeps_defaults() {
         let config = parse_config_str("template = \"only.toml\"").unwrap();
         assert_eq!(config.template, "only.toml");
-        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(config.log_level, LogLevel::Info);
         assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
         assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
@@ -560,7 +585,7 @@ template = \"x.ext\" # trailing comment
 ";
         let config = parse_config_str(text).unwrap();
         assert_eq!(config.template, "x.ext");
-        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(config.log_level, LogLevel::Info);
     }
 
@@ -615,7 +640,7 @@ template = \"x.ext\" # trailing comment
         let config = parse_config_str("template = \"x.ext\"\nskip_bursts = false").unwrap();
         assert_eq!(config.template, "x.ext");
         assert!(!config.skip_bursts);
-        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(config.log_level, LogLevel::Info);
     }
 
@@ -794,7 +819,7 @@ template = \"x.ext\" # trailing comment
         let config = load_config_file(&path).unwrap();
         assert_eq!(config.template, "loaded/{f}.ext");
         assert_eq!(config.log_level, LogLevel::Skipped);
-        assert_eq!(config.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
     }
 
     #[test]
@@ -830,7 +855,7 @@ template = \"x.ext\" # trailing comment
             settings.file_format,
             "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
         );
-        assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
+        assert_eq!(settings.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(settings.log_level, LogLevel::Info);
         assert!(settings.skip_bursts);
         assert_eq!(settings.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);

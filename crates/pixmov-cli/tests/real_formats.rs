@@ -177,6 +177,8 @@ fn all_real_formats_dates_and_collisions() {
         dest.to_str().unwrap(),
         "--verbose",
         "--keep-bursts",
+        "--missing-date",
+        "skip",
         "--log-file",
         log.to_str().unwrap(),
     ]);
@@ -238,6 +240,8 @@ fn all_real_formats_dates_and_collisions() {
         dest.to_str().unwrap(),
         "--verbose",
         "--keep-bursts",
+        "--missing-date",
+        "skip",
         "--log-file",
         log2.to_str().unwrap(),
     ]);

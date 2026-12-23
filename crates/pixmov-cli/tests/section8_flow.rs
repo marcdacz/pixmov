@@ -153,7 +153,15 @@ fn worked_scenario_real_rerun_and_dry_run() {
         events.to_str().unwrap(),
         log1.to_str().unwrap(),
     );
-    let out = run(&[card_str, events_str, "--verbose", "--log-file", log1_str]);
+    let out = run(&[
+        card_str,
+        events_str,
+        "--verbose",
+        "--missing-date",
+        "skip",
+        "--log-file",
+        log1_str,
+    ]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -230,6 +238,8 @@ fn worked_scenario_real_rerun_and_dry_run() {
         card_str,
         events_str,
         "--verbose",
+        "--missing-date",
+        "skip",
         "--log-file",
         log2.to_str().unwrap(),
     ]);
@@ -274,6 +284,8 @@ fn worked_scenario_real_rerun_and_dry_run() {
         events2.to_str().unwrap(),
         "--dry-run",
         "--verbose",
+        "--missing-date",
+        "skip",
         "--log-file",
         logd.to_str().unwrap(),
     ]);

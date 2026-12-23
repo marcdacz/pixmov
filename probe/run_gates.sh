@@ -46,7 +46,7 @@ if [ -x "$BIN" ]; then
     (cd "$WORK" && find card Events -print | sort)
     echo
     echo "=== real run: pixmov card Events --verbose --log-file run1.log"
-    (cd "$WORK" && "$BIN" ./card ./Events --verbose --log-file ./run1.log); echo "exit=$?"
+    (cd "$WORK" && "$BIN" ./card ./Events --verbose --missing-date skip --log-file ./run1.log); echo "exit=$?"
     echo
     echo "=== generated log ./run1.log"
     cat "$WORK/run1.log"
@@ -55,13 +55,13 @@ if [ -x "$BIN" ]; then
     (cd "$WORK" && find card Events -print | sort)
     echo
     echo "=== rerun: pixmov card Events --verbose --log-file run2.log"
-    (cd "$WORK" && "$BIN" ./card ./Events --verbose --log-file ./run2.log); echo "exit=$?"
+    (cd "$WORK" && "$BIN" ./card ./Events --verbose --missing-date skip --log-file ./run2.log); echo "exit=$?"
     echo
     echo "=== dry run against a fresh destination copy"
     cp -R "$ROOT/probe/section8/Events" "$WORK/Events-dry"
     find "$WORK/Events-dry" -name .DS_Store -delete
     (cd "$WORK/Events-dry" && find . -type f -print | sort | xargs shasum -a 256) > "$WORK/dry-before.sha"
-    (cd "$WORK" && "$BIN" ./card ./Events-dry --dry-run --verbose --log-file ./dry.log); echo "exit=$?"
+    (cd "$WORK" && "$BIN" ./card ./Events-dry --dry-run --verbose --missing-date skip --log-file ./dry.log); echo "exit=$?"
     echo
     echo "=== proof fresh destination unchanged by dry run"
     (cd "$WORK/Events-dry" && find . -type f -print | sort | xargs shasum -a 256) > "$WORK/dry-after.sha"

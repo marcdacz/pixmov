@@ -104,6 +104,8 @@ fn failure_variant_and_retry() {
         card.to_str().unwrap(),
         events.to_str().unwrap(),
         "--verbose",
+        "--missing-date",
+        "skip",
         "--log-file",
         logf.to_str().unwrap(),
     ]);
@@ -176,6 +178,8 @@ fn failure_variant_and_retry() {
         card.to_str().unwrap(),
         events.to_str().unwrap(),
         "--verbose",
+        "--missing-date",
+        "skip",
         "--log-file",
         logr.to_str().unwrap(),
     ]);
