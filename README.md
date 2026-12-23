@@ -94,7 +94,7 @@ What a run does:
 | `--template <PATTERN>` | Override the complete folder and filename template. Mutually exclusive with `--folder-format`/`--file-format`. |
 | `--folder-format <PATTERN>` | Override only the relative folder pattern. Use `.` to place files directly in the destination root. |
 | `--file-format <PATTERN>` | Override only the filename pattern, which must end in `.{ext}`. |
-| `--missing-date <skip\|mtime>` | Missing capture date policy. Default `mtime`: use the source file's UTC modification time when no valid capture metadata exists. Use `skip` to omit such files. |
+| `--missing-date <skip\|mtime\|mtime-utc>` | Missing capture date policy. Default `mtime`: use the source file's local modification-time wall clock (matching Finder/ExifTool display) when no valid capture metadata exists. `mtime-utc` uses UTC wall time; `skip` omits such files. |
 | `--skip-bursts` | Enable burst/similar grouping (default). Later frames of a burst are skipped and the best-quality frame is kept. |
 | `--keep-bursts` | Import every burst frame instead of skipping later frames. Mutually exclusive with `--skip-bursts`. |
 | `--burst-window <SECONDS>` | Capture-time window used to find inferred burst candidates (default `2`; must be finite and non-negative). |
@@ -134,7 +134,7 @@ burst_threshold = 12
 | Key | Allowed values | Default |
 | --- | --- | --- |
 | `template` | Complete folder + filename template | `{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}` |
-| `missing_date` | `skip`, `mtime` | `mtime` (UTC file modification time fallback) |
+| `missing_date` | `skip`, `mtime`, `mtime-utc` | `mtime` (local file modification-time wall clock) |
 | `log_level` | `info`, `skipped`, `error`, `issues` | `info` |
 | `skip_bursts` | boolean `true` / `false` | `true` |
 | `burst_window_seconds` | finite non-negative number | `2` |
@@ -215,11 +215,13 @@ Capture date precedence and reported provenance:
   next field is tried. Fractions of seconds are truncated by the default
   template.
 - If every field is absent/invalid: `missing_date = "mtime"` (the default)
-  uses the source filesystem modification time represented in UTC and reports
-  `mtime-utc` — this imports screenshots and other undated files without
-  relying on filenames. `missing_date = "skip"` (or `--missing-date skip`)
-  instead skips the file and counts it under `missing_date`. No current
-  timestamp or filename-derived time is substituted.
+  uses the source filesystem modification time converted to the host's local
+  wall clock (matching Finder and ExifTool `FileModifyDate` display) and
+  reports `mtime-local` — this imports screenshots and other undated files
+  without relying on filenames. `missing_date = "mtime-utc"` uses UTC wall time
+  (`mtime-utc`) for timezone-independent naming; `missing_date = "skip"` (or
+  `--missing-date skip`) skips the file and counts it under `missing_date`. No
+  current timestamp or filename-derived time is substituted.
 - Provider failures (missing ExifTool, unreadable file, malformed JSON, invalid
   media) are operational per-item failures, not missing dates.
 
@@ -491,10 +493,10 @@ evidence to `evidence/pm-01e/benchmark.txt`.
   target path is a symlink or non-directory. Remove or replace it; Pixmov never
   follows such parents during publication.
 - **Item reported `[missing-date]`** — no valid embedded capture date exists
-  and the missing-date policy is `skip` (use `--missing-date mtime` or
-  `missing_date = "mtime"` for the default UTC file-modification-time fallback,
-  or fix metadata in the source). With the default `mtime` policy such files
-  are imported with `[mtime-utc]` provenance.
+  and the missing-date policy is `skip` (use `--missing-date mtime` for the
+  default local file-modification-time fallback, `--missing-date mtime-utc` for
+  UTC, or fix metadata in the source). With the default `mtime` policy such
+  files are imported with `[mtime-local]` provenance.
 - **Files skipped as `[duplicate]` unexpectedly** — duplicates are based on full
   content, not names. Use `--dry-run` to see the existing path; only files with
   different bytes are copied.

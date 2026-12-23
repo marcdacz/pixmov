@@ -37,7 +37,7 @@ EOF
   (cd "$WORK" && "$BIN" ./camera-card ./Events --dry-run --verbose --missing-date mtime \
     --file-format '{HH}{mm}{ss}.{ext}' --folder-format '.' | grep 'unknown.png' || true); echo "exit=0"
   echo
-  echo "=== default missing-date policy (mtime/UTC fallback) on an undated PNG"
+  echo "=== default missing-date policy (local mtime fallback) on an undated PNG"
   (cd "$WORK" && touch -t 201405131653.20 camera-card/unknown.png && "$BIN" ./camera-card ./Events --dry-run --verbose \
     --folder-format '.' --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}' | grep 'unknown.png' || true); echo "exit=0"
 } > "$OUT" 2>&1

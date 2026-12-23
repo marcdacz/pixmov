@@ -56,6 +56,8 @@ pub enum DateProvenance {
     QuicktimeUserdata,
     /// QuickTime/MP4 creation date without timezone information.
     QuicktimeUnzoned,
+    /// File modification time, interpreted as local wall time.
+    MtimeLocal,
     /// File modification time, interpreted as UTC.
     MtimeUtc,
 }
@@ -70,6 +72,7 @@ impl DateProvenance {
             Self::QuicktimeKeys => "quicktime-keys",
             Self::QuicktimeUserdata => "quicktime-userdata",
             Self::QuicktimeUnzoned => "quicktime-unzoned",
+            Self::MtimeLocal => "mtime-local",
             Self::MtimeUtc => "mtime-utc",
         }
     }
@@ -351,8 +354,10 @@ pub fn parse_valid_date(
 /// `DateTimeOriginal`, then `CreateDate`; a QuickTime date with no parsed
 /// offset is recorded as [`DateProvenance::QuicktimeUnzoned`]. Invalid or
 /// placeholder fields fall through to the next candidate. When no date is
-/// usable, `Skip` yields `None` and `Mtime` falls back to the file
-/// modification time as UTC.
+/// usable, `Skip` yields `None`, `Mtime` falls back to the file
+/// modification time as local wall time
+/// ([`DateProvenance::MtimeLocal`]), and `MtimeUtc` falls back to the
+/// modification time as UTC ([`DateProvenance::MtimeUtc`]).
 pub fn select_capture_date(
     kind: MediaKind,
     raw: &RawMetadata,
@@ -420,7 +425,15 @@ pub fn select_capture_date(
 
     match policy {
         crate::config::MissingDatePolicy::Skip => None,
-        crate::config::MissingDatePolicy::Mtime => mtime.map(|t| CaptureDate {
+        crate::config::MissingDatePolicy::Mtime => mtime.map(|t| {
+            let local: chrono::DateTime<chrono::Local> = chrono::DateTime::<chrono::Local>::from(t);
+            CaptureDate {
+                datetime: local.naive_local(),
+                offset: Some(<chrono::FixedOffset as chrono::Offset>::fix(local.offset())),
+                provenance: DateProvenance::MtimeLocal,
+            }
+        }),
+        crate::config::MissingDatePolicy::MtimeUtc => mtime.map(|t| CaptureDate {
             datetime: chrono::DateTime::<chrono::Utc>::from(t).naive_utc(),
             offset: chrono::FixedOffset::east_opt(0),
             provenance: DateProvenance::MtimeUtc,
@@ -671,6 +684,7 @@ mod tests_classify {
             (DateProvenance::QuicktimeKeys, "quicktime-keys"),
             (DateProvenance::QuicktimeUserdata, "quicktime-userdata"),
             (DateProvenance::QuicktimeUnzoned, "quicktime-unzoned"),
+            (DateProvenance::MtimeLocal, "mtime-local"),
             (DateProvenance::MtimeUtc, "mtime-utc"),
         ];
         for (variant, name) in cases {
@@ -891,15 +905,35 @@ mod tests_select {
     fn photo_missing_date_policy() {
         let empty = photo(None, None, None, None);
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let got = select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, Some(t))
-            .unwrap();
+        let got = select_capture_date(
+            MediaKind::Photo,
+            &empty,
+            MissingDatePolicy::MtimeUtc,
+            Some(t),
+        )
+        .unwrap();
         assert_eq!(
             (got.provenance, got.datetime, off(got.offset)),
             (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0))
         );
         assert_eq!(
-            select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, None),
+            select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::MtimeUtc, None),
             None
+        );
+    }
+
+    #[test]
+    fn mtime_policy_uses_local_wall_time() {
+        let empty = photo(None, None, None, None);
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let local: chrono::DateTime<chrono::Local> = chrono::DateTime::<chrono::Local>::from(t);
+        let got = select_capture_date(MediaKind::Photo, &empty, MissingDatePolicy::Mtime, Some(t))
+            .unwrap();
+        assert_eq!(got.provenance, DateProvenance::MtimeLocal);
+        assert_eq!(got.datetime, local.naive_local());
+        assert_eq!(
+            got.offset,
+            Some(<chrono::FixedOffset as chrono::Offset>::fix(local.offset()))
         );
     }
 

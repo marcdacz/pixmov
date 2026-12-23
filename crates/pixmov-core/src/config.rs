@@ -79,8 +79,11 @@ impl std::fmt::Display for LogLevel {
 pub enum MissingDatePolicy {
     /// Skip files without a discoverable date.
     Skip,
-    /// Fall back to the file modification time.
+    /// Fall back to the file modification time in local wall time, matching
+    /// how macOS Finder and ExifTool `FileModifyDate` display it.
     Mtime,
+    /// Fall back to the file modification time in UTC.
+    MtimeUtc,
 }
 
 impl MissingDatePolicy {
@@ -89,6 +92,7 @@ impl MissingDatePolicy {
         match s.trim() {
             "skip" => Ok(MissingDatePolicy::Skip),
             "mtime" => Ok(MissingDatePolicy::Mtime),
+            "mtime-utc" => Ok(MissingDatePolicy::MtimeUtc),
             other => Err(ConfigError::InvalidMissingDate(other.to_string())),
         }
     }
@@ -98,6 +102,7 @@ impl MissingDatePolicy {
         match self {
             MissingDatePolicy::Skip => "skip",
             MissingDatePolicy::Mtime => "mtime",
+            MissingDatePolicy::MtimeUtc => "mtime-utc",
         }
     }
 }
@@ -204,8 +209,8 @@ pub enum ConfigError {
     /// The log level value is not one of the known levels.
     #[error("Invalid log level `{0}`. Expected one of: info, skipped, error, issues.")]
     InvalidLogLevel(String),
-    /// The missing-date policy value is not `skip` or `mtime`.
-    #[error("Invalid missing-date policy `{0}`. Expected `skip` or `mtime`.")]
+    /// The missing-date policy value is not `skip`, `mtime`, or `mtime-utc`.
+    #[error("Invalid missing-date policy `{0}`. Expected `skip`, `mtime`, or `mtime-utc`.")]
     InvalidMissingDate(String),
     /// The burst window value is not a finite non-negative number.
     #[error("Invalid burst_window_seconds value `{0}`: expected a finite non-negative number.")]
@@ -388,7 +393,8 @@ mod tests {
 
     #[test]
     fn default_missing_date_is_mtime() {
-        // The default falls back to the file modification time (UTC).
+        // The default falls back to the file modification time in local wall
+        // time (as shown by macOS Finder / ExifTool FileModifyDate).
         assert_eq!(ConfigFile::default().missing_date, MissingDatePolicy::Mtime);
 
         // Resolution without overrides keeps the default.
@@ -408,6 +414,25 @@ mod tests {
             ..ConfigOverrides::default()
         };
         let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
+    }
+
+    #[test]
+    fn missing_date_mtime_utc_explicit_config() {
+        // Explicit config value parses to MtimeUtc.
+        let config = parse_config_str("missing_date = \"mtime-utc\"").unwrap();
+        assert_eq!(config.missing_date, MissingDatePolicy::MtimeUtc);
+
+        // Resolution without overrides keeps MtimeUtc.
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.missing_date, MissingDatePolicy::MtimeUtc);
+
+        // A CLI override still wins over the config value.
+        let overrides = ConfigOverrides {
+            missing_date: Some(MissingDatePolicy::Skip),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
         assert_eq!(settings.missing_date, MissingDatePolicy::Skip);
     }
 
@@ -493,16 +518,34 @@ mod tests {
             MissingDatePolicy::parse("mtime").unwrap(),
             MissingDatePolicy::Mtime
         );
+        assert_eq!(
+            MissingDatePolicy::parse("mtime-utc").unwrap(),
+            MissingDatePolicy::MtimeUtc
+        );
         // Surrounding whitespace is ignored.
         assert_eq!(
             MissingDatePolicy::parse("  skip  ").unwrap(),
             MissingDatePolicy::Skip
         );
+        assert_eq!(
+            MissingDatePolicy::parse(" mtime-utc ").unwrap(),
+            MissingDatePolicy::MtimeUtc
+        );
     }
 
     #[test]
     fn missing_date_parse_rejects_invalid() {
-        for bad in ["", "SKIP", "Skip", "none", "skip mtime"] {
+        // Parsing is case-sensitive and only accepts the exact spellings.
+        for bad in [
+            "",
+            "SKIP",
+            "Skip",
+            "none",
+            "skip mtime",
+            "MtimeUtc",
+            "MTIME-UTC",
+            "mtime_utc",
+        ] {
             let err = MissingDatePolicy::parse(bad).unwrap_err();
             assert_eq!(
                 err,
@@ -516,8 +559,10 @@ mod tests {
     fn missing_date_as_str_and_display() {
         assert_eq!(MissingDatePolicy::Skip.as_str(), "skip");
         assert_eq!(MissingDatePolicy::Mtime.as_str(), "mtime");
+        assert_eq!(MissingDatePolicy::MtimeUtc.as_str(), "mtime-utc");
         assert_eq!(MissingDatePolicy::Skip.to_string(), "skip");
         assert_eq!(MissingDatePolicy::Mtime.to_string(), "mtime");
+        assert_eq!(MissingDatePolicy::MtimeUtc.to_string(), "mtime-utc");
         // Round-trip through parse.
         assert_eq!(
             MissingDatePolicy::parse(MissingDatePolicy::Skip.as_str()).unwrap(),
@@ -526,6 +571,10 @@ mod tests {
         assert_eq!(
             MissingDatePolicy::parse(MissingDatePolicy::Mtime.as_str()).unwrap(),
             MissingDatePolicy::Mtime
+        );
+        assert_eq!(
+            MissingDatePolicy::parse(MissingDatePolicy::MtimeUtc.as_str()).unwrap(),
+            MissingDatePolicy::MtimeUtc
         );
     }
 

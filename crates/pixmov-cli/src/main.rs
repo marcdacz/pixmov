@@ -33,9 +33,9 @@ CONFIGURATION
 
     template       Complete destination naming template.
                    Default: {YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}
-    missing_date   Missing capture date policy: \"mtime\" (default) or \"skip\";
-                   an explicit \"skip\" disables the UTC file-modification-time
-                   fallback.
+    missing_date   Missing capture date policy: \"mtime\" (default, local wall
+                   time), \"mtime-utc\" (UTC), or \"skip\" (omit files without
+                   a capture date).
     log_level      Report filter: \"info\" (default), \"skipped\", \"error\" or \"issues\".
     skip_bursts    Skip burst frames (boolean, default true). Set false, or
                    pass --keep-bursts, to import every burst frame.
@@ -50,8 +50,9 @@ CONFIGURATION
 
     # pixmov.conf
     template = \"{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}\"
-    # Default is \"mtime\" (UTC file modification time); \"skip\" disables the fallback.
-    missing_date = \"skip\"
+    # Default is \"mtime\" (local file modification time); \"mtime-utc\" uses
+    # UTC; \"skip\" disables the fallback.
+    missing_date = \"mtime\"
     log_level = \"info\"
     skip_bursts = true
     burst_window_seconds = 2
@@ -113,10 +114,11 @@ BURSTS
   exposure, and resolution) is kept and later frames are skipped, printed
   as \"SKIP <file> [burst] -> <kept target>\"; duplicate detection takes
   precedence over burst grouping. Photos without a reliable capture date
-  (mtime fallback) are classified \"[similar]\" instead. \"--skip-bursts\"
-  states the default explicitly; \"--keep-bursts\" (or skip_bursts = false
-  in the configuration) imports every burst frame. Videos are never
-  burst-skipped. The summary prints Bursts: and Similar: counters.
+  (the mtime or mtime-utc fallback) are classified \"[similar]\" instead.
+  \"--skip-bursts\" states the default explicitly; \"--keep-bursts\" (or
+  skip_bursts = false in the configuration) imports every burst frame.
+  Videos are never burst-skipped. The summary prints Bursts: and
+  Similar: counters.
 
 LOG LEVELS
 
@@ -158,7 +160,7 @@ EXAMPLES
     name = "pixmov",
     version,
     about = "Copy-first, rsync-inspired media importer",
-    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. Files without capture metadata default to the UTC file modification time; --missing-date skip disables the fallback. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.",
+    long_about = "Copy-first, rsync-inspired media importer. Recursively discovers photos and videos in SOURCE, organizes copies in DESTINATION by capture metadata, and skips content duplicates using a destination-local BLAKE3/SQLite index; existing files are never overwritten. Files without capture metadata default to the local file modification time; --missing-date mtime-utc uses UTC, and --missing-date skip disables the fallback. --dry-run plans the import without any writes, and source originals are always left untouched. Terminal output prints one line per item by default; -q/--quiet hides per-item lines while failures and the summary still print.",
     after_help = AFTER_HELP
 )]
 struct Cli {
@@ -263,8 +265,8 @@ struct Cli {
     file_format: Option<String>,
     #[arg(
         long = "missing-date",
-        value_name = "POLICY",
-        help = "Missing capture date policy: mtime (default, UTC file modification time) or skip"
+        value_name = "<skip|mtime|mtime-utc>",
+        help = "Missing capture date policy: mtime (default, local file modification time), mtime-utc, or skip"
     )]
     missing_date: Option<String>,
 }
@@ -728,6 +730,59 @@ mod tests_help_options {
                 "args {conflicting:?} should conflict"
             );
         }
+    }
+    #[test]
+    fn resolve_options_missing_date_policies() {
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--missing-date",
+            "mtime-utc",
+        ]))
+        .expect("--missing-date mtime-utc");
+        assert_eq!(options.missing_date, MissingDatePolicy::MtimeUtc);
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--missing-date", "mtime"]))
+            .expect("--missing-date mtime");
+        assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
+        let dir = tempdir().unwrap();
+        let conf = dir.path().join("pixmov.conf");
+        std::fs::write(&conf, "missing_date = \"mtime-utc\"\n").unwrap();
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf.to_str().unwrap(),
+        ]))
+        .expect("config missing_date mtime-utc");
+        assert_eq!(options.missing_date, MissingDatePolicy::MtimeUtc);
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf.to_str().unwrap(),
+            "--missing-date",
+            "skip",
+        ]))
+        .expect("CLI overrides config");
+        assert_eq!(options.missing_date, MissingDatePolicy::Skip);
+        let failure = resolve_options(&cli(&["pixmov", "src", "dst", "--missing-date", "nope"]))
+            .expect_err("invalid policy");
+        assert_eq!(failure.code, "INVALID_MISSING_DATE");
+        assert_eq!(failure.exit_code, 2);
+        let badconf = dir.path().join("bad-date.conf");
+        std::fs::write(&badconf, "missing_date = \"nope\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            badconf.to_str().unwrap(),
+        ]))
+        .expect_err("invalid config policy");
+        assert_eq!(failure.exit_code, 2);
     }
     #[test]
     fn resolve_options_config_and_errors() {
@@ -1208,7 +1263,7 @@ mod tests_flow {
         fs::write(src.join("unknown.png"), b"x").unwrap();
         let dest = root.join("Events");
         let (src_arg, dest_arg) = (src.to_str().unwrap(), dest.to_str().unwrap());
-        // Default policy: the UTC file-modification-time fallback plans the
+        // Default policy: the local file-modification-time fallback plans the
         // undated file instead of skipping it.
         let (code, out, err) = run(
             &[
@@ -1227,8 +1282,24 @@ mod tests_flow {
             out.contains("PLAN unknown.png -> "),
             "default output: {out}"
         );
-        assert!(out.contains("[mtime-utc]"), "default output: {out}");
+        assert!(out.contains("[mtime-local]"), "default output: {out}");
         assert!(out.contains("Missing date: 0"), "default output: {out}");
+        // --missing-date mtime-utc uses the modification time as UTC.
+        let (code, out, err) = run(
+            &[
+                "pixmov",
+                src_arg,
+                dest_arg,
+                "--dry-run",
+                "--missing-date",
+                "mtime-utc",
+            ],
+            &FlowProvider,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("[mtime-utc]"), "mtime-utc output: {out}");
+        assert!(out.contains("Missing date: 0"), "mtime-utc output: {out}");
         // An explicit --missing-date skip disables the fallback.
         let (code, out, err) = run(
             &[

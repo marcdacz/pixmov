@@ -177,7 +177,7 @@ fn mtime_fallback_similar_classification() {
         s(&card),
         s(&events),
         "--missing-date",
-        "mtime",
+        "mtime-utc",
         "--log-file",
         s(&log),
     ]);

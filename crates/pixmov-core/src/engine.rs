@@ -1548,7 +1548,10 @@ fn plan_photo_entries(
             .map(str::to_string);
         let camera = camera_identity_key(&raw);
         let timestamp = crate::burst::effective_timestamp(&date, &raw);
-        let reliable_capture = date.provenance != crate::metadata::DateProvenance::MtimeUtc;
+        let reliable_capture = !matches!(
+            date.provenance,
+            crate::metadata::DateProvenance::MtimeUtc | crate::metadata::DateProvenance::MtimeLocal
+        );
         let photo = PlannedPhoto {
             source_relative: relative_path.clone(),
             source_abs,
@@ -3223,7 +3226,7 @@ mod tests_media_edges {
                 .unwrap();
         }
         let mut opts2 = opts.clone();
-        opts2.missing_date = MissingDatePolicy::Mtime;
+        opts2.missing_date = MissingDatePolicy::MtimeUtc;
         // Both files share one mtime second and folder, which the burst
         // logic would collapse; disable burst skipping so the test keeps
         // exercising the mtime date policy.
@@ -3716,7 +3719,7 @@ mod tests_burst_enhanced {
             }
         });
         let mut opts = options(&source, &dest, false);
-        opts.missing_date = crate::config::MissingDatePolicy::Mtime;
+        opts.missing_date = crate::config::MissingDatePolicy::MtimeUtc;
         let prepared = prepared(&opts, &provider);
         let mut sink = CollectSink::new();
         let cancel = AtomicBool::new(false);
