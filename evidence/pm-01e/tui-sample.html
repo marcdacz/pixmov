@@ -1,0 +1,41 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Pixmov TUI sample</title>
+<style>
+html,body{margin:0;padding:0;background:#05070d;}
+body{padding:12px;font-family:"SF Mono","Menlo","Monaco","Courier New",monospace;}
+.term{width:max-content;margin:0 auto;background:#0b0f18;border:1px solid #1d2636;border-radius:10px;box-shadow:0 12px 34px rgba(0,0,0,.55);overflow:hidden;}
+.bar{height:26px;background:#121826;border-bottom:1px solid #1d2636;display:flex;align-items:center;padding:0 10px;gap:6px;color:#7f8ca6;font-size:10px;}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;}
+pre{margin:0;padding:10px 12px 9px;color:#d5deee;font-size:10px;line-height:1.38;letter-spacing:0;white-space:pre;}
+.c{color:#35d0e0}.g{color:#45d483}.y{color:#f6c343}.m{color:#d682ff}.r{color:#ff6b6b}.d{color:#7b8aa6}.gr{color:#8a97ad}.b{font-weight:700}
+.note{text-align:center;color:#53607a;font-size:9px;margin-top:6px;}
+</style></head><body>
+<div class="term"><div class="bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span style="margin-left:8px">pixmov — /Volumes/2TB Dock/Photos</span></div>
+<pre>┌─ <span class="c">PIXMOV v0.1.0</span> ────────────────────────────────────────────────────────────────────────────────────── <span class="y">RUNNING</span> ─┐
+│<span class="d">Source: </span>/Volumes/2TB LaCie/Pictures/Camera Roll                                                                 │
+│<span class="d">Dest:   </span>/Volumes/2TB Dock/Photos   <span class="d">Mode: </span>REAL   <span class="d">Phase: </span>Processing                                               │
+├─ Overall progress ─────────────────────────────────────────────────────────────────────────────────────────────┤
+│<span class="c">██████████████████████████████████████████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░</span>  68.4%                 │
+│8,550 / 12,500 entries                        ETA ~02m 38s   Elapsed 05m 42s                                    │
+├─ Statistics ───────────────────────────────────────────────────────────────────────────────────────────────────┤
+│<span class="d">Copied</span> <span class="g">6,842</span>      <span class="d">Duplicates</span> <span class="y">1,205</span>      <span class="d">Bursts</span> <span class="m">124</span>      <span class="d">Similars</span> <span class="c">12</span>                                             │
+│<span class="d">Unsupported</span> 48      <span class="d">Missing date</span> 20      <span class="d">Special</span> 3      <span class="d">Errors</span> <span class="r">5</span>                                                │
+│<span class="d">Bytes copied</span> <span class="c">42.8 GB</span>      <span class="d">Bytes skipped</span> 9.7 GB                                                                  │
+├─ Processing throughput ───────────────────────────────────────────────────────────────────────── <span class="c">25.4 files/s</span> ─┤
+│<span class="c">▁▂▃▃▄▃▄▅▅▅▄▅▆▇▆▆▅▄▄▅▆▇█▇▆▆▅▅▅▆▇█▇▇▆▅▅▆▇███▇▆▆▅▆▇█▇▇▆▅▆▇█▇▇▆▅</span>                                                    │
+│<span class="d">files/s</span> <span class="c">25.4</span>   <span class="d">MB/s</span> <span class="c">128.0</span>   <span class="d">avg</span> <span class="c">24.8 files/s</span>   <span class="d">elapsed</span> <span class="c">05m 42s</span>   <span class="d">ETA</span> <span class="c">~02m 38s</span>                                   │
+│<span class="gr">60s ago</span>                                                                                                      <span class="gr">Now</span>│
+├─ Live activity [ALL] ──────────────────────────────────────────────────────────────────────────── <span class="gr">FOLLOWING ●</span> ─┤
+│<span class="gr">22:14:01</span> <span class="g">COPY        </span> IMG_4821.HEIC → 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.heic                           │
+│<span class="gr">22:14:01</span> <span class="y">DUPLICATE   </span> IMG_4822.JPG → 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.jpg                             │
+│<span class="gr">22:14:02</span> <span class="g">COPY        </span> DSC_1024.NEF → 2024/06_Jun/2024-06-15/2024-06-15 22.14.02.dng                             │
+│<span class="gr">22:14:02</span> <span class="m">BURST       </span> IMG_4823.JPG → 2024/06_Jun/2024-06-15/2024-06-15 22.14.02.jpg                             │
+│<span class="gr">22:14:03</span> <span class="c">SIMILAR     </span> IMG_4828.JPG → 2024/06_Jun/2024-06-15/2024-06-15 22.14.02.jpg                             │
+│<span class="gr">22:14:03</span> <span class="gr">SKIPPED     </span> notes.txt [unsupported]                                                                   │
+│<span class="gr">22:14:03</span> <span class="r">ERROR       </span> DSC_1025.JPG [METADATA_FAILED] ExifTool could not read file                               │
+│<span class="gr">22:14:04</span> <span class="g">COPY        </span> IMG_4830.HEIC → 2024/06_Jun/2024-06-15/2024-06-15 22.14.04.heic                           │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│<span class="d">↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · D Details · ? Help · Q Cancel/Quit</span>          │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</pre></div>
+<div class="note">Sample dashboard render with simulated data — actual values come from the live engine</div>
+</body></html>
