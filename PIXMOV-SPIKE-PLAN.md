@@ -530,6 +530,13 @@ matches new photos against existing destination anchors (explicit-ID and
 inferred burst/similar) before new clustering. Regression tests verify run 2
 and run 3 are idempotent (0 transfers, unchanged destination).
 
+Owner follow-up (cluster anchor hash, schema v4): remaining copies came from
+inferred clusters whose skipped members were similar to the fixed cluster
+anchor but not to the kept frame (which is chosen by quality). Schema v4 adds
+`anchor_hash` on kept rows so rerun matching uses the original cluster
+anchor's dHash, generalizing to arbitrary cluster sizes (3, 10, more).
+Regression tests cover the 3-frame chain and a 10-frame cluster across reruns.
+
 Owner-approved presentation extension at revision `d2cf88d`: add `--output
 tui|plain|json` (TUI default on interactive terminals, plain fallback when
 stdout is not a TTY or with `--quiet`; JSON emits NDJSON events plus summary).

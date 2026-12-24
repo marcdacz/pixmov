@@ -268,15 +268,17 @@ frames can still be processed. Disable grouping per run with `--keep-bursts`
 or persistently with `skip_bursts = false` in `pixmov.conf`; tune inference
 with `--burst-window`/`--burst-threshold` or the matching config keys.
 Perceptual hashes, quality metrics, explicit burst IDs, relation markers
-(`burst`/`similar`) and burst anchor metadata (capture time and camera
-Make/Model/Serial) are persisted on kept destination files in the schema-v3
-index (`user_version = 3`; v1/v2 indexes are migrated automatically, and
+(`burst`/`similar`), burst anchor metadata (capture time and camera
+Make/Model/Serial) and the original inferred cluster anchor's dHash
+(`anchor_hash`) are persisted on kept destination files in the schema-v4
+index (`user_version = 4`; v1/v2/v3 indexes are migrated automatically, and
 legacy `burst`/`similar` rows missing anchor metadata are backfilled from the
 destination file on the next run). Existing destination burst/similar
-representatives act as anchors during planning, so later frames of a group
-already represented in the destination stay classified as burst/similar on
-every rerun instead of being regrouped and copied — repeated identical imports
-are idempotent.
+representatives act as anchors during planning, using the recorded cluster
+anchor hash (falling back to the kept frame's hash for legacy rows), so every
+frame in an inferred group — regardless of group size — stays classified as
+burst/similar on every rerun instead of being regrouped and copied. Repeated
+identical imports are idempotent.
 
 ## Duplicate detection, collisions and the SQLite cache
 
@@ -285,7 +287,7 @@ regardless of its name, folder or metadata-derived target. Identity ignores
 source device paths and is not filename-based.
 
 - The index lives at `<DESTINATION>/.pixmov/index.sqlite3` (SQLite rollback
-  journal mode, `user_version = 3`) with one `media_files` table keyed by native
+  journal mode, `user_version = 4`) with one `media_files` table keyed by native
   relative-path bytes and a composite `media_files_size_hash` index on
   `(size_bytes, blake3)`. The reserved `.pixmov` directory is excluded from
   media discovery.

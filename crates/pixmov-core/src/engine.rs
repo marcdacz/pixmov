@@ -676,6 +676,9 @@ struct PlannedPhoto {
     features: Option<crate::burst::VisualFeatures>,
     reserved_target: Option<PathBuf>,
     relation: Option<RelationKind>,
+    /// Hash of the original inferred cluster anchor, recorded on the kept
+    /// frame of an inferred group.
+    anchor_hash: Option<u64>,
 }
 
 /// The role a planned photo will play once its burst group is resolved.
@@ -855,7 +858,9 @@ fn load_destination_anchors(
             relation,
             camera,
             timestamp,
-            hash,
+            // Prefer the recorded cluster anchor hash; legacy rows without
+            // one fall back to the (possibly backfilled) perceptual hash.
+            hash: row.anchor_hash.or(hash),
         });
     }
     Ok(anchors)
@@ -1761,6 +1766,7 @@ fn plan_photo_entries(
             features: None,
             reserved_target: None,
             relation: None,
+            anchor_hash: None,
         };
         plans.push((
             relative_path.clone(),
@@ -1871,10 +1877,10 @@ fn group_photo_plans(
             }
         }
     }
-    let mut groups_to_mark: Vec<(Vec<usize>, RelationKind)> = Vec::new();
+    let mut groups_to_mark: Vec<(Vec<usize>, RelationKind, Option<u64>)> = Vec::new();
     for members in explicit_groups.values() {
         if members.len() >= 2 {
-            groups_to_mark.push((members.clone(), RelationKind::Burst));
+            groups_to_mark.push((members.clone(), RelationKind::Burst, None));
         }
     }
 
@@ -2005,9 +2011,15 @@ fn group_photo_plans(
                     None => clusters.push((idx, vec![idx])),
                 }
             }
-            for (_, members) in clusters {
+            for (anchor_idx, members) in clusters {
                 if members.len() >= 2 {
-                    groups_to_mark.push((members, relation));
+                    // Record the original inferred cluster anchor's hash so
+                    // future runs can re-anchor against it.
+                    let anchor_hash = match &plans[anchor_idx].1 {
+                        PhotoPlan::Pending { photo, .. } => photo.features.as_ref().map(|f| f.hash),
+                        _ => None,
+                    };
+                    groups_to_mark.push((members, relation, anchor_hash));
                 }
             }
         }
@@ -2015,7 +2027,7 @@ fn group_photo_plans(
 
     // Mark each group: the best-scoring member keeps the frame, every other
     // member is skipped in favor of the kept index.
-    for (members, relation) in groups_to_mark {
+    for (members, relation, anchor_hash) in groups_to_mark {
         for &idx in &members {
             ensure_photo_features(state, provider, plans, idx);
         }
@@ -2032,6 +2044,7 @@ fn group_photo_plans(
             if let PhotoPlan::Pending { photo, role } = &mut plans[idx].1 {
                 if idx == best {
                     photo.relation = Some(relation);
+                    photo.anchor_hash = anchor_hash;
                 } else {
                     *role = PhotoRole::Skipped {
                         relation,
@@ -2276,6 +2289,7 @@ fn execute_photo_plan(
                     stored.camera_make = photo.camera.0.clone();
                     stored.camera_model = photo.camera.1.clone();
                     stored.camera_serial = photo.camera.2.clone();
+                    stored.anchor_hash = photo.anchor_hash;
                     if let Err(e) = state.index.update_features(&target, &stored) {
                         let _ = state.emit_run_error("INDEX_UPDATE_FAILED", e.to_string());
                         return false;
@@ -4439,6 +4453,239 @@ mod tests_burst_enhanced {
         let mut media2 = Vec::new();
         media_files(&dest2, &mut media2);
         assert_eq!(media2, vec![dest2.join(target2)]);
+    }
+
+    #[test]
+    fn rerun_matches_chain_member_via_cluster_anchor_hash() {
+        // Regression: the cluster anchor (a1, hash 0) differs visually from the
+        // kept frame (a2, hash 0xFFF); reruns must match members via the anchor.
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/a1.jpg", b"1");
+        write_file(&source, "a/a2.jpg", b"2");
+        write_file(&source, "a/a3.jpg", b"3");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = match name {
+                    "a1.jpg" => "2012:09:09 07:36:10",
+                    "a2.jpg" => "2012:09:09 07:36:11",
+                    _ => "2012:09:09 07:36:12",
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|p: &Path| {
+                match p.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+                    "a1.jpg" => Some(feat(0x0, 1.0)),
+                    "a2.jpg" => Some(feat(0xFFF, 5.0)),
+                    "a3.jpg" => Some(feat(0xFFF000, 1.0)),
+                    _ => None,
+                }
+            });
+        let prepared = prepared(&options(&source, &dest, false), &provider);
+        let cancel = AtomicBool::new(false);
+        // Run 1: a2/a3 are 12 bits from the a1 anchor within the 2s window; a2 (5.0) keeps.
+        let mut sink = CollectSink::new();
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!(
+            (
+                c.scanned,
+                c.transferred,
+                c.bursts,
+                c.duplicates,
+                c.bytes_transferred
+            ),
+            (3, 1, 2, 0, 1)
+        );
+        let kept = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        sink.items.sort_by(|a, b| a.source.cmp(&b.source));
+        assert_eq!(sink.items.len(), 3);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Transferred {
+                target: kept.into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+        assert_eq!(
+            sink.items[2].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        let mut media = Vec::new();
+        media_files(&dest, &mut media);
+        assert_eq!(media, vec![dest.join(kept)]);
+        let index = Index::open_persistent(&dest, false).unwrap();
+        let stored = index.features_for_path(Path::new(kept)).unwrap().unwrap();
+        assert_eq!(stored.perceptual_hash, Some(0xFFF));
+        assert_eq!(stored.anchor_hash, Some(0));
+        assert_eq!(stored.relation, Some("burst".into()));
+        // Run 2: a2 resolves as a duplicate against the persisted anchor hash.
+        let mut sink2 = CollectSink::new();
+        let res2 = execute(&prepared, &provider, &mut sink2, &cancel);
+        assert_eq!(
+            (res2.exit_code(), res2.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c2 = &res2.summary.counters;
+        assert_eq!(
+            (c2.scanned, c2.transferred, c2.would_transfer, c2.bursts),
+            (3, 0, 0, 2)
+        );
+        assert_eq!(
+            (
+                c2.duplicates,
+                c2.bytes_transferred,
+                c2.failed,
+                c2.run_errors
+            ),
+            (1, 0, 0, 0)
+        );
+        sink2.items.sort_by(|a, b| a.source.cmp(&b.source));
+        assert_eq!(
+            sink2.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert_eq!(
+            sink2.items[1].status,
+            ItemStatus::Duplicate {
+                existing: kept.into()
+            }
+        );
+        assert_eq!(
+            sink2.items[2].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        let mut media2 = Vec::new();
+        media_files(&dest, &mut media2);
+        assert_eq!(media2, vec![dest.join(kept)]);
+    }
+
+    #[test]
+    fn rerun_matches_ten_frame_cluster_via_anchor_hash() {
+        // Ten frames chain onto the a01 anchor (12 bits each, within 0.9s);
+        // a02 (score 5.0) keeps, so reruns must match via the anchor hash.
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        for i in 1..=10 {
+            write_file(
+                &source,
+                &format!("a/a{i:02}.jpg"),
+                format!("{}", i).as_bytes(),
+            );
+        }
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let stem = name.trim_end_matches(".jpg").trim_start_matches('a');
+                let i: usize = stem.parse().unwrap();
+                let mut raw = raw_for(p, Some("2012:09:09 07:36:10"));
+                raw.subsec_time_original = Some(format!("{}", i - 1));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|p: &Path| {
+                match p.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+                    "a01.jpg" => Some(feat(0x0, 1.0)),
+                    "a02.jpg" => Some(feat(0xFFF, 5.0)),
+                    _ => Some(feat(0xFFF000, 1.0)),
+                }
+            });
+        let prepared = prepared(&options(&source, &dest, false), &provider);
+        let cancel = AtomicBool::new(false);
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.10.jpg";
+        // Run 1: the {a01..a10} cluster forms around a01; a02 keeps the frame.
+        let mut sink = CollectSink::new();
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!(
+            (
+                c.scanned,
+                c.transferred,
+                c.bursts,
+                c.duplicates,
+                c.bytes_transferred
+            ),
+            (10, 1, 9, 0, 1)
+        );
+        assert_eq!(sink.items.len(), 10);
+        let burst = ItemStatus::Burst {
+            kept: target.into(),
+        };
+        let transferred = ItemStatus::Transferred {
+            target: target.into(),
+            provenance: DateProvenance::ExifOriginal,
+        };
+        assert_eq!(
+            sink.items
+                .iter()
+                .filter(|r| r.status == transferred)
+                .count(),
+            1
+        );
+        assert!(sink
+            .items
+            .iter()
+            .all(|r| r.status == burst || r.status == transferred));
+        let mut media = Vec::new();
+        media_files(&dest, &mut media);
+        assert_eq!(media, vec![dest.join(target)]);
+        let index = Index::open_persistent(&dest, false).unwrap();
+        let stored = index.features_for_path(Path::new(target)).unwrap().unwrap();
+        assert_eq!(stored.perceptual_hash, Some(0xFFF));
+        assert_eq!(stored.anchor_hash, Some(0));
+        assert_eq!(stored.relation, Some("burst".into()));
+        // Run 2: a02 resolves as a duplicate against the persisted anchor hash.
+        let mut sink2 = CollectSink::new();
+        let res2 = execute(&prepared, &provider, &mut sink2, &cancel);
+        assert_eq!(
+            (res2.exit_code(), res2.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c2 = &res2.summary.counters;
+        assert_eq!((c2.scanned, c2.transferred, c2.bursts), (10, 0, 9));
+        assert_eq!(
+            (
+                c2.duplicates,
+                c2.bytes_transferred,
+                c2.failed,
+                c2.run_errors
+            ),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(sink2.items.len(), 10);
+        let duplicate = ItemStatus::Duplicate {
+            existing: target.into(),
+        };
+        assert_eq!(
+            sink2.items.iter().filter(|r| r.status == duplicate).count(),
+            1
+        );
+        assert!(sink2
+            .items
+            .iter()
+            .all(|r| r.status == burst || r.status == duplicate));
+        let mut media2 = Vec::new();
+        media_files(&dest, &mut media2);
+        assert_eq!(media2, vec![dest.join(target)]);
     }
 }
 
