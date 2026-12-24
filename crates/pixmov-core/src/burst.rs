@@ -199,6 +199,45 @@ pub fn features_from_path(path: &Path, orientation: Option<&str>) -> Option<Visu
         .map(|img| features_from_image(&img, orientation))
 }
 
+/// Decode an image from raw encoded bytes, honoring EXIF orientation.
+///
+/// Unlike [`features_from_bytes`], this returns the oriented [`DynamicImage`]
+/// itself for downstream best-shot analysis.
+pub fn analysis_image_from_bytes(bytes: &[u8], orientation: Option<&str>) -> Option<DynamicImage> {
+    image::load_from_memory(bytes)
+        .ok()
+        .map(|img| apply_orientation(img, orientation))
+}
+
+/// Decode the image at `path`, honoring EXIF orientation.
+pub fn analysis_image_from_path(path: &Path, orientation: Option<&str>) -> Option<DynamicImage> {
+    image::open(path)
+        .ok()
+        .map(|img| apply_orientation(img, orientation))
+}
+
+/// Load a decoded image for best-shot analysis, preferring direct decoding of
+/// `path` and falling back to exiftool preview/thumbnail extraction when the
+/// original cannot be decoded. Analysis images are optional: never panics,
+/// returning `None` only when no decodable image is available.
+pub fn extract_analysis_image(
+    exiftool_bin: &Path,
+    path: &Path,
+    orientation: Option<&str>,
+) -> Option<DynamicImage> {
+    if let Some(image) = analysis_image_from_path(path, orientation) {
+        return Some(image);
+    }
+    for tag in ["-PreviewImage", "-ThumbnailImage"] {
+        if let Some(bytes) = exiftool_preview(exiftool_bin, tag, path) {
+            if let Some(image) = analysis_image_from_bytes(&bytes, orientation) {
+                return Some(image);
+            }
+        }
+    }
+    None
+}
+
 /// Run `exiftool -b <tag> <path>` and return the raw preview bytes on success.
 fn exiftool_preview(bin: &Path, tag: &str, path: &Path) -> Option<Vec<u8>> {
     let output = Command::new(bin)
@@ -395,5 +434,78 @@ mod tests {
             extract_visual_features(&bad, Path::new("does-not-exist.jpg"), None),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn analysis_image_loading_and_extraction() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_path = dir.path().join("real.png");
+        let rgb = image::RgbImage::from_fn(32, 16, |x, y| {
+            image::Rgb([(x * 3) as u8, 200, (y * 15) as u8])
+        });
+        DynamicImage::ImageRgb8(rgb).save(&real_path).unwrap();
+
+        // Direct decoding from a real PNG file and from its bytes.
+        let from_path = analysis_image_from_path(&real_path, None).expect("real png");
+        assert_eq!((from_path.width(), from_path.height()), (32, 16));
+        let bytes = std::fs::read(&real_path).unwrap();
+        assert_eq!(
+            analysis_image_from_bytes(&bytes, None),
+            Some(from_path.clone())
+        );
+        assert_eq!(analysis_image_from_bytes(b"not an image", None), None);
+        assert_eq!(
+            analysis_image_from_path(&dir.path().join("missing.png"), None),
+            None
+        );
+
+        // Orientation applied: Rotate 90 CW swaps width and height.
+        let rotated = analysis_image_from_path(&real_path, Some("Rotate 90 CW")).expect("rotated");
+        assert_eq!((rotated.width(), rotated.height()), (16, 32));
+
+        // Missing exiftool binary: falls back to decoding the real file.
+        let no_bin = extract_analysis_image(
+            Path::new("definitely-not-a-real-exiftool-binary"),
+            &real_path,
+            None,
+        );
+        assert_eq!(no_bin, Some(from_path.clone()));
+
+        // Fake exiftool serving preview bytes: the preview wins for an
+        // absent or undecodable original.
+        let preview_path = dir.path().join("preview.png");
+        let preview = image::RgbImage::from_fn(10, 4, |x, y| {
+            image::Rgb([(x * 20) as u8, (y * 40) as u8, 7])
+        });
+        DynamicImage::ImageRgb8(preview)
+            .save(&preview_path)
+            .unwrap();
+        let script = dir.path().join("fake-exiftool");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat \"{}\"\n", preview_path.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let previewed = extract_analysis_image(&script, Path::new("does-not-exist.jpg"), None)
+            .expect("preview for absent original");
+        assert_eq!((previewed.width(), previewed.height()), (10, 4));
+        let junk_path = dir.path().join("junk.jpg");
+        std::fs::write(&junk_path, b"not an image at all").unwrap();
+        let previewed_junk =
+            extract_analysis_image(&script, &junk_path, None).expect("preview for junk");
+        assert_eq!((previewed_junk.width(), previewed_junk.height()), (10, 4));
+
+        // Failing exiftool and an undecodable path: None, never panics.
+        let bad = dir.path().join("bad-exiftool");
+        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            extract_analysis_image(&bad, Path::new("does-not-exist.jpg"), None),
+            None
+        );
+        assert_eq!(extract_analysis_image(&bad, &junk_path, None), None);
     }
 }

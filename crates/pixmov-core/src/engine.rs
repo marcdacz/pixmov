@@ -10,6 +10,9 @@ use std::time::Instant;
 
 use chrono::Utc;
 
+use crate::bestshot::{
+    analyze_basic_image, basic_from_quality, BestShotMode, BestShotProfile, BASIC_MODEL_VERSION,
+};
 use crate::config::{LogLevel, MissingDatePolicy};
 use crate::duplicate::{check_duplicate, DuplicateError, DuplicateOutcome};
 use crate::duplicate::{compare_files, hash_file, virtual_signature};
@@ -21,8 +24,8 @@ use crate::metadata::{
     lowercase_extension, select_capture_date, validate_media_format, MediaKind, MetadataProvider,
 };
 use crate::report::{
-    IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunPhase, RunStatus,
-    RunSummary, Timings,
+    BestShotFrameRecord, BestShotRecord, IndexDiagnostics, ItemRecord, ItemStatus, RunCounters,
+    RunErrorRecord, RunPhase, RunStatus, RunSummary, Timings,
 };
 use crate::scan::{
     scan_destination, scan_source, signature_of_regular_file, DestinationEntry, FileSignature,
@@ -50,6 +53,8 @@ pub struct RunOptions {
     pub template: NameTemplate,
     pub burst_window_seconds: f64,
     pub burst_threshold: u32,
+    pub best_shot_mode: BestShotMode,
+    pub best_shot_profile: BestShotProfile,
 }
 
 /// An error raised while preparing a run, with a stable machine-readable code.
@@ -91,6 +96,8 @@ pub struct PreparedRun {
     pub template: NameTemplate,
     pub burst_window_seconds: f64,
     pub burst_threshold: u32,
+    pub best_shot_mode: BestShotMode,
+    pub best_shot_profile: BestShotProfile,
 }
 
 /// Receives per-item and per-run-error events during a transfer.
@@ -113,6 +120,10 @@ pub trait EventSink {
     /// Planning has completed `done` of `total` photo entries. Additive
     /// progress notification.
     fn on_planning_progress(&mut self, _done: usize, _total: usize) -> std::io::Result<()> {
+        Ok(())
+    }
+    /// A burst group's best-shot selection outcome. Additive notification.
+    fn on_best_shot(&mut self, _record: &crate::report::BestShotRecord) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -442,6 +453,8 @@ pub fn validate_setup(
         template: options.template.clone(),
         burst_window_seconds: options.burst_window_seconds,
         burst_threshold: options.burst_threshold,
+        best_shot_mode: options.best_shot_mode,
+        best_shot_profile: options.best_shot_profile,
     })
 }
 
@@ -641,6 +654,15 @@ impl EngineState<'_> {
     /// could not be written.
     fn emit_planning_progress(&mut self, done: usize, total: usize) -> bool {
         match self.sink.on_planning_progress(done, total) {
+            Ok(()) => true,
+            Err(e) => self.sink_error(e),
+        }
+    }
+
+    /// Emit one best-shot selection record. Returns false when the report
+    /// could not be written.
+    fn emit_best_shot(&mut self, record: &BestShotRecord) -> bool {
+        match self.sink.on_best_shot(record) {
             Ok(()) => true,
             Err(e) => self.sink_error(e),
         }
@@ -1807,10 +1829,12 @@ fn plan_photo_entries(
 /// within the burst window and whose anchor hash is within the burst
 /// threshold; anchors never change, so membership is anti-transitive.
 ///
-/// In each new group, the member with the highest quality score (ties broken
-/// by the earliest plan index) keeps the frame with its relation recorded;
-/// every other member is marked [`PhotoRole::Skipped`] pointing at the kept
-/// index.
+/// In each new group, the kept frame is chosen by [`select_best_member`]:
+/// best-shot analysis enabled, the basic technical engine ranks the members
+/// and emits a [`BestShotRecord`] for the group; [`BestShotMode::Off`] keeps
+/// the legacy highest-quality-score selection (ties broken by the earliest
+/// plan index). The kept frame has its relation recorded; every other member
+/// is marked [`PhotoRole::Skipped`] pointing at the kept index.
 fn group_photo_plans(
     state: &mut EngineState<'_>,
     provider: &dyn MetadataProvider,
@@ -2025,21 +2049,13 @@ fn group_photo_plans(
         }
     }
 
-    // Mark each group: the best-scoring member keeps the frame, every other
-    // member is skipped in favor of the kept index.
+    // Mark each group: the best member keeps the frame, every other member
+    // is skipped in favor of the kept index.
     for (members, relation, anchor_hash) in groups_to_mark {
         for &idx in &members {
             ensure_photo_features(state, provider, plans, idx);
         }
-        let mut best = members[0];
-        let mut best_score = photo_score(&plans[best].1);
-        for &idx in &members {
-            let score = photo_score(&plans[idx].1);
-            if score > best_score || (score == best_score && idx < best) {
-                best = idx;
-                best_score = score;
-            }
-        }
+        let best = select_best_member(state, provider, plans, &members);
         for &idx in &members {
             if let PhotoPlan::Pending { photo, role } = &mut plans[idx].1 {
                 if idx == best {
@@ -2054,6 +2070,111 @@ fn group_photo_plans(
             }
         }
     }
+}
+
+/// Choose the kept frame of one burst group and return its plan index.
+///
+/// [`BestShotMode::Off`] keeps the legacy selection: the member with the
+/// highest [`photo_score`], ties broken by the lowest plan index, with no
+/// best-shot record emitted. Basic and Smart modes (temporarily scored
+/// identically by the basic engine) rank the members by technical score —
+/// decoding each frame when possible and falling back to its stored quality
+/// metrics — choose the highest-scoring member with ties broken by the
+/// earlier member in `members` order, and emit the ranked selection as a
+/// [`BestShotRecord`].
+fn select_best_member(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+    plans: &mut [(PathBuf, PhotoPlan)],
+    members: &[usize],
+) -> usize {
+    if state.prepared.best_shot_mode == BestShotMode::Off {
+        let mut best = members[0];
+        let mut best_score = photo_score(&plans[best].1);
+        for &idx in members {
+            let score = photo_score(&plans[idx].1);
+            if score > best_score || (score == best_score && idx < best) {
+                best = idx;
+                best_score = score;
+            }
+        }
+        return best;
+    }
+
+    // Basic and Smart modes: clone each member's analysis inputs first so
+    // `plans` is never borrowed across the analysis.
+    let mode = state.prepared.best_shot_mode;
+    let profile = state.prepared.best_shot_profile;
+    // (member position, plan index, score, confidence, reasons)
+    let mut scored: Vec<(usize, usize, f64, f64, Vec<String>)> = Vec::with_capacity(members.len());
+    for (pos, &idx) in members.iter().enumerate() {
+        let (source_abs, raw, features) = match &plans[idx].1 {
+            PhotoPlan::Pending { photo, .. } => (
+                photo.source_abs.clone(),
+                photo.raw.clone(),
+                photo.features.clone(),
+            ),
+            _ => continue,
+        };
+        let start = Instant::now();
+        let img = provider.best_shot_image(&source_abs, &raw).unwrap_or(None);
+        state.timings.metadata_extraction += start.elapsed();
+        let (score, confidence, reasons) = if let Some(img) = img {
+            let bs = analyze_basic_image(&img, profile);
+            (bs.score, bs.confidence, bs.reasons)
+        } else if let Some(f) = features {
+            let bs = basic_from_quality(&f.quality, profile);
+            (bs.score, bs.confidence, bs.reasons)
+        } else {
+            (0.0, 0.0, vec!["no analysis data".to_string()])
+        };
+        scored.push((pos, idx, score, confidence, reasons));
+    }
+
+    // Highest score wins; ties keep the earlier member in `members` order.
+    let mut best_pos = 0;
+    for (pos, entry) in scored.iter().enumerate() {
+        if entry.2.total_cmp(&scored[best_pos].2) == std::cmp::Ordering::Greater {
+            best_pos = pos;
+        }
+    }
+    let best = scored[best_pos].1;
+
+    // Rank the frames by score descending, ties by original member order.
+    scored.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+
+    // Emit the group's selection record: every member ranked, with the
+    // selected frame's reasons noting its top-ranked position.
+    if let Some(target) = match &plans[best].1 {
+        PhotoPlan::Pending { photo, .. } => Some(photo.rendered.clone()),
+        _ => None,
+    } {
+        let ranked: Vec<BestShotFrameRecord> = scored
+            .into_iter()
+            .map(|(_, idx, score, confidence, mut reasons)| {
+                if idx == best {
+                    reasons.push(format!("top-ranked of {} frame(s) in group", members.len()));
+                }
+                BestShotFrameRecord {
+                    source: plans[idx].0.clone(),
+                    score,
+                    confidence,
+                    reasons,
+                }
+            })
+            .collect();
+        let record = BestShotRecord {
+            mode: mode.as_str().to_string(),
+            profile: profile.as_str().to_string(),
+            model_version: BASIC_MODEL_VERSION.to_string(),
+            selected_source: plans[best].0.clone(),
+            target,
+            ranked,
+        };
+        let _ = state.emit_best_shot(&record);
+    }
+
+    best
 }
 
 /// Finalize the two-phase photo plan after burst-group resolution.
@@ -2549,7 +2670,7 @@ mod tests_support {
     use super::*;
     use crate::config::{LogLevel, MissingDatePolicy};
     use crate::metadata::{lowercase_extension, MetadataError, MetadataProvider, RawMetadata};
-    use crate::report::{ItemRecord, RunErrorRecord};
+    use crate::report::{BestShotRecord, ItemRecord, RunErrorRecord};
     use crate::template::NameTemplate;
     use std::fs;
     use std::io;
@@ -2580,6 +2701,8 @@ mod tests_support {
             template: default_template(),
             burst_window_seconds: 2.0,
             burst_threshold: 12,
+            best_shot_mode: BestShotMode::Basic,
+            best_shot_profile: BestShotProfile::Auto,
         }
     }
 
@@ -2663,6 +2786,7 @@ mod tests_support {
     pub struct CollectSink {
         pub items: Vec<ItemRecord>,
         pub run_errors: Vec<RunErrorRecord>,
+        pub best_shots: Vec<BestShotRecord>,
         pub fail_item_call: Option<usize>,
         pub cancel_after_item: Option<(usize, std::sync::Arc<AtomicBool>)>,
         item_calls: usize,
@@ -2673,6 +2797,7 @@ mod tests_support {
             Self {
                 items: Vec::new(),
                 run_errors: Vec::new(),
+                best_shots: Vec::new(),
                 fail_item_call: None,
                 cancel_after_item: None,
                 item_calls: 0,
@@ -2701,6 +2826,10 @@ mod tests_support {
         }
         fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
             self.run_errors.push(record.clone());
+            Ok(())
+        }
+        fn on_best_shot(&mut self, record: &BestShotRecord) -> io::Result<()> {
+            self.best_shots.push(record.clone());
             Ok(())
         }
     }
@@ -3377,6 +3506,8 @@ mod tests_cancel_report {
             template: default_template(),
             burst_window_seconds: 2.0,
             burst_threshold: 12,
+            best_shot_mode: BestShotMode::Basic,
+            best_shot_profile: BestShotProfile::Auto,
         };
         let provider = TestProvider::with_date(None);
         let mut sink = FailingSink;
@@ -4686,6 +4817,128 @@ mod tests_burst_enhanced {
         let mut media2 = Vec::new();
         media_files(&dest, &mut media2);
         assert_eq!(media2, vec![dest.join(target)]);
+    }
+
+    #[test]
+    fn basic_best_shot_default_selects_sharp_image_and_off_uses_legacy_quality() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let dest_basic = dir.path().join("EventsBasic");
+        let dest_off = dir.path().join("EventsOff");
+        fs::create_dir_all(source.join("a")).unwrap();
+
+        // Real PNGs: a smooth gradient (soft) and a fine checker (sharp), so
+        // the basic technical engine ranks sharp.png above blur.png.
+        let blur = image::RgbImage::from_fn(160, 120, |x, y| {
+            let v = ((x * 255) / 159 + (y * 255) / 119) / 2;
+            image::Rgb([v as u8, v as u8, v as u8])
+        });
+        blur.save(source.join("a/blur.png")).unwrap();
+        let sharp = image::RgbImage::from_fn(160, 120, |x, y| {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            image::Rgb([v, v, v])
+        });
+        sharp.save(source.join("a/sharp.png")).unwrap();
+
+        // Identical visual features (same dHash and quality score) for both
+        // frames: they burst-group together and tie under legacy selection.
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "blur.png" {
+                    "2012:09:09 07:36:10"
+                } else {
+                    "2012:09:09 07:36:11"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|_| Some(feat(0, 1.0)));
+
+        // Default options: best-shot mode Basic. The sharp checker wins the
+        // group and is emitted as the best-shot record.
+        let opts = options(&source, &dest_basic, false);
+        let prep = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prep, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert!(c.arithmetic_valid());
+
+        // Items are in source order: blur (Burst) first, sharp (Transferred).
+        let kept = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.png";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("a/blur.png"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert_eq!(sink.items[1].source, Path::new("a/sharp.png"));
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Transferred {
+                target: kept.into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+
+        assert_eq!(sink.best_shots.len(), 1);
+        let record = &sink.best_shots[0];
+        assert_eq!(record.mode, "basic");
+        assert_eq!(record.profile, "auto");
+        assert_eq!(record.model_version, crate::bestshot::BASIC_MODEL_VERSION);
+        assert_eq!(record.selected_source, Path::new("a/sharp.png"));
+        let target_str = record.target.to_string_lossy();
+        assert!(target_str.ends_with("07.36.11.png"), "{target_str}");
+        assert_eq!(record.ranked.len(), 2);
+        assert_eq!(record.ranked[0].source, Path::new("a/sharp.png"));
+        assert_eq!(record.ranked[1].source, Path::new("a/blur.png"));
+        assert!(record.ranked[0].score > record.ranked[1].score);
+        assert!(!record.ranked[0].reasons.is_empty());
+        assert!(record.ranked[0]
+            .reasons
+            .iter()
+            .any(|r| r == "top-ranked of 2 frame(s) in group"));
+
+        // Off mode preserves legacy behavior: the quality-score tie keeps the
+        // first plan-order frame (blur), and no best-shot record is emitted.
+        let mut off_opts = options(&source, &dest_off, false);
+        off_opts.best_shot_mode = BestShotMode::Off;
+        let prepared_off = prepared(&off_opts, &provider);
+        let mut sink_off = CollectSink::new();
+        let res = execute(&prepared_off, &provider, &mut sink_off, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert!(sink_off.best_shots.is_empty());
+        let legacy_kept = "2012/09_Sep/2012-09-09/2012-09-09 07.36.10.png";
+        assert_eq!(sink_off.items.len(), 2);
+        assert_eq!(sink_off.items[0].source, Path::new("a/blur.png"));
+        assert_eq!(
+            sink_off.items[0].status,
+            ItemStatus::Transferred {
+                target: legacy_kept.into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+        assert_eq!(sink_off.items[1].source, Path::new("a/sharp.png"));
+        assert_eq!(
+            sink_off.items[1].status,
+            ItemStatus::Burst {
+                kept: legacy_kept.into()
+            }
+        );
     }
 }
 

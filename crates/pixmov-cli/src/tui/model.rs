@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use pixmov_core::report::{
-    escape_path, escape_text, IndexDiagnostics, ItemRecord, ItemStatus, RunCounters,
-    RunErrorRecord, RunPhase, RunStatus, RunSummary,
+    escape_path, escape_text, BestShotRecord, IndexDiagnostics, ItemRecord, ItemStatus,
+    RunCounters, RunErrorRecord, RunPhase, RunStatus, RunSummary,
 };
 
 /// Maximum number of activity entries retained before the oldest is dropped.
@@ -171,6 +171,8 @@ pub enum TuiEvent {
     },
     /// One item outcome record.
     Item(ItemRecord),
+    /// One best-shot selection record.
+    BestShot(BestShotRecord),
     /// One run-level error record.
     RunError(RunErrorRecord),
     /// `n` events were dropped because the channel was full.
@@ -457,6 +459,37 @@ impl TuiApp {
                 }
                 if category == ActivityCategory::Copied {
                     self.current_bytes += record.size_bytes;
+                }
+            }
+            TuiEvent::BestShot(record) => {
+                let selected = record
+                    .ranked
+                    .iter()
+                    .find(|frame| frame.source == record.selected_source);
+                let (score, confidence) = match selected {
+                    Some(frame) => (frame.score, frame.confidence),
+                    None => (0.0, 0.0),
+                };
+                self.activity.push_back(ActivityEntry {
+                    at: Local::now(),
+                    label: "BEST-SHOT",
+                    category: ActivityCategory::Copied,
+                    path: escape_path(&record.selected_source),
+                    info: format!(
+                        "-> {} [{} {} score {:.1} confidence {:.2}]",
+                        escape_path(&record.target),
+                        record.mode,
+                        record.profile,
+                        score,
+                        confidence
+                    ),
+                    size_bytes: 0,
+                });
+                if self.activity.len() > ACTIVITY_CAPACITY {
+                    self.activity.pop_front();
+                    if !self.follow && self.scroll_top > 0 {
+                        self.scroll_top -= 1;
+                    }
                 }
             }
             TuiEvent::RunError(record) => {
@@ -766,7 +799,7 @@ impl TuiApp {
 mod tests {
     use super::*;
     use pixmov_core::metadata::DateProvenance;
-    use pixmov_core::report::Timings;
+    use pixmov_core::report::{BestShotFrameRecord, BestShotRecord, Timings};
     fn app() -> TuiApp {
         TuiApp::new(TuiConfig {
             version: "0.1.0".into(),
@@ -780,6 +813,29 @@ mod tests {
             source: PathBuf::from(src),
             status,
             size_bytes: size,
+        })
+    }
+    fn best_shot() -> TuiEvent {
+        TuiEvent::BestShot(BestShotRecord {
+            mode: "basic".into(),
+            profile: "auto".into(),
+            model_version: "basic-technical-v1".into(),
+            selected_source: PathBuf::from("card/b.jpg"),
+            target: PathBuf::from("2012-09-09 07.36.11.jpg"),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: PathBuf::from("card/b.jpg"),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good technical quality".into()],
+                },
+                BestShotFrameRecord {
+                    source: PathBuf::from("card/a.jpg"),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec!["soft focus".into()],
+                },
+            ],
         })
     }
     fn summary(status: RunStatus) -> RunSummary {
@@ -1023,5 +1079,51 @@ mod tests {
             app3.apply_event(skip.clone());
         }
         assert_eq!(app3.activity.len(), ACTIVITY_CAPACITY);
+    }
+    #[test]
+    fn best_shot_event_folds_activity_without_counting_items() {
+        let mut app = app();
+        let t0 = app.started_at;
+        let event = best_shot();
+        app.apply_event_at(event.clone(), t0);
+        assert_eq!(app.activity.len(), 1);
+        let entry = app.activity.back().unwrap();
+        assert_eq!(entry.label, "BEST-SHOT");
+        assert_eq!(entry.category, ActivityCategory::Copied);
+        assert_eq!(entry.path, "card/b.jpg");
+        assert_eq!(
+            entry.info,
+            "-> 2012-09-09 07.36.11.jpg [basic auto score 92.3 confidence 0.95]"
+        );
+        assert_eq!(entry.size_bytes, 0);
+        // Best shots are not item copies: counters and byte totals stay put.
+        assert_eq!(app.counters, RunCounters::default());
+        assert_eq!(
+            (app.current_files, app.current_bytes, app.skipped_bytes),
+            (0, 0, 0)
+        );
+        // Visible under the All filter and under Copied after one toggle.
+        assert_eq!(app.visible_activity().len(), 1);
+        app.toggle_filter();
+        assert_eq!(app.filter, ActivityFilter::Copied);
+        assert_eq!(app.visible_activity().len(), 1);
+        // A selection with no ranked match falls back to zeroed values.
+        let mut unmatched = match &event {
+            TuiEvent::BestShot(record) => record.clone(),
+            _ => unreachable!(),
+        };
+        unmatched.selected_source = PathBuf::from("card/missing.jpg");
+        app.apply_event_at(TuiEvent::BestShot(unmatched), t0);
+        let entry = app.activity.back().unwrap();
+        assert_eq!(entry.path, "card/missing.jpg");
+        assert_eq!(
+            entry.info,
+            "-> 2012-09-09 07.36.11.jpg [basic auto score 0.0 confidence 0.00]"
+        );
+        // Capacity trimming keeps the log bounded.
+        for _ in 0..ACTIVITY_CAPACITY + 5 {
+            app.apply_event_at(event.clone(), t0);
+        }
+        assert_eq!(app.activity.len(), ACTIVITY_CAPACITY);
     }
 }

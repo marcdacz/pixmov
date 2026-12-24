@@ -34,7 +34,9 @@ use pixmov_core::{
     config::LogLevel,
     engine::{execute, EventSink, PreparedRun, RunResult},
     metadata::MetadataProvider,
-    report::{format_report_footer, ItemRecord, RunErrorRecord, RunPhase, RunSummary},
+    report::{
+        format_report_footer, BestShotRecord, ItemRecord, RunErrorRecord, RunPhase, RunSummary,
+    },
 };
 
 use super::{
@@ -127,6 +129,20 @@ impl EventSink for WorkerSink {
         let _ = self
             .priority_tx
             .send(TuiEvent::PlanningProgress { done, total });
+        Ok(())
+    }
+
+    fn on_best_shot(&mut self, record: &BestShotRecord) -> io::Result<()> {
+        match self.tx.try_send(TuiEvent::BestShot(record.clone())) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+        if self.log_level.allows_transfer() {
+            self.write_report_line(&record.format_line(), true)?;
+        }
         Ok(())
     }
 }
@@ -353,7 +369,10 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use pixmov_core::metadata::DateProvenance;
-    use pixmov_core::report::{IndexDiagnostics, ItemStatus, RunCounters, RunStatus, Timings};
+    use pixmov_core::report::{
+        BestShotFrameRecord, BestShotRecord, IndexDiagnostics, ItemStatus, RunCounters, RunStatus,
+        Timings,
+    };
     use std::io::Read;
     use std::path::Path;
     use std::sync::mpsc::Receiver;
@@ -373,6 +392,30 @@ mod tests {
                 provenance: DateProvenance::MtimeLocal,
             },
             size_bytes: 10,
+        }
+    }
+
+    fn best_shot_record() -> BestShotRecord {
+        BestShotRecord {
+            mode: "basic".into(),
+            profile: "auto".into(),
+            model_version: "basic-technical-v1".into(),
+            selected_source: Path::new("card/b.jpg").to_path_buf(),
+            target: Path::new("2012-09-09 07.36.11.jpg").to_path_buf(),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: Path::new("card/b.jpg").to_path_buf(),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good technical quality".into()],
+                },
+                BestShotFrameRecord {
+                    source: Path::new("card/a.jpg").to_path_buf(),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec!["soft focus".into()],
+                },
+            ],
         }
     }
 
@@ -458,6 +501,41 @@ mod tests {
         sink2.on_item(&transferred()).unwrap();
         assert!(matches!(rx2.try_recv(), Ok(TuiEvent::Item(_))));
         assert!(read_file(hidden.path()).is_empty());
+    }
+
+    #[test]
+    fn worker_sink_forwards_best_shot_and_writes_report_line() {
+        // Info level: the event reaches the channel and the BEST-SHOT line
+        // lands in the log file.
+        let named = tempfile::NamedTempFile::new().unwrap();
+        let (mut sink, rx, _prx, _dropped) =
+            make_sink(8, LogLevel::Info, Some(File::create(named.path()).unwrap()));
+        sink.on_best_shot(&best_shot_record()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(TuiEvent::BestShot(_))));
+        let content = read_file(named.path());
+        assert!(content.contains("BEST-SHOT mode=basic profile=auto"));
+        assert!(content.contains("selected=card/b.jpg"));
+        assert!(content.contains("target=2012-09-09 07.36.11.jpg"));
+        assert!(content.contains("score=92.3 confidence=0.95"));
+        // Skipped level suppresses the line but still forwards the event.
+        let hidden = tempfile::NamedTempFile::new().unwrap();
+        let (mut sink2, rx2, _prx2, _dropped2) = make_sink(
+            8,
+            LogLevel::Skipped,
+            Some(File::create(hidden.path()).unwrap()),
+        );
+        sink2.on_best_shot(&best_shot_record()).unwrap();
+        assert!(matches!(rx2.try_recv(), Ok(TuiEvent::BestShot(_))));
+        assert!(read_file(hidden.path()).is_empty());
+        // A full bounded channel counts drops; a disconnected one is ignored.
+        let (mut tight, _tight_rx, _tight_prx, dropped) = make_sink(1, LogLevel::Info, None);
+        tight.on_best_shot(&best_shot_record()).unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        tight.on_best_shot(&best_shot_record()).unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        let (mut disconnected, dropped_rx, _prx3, _dropped3) = make_sink(4, LogLevel::Info, None);
+        drop(dropped_rx);
+        disconnected.on_best_shot(&best_shot_record()).unwrap();
     }
 
     #[test]

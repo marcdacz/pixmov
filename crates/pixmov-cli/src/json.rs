@@ -13,8 +13,8 @@ use serde_json::json;
 use pixmov_core::config::LogLevel;
 use pixmov_core::engine::EventSink;
 use pixmov_core::report::{
-    escape_path, escape_text, format_report_footer, format_report_header, ItemRecord, ItemStatus,
-    ReportHeader, RunErrorRecord, RunPhase, RunSummary,
+    escape_path, escape_text, format_report_footer, format_report_header, BestShotRecord,
+    ItemRecord, ItemStatus, ReportHeader, RunErrorRecord, RunPhase, RunSummary,
 };
 
 /// An [`EventSink`] that writes newline-delimited JSON events to `out` and,
@@ -198,6 +198,31 @@ impl<W: Write> EventSink for JsonSink<W> {
         self.write_report_line(&record.format_line(), record.allowed_by(self.log_level))
     }
 
+    fn on_best_shot(&mut self, record: &BestShotRecord) -> io::Result<()> {
+        let ranked: Vec<serde_json::Value> = record
+            .ranked
+            .iter()
+            .map(|f| {
+                json!({
+                    "source": escape_path(&f.source),
+                    "score": f.score,
+                    "confidence": f.confidence,
+                    "reasons": f.reasons.iter().map(|r| escape_text(r)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        self.write_json(&json!({
+            "type": "best_shot",
+            "mode": record.mode,
+            "profile": record.profile,
+            "model_version": record.model_version,
+            "selected_source": escape_path(&record.selected_source),
+            "target": escape_path(&record.target),
+            "ranked": ranked,
+        }))?;
+        self.write_report_line(&record.format_line(), self.log_level.allows_transfer())
+    }
+
     fn on_phase(&mut self, phase: RunPhase) -> io::Result<()> {
         self.write_json(&json!({
             "type": "phase",
@@ -227,7 +252,9 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use pixmov_core::metadata::DateProvenance;
-    use pixmov_core::report::{IndexDiagnostics, RunCounters, RunStatus, Timings};
+    use pixmov_core::report::{
+        BestShotFrameRecord, IndexDiagnostics, RunCounters, RunStatus, Timings,
+    };
     use std::path::Path;
     use std::time::Duration;
 
@@ -432,5 +459,90 @@ mod tests {
         assert!(
             json_out.contains("\"type\":\"start\"") && json_out.contains("\"type\":\"summary\"")
         );
+    }
+
+    fn best_shot_sample() -> BestShotRecord {
+        BestShotRecord {
+            mode: "basic".into(),
+            profile: "auto".into(),
+            model_version: "basic-technical-v1".into(),
+            selected_source: Path::new("card/b.jpg").to_path_buf(),
+            target: Path::new("2012-09-09 07.36.11.jpg").to_path_buf(),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: Path::new("card/b.jpg").to_path_buf(),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good technical quality".into()],
+                },
+                BestShotFrameRecord {
+                    source: Path::new("card/a.jpg").to_path_buf(),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec!["soft focus".into()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn best_shot_event_and_report_line() {
+        // Info level: the event streams to stdout and the report line is
+        // written to the report file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        let mut buf = Vec::new();
+        {
+            let mut sink =
+                JsonSink::new(&mut buf, Some(File::create(&path).unwrap()), LogLevel::Info);
+            sink.on_best_shot(&best_shot_sample()).unwrap();
+        }
+        let events: Vec<serde_json::Value> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev["type"], json!("best_shot"));
+        assert_eq!(ev["mode"], json!("basic"));
+        assert_eq!(ev["profile"], json!("auto"));
+        assert_eq!(ev["model_version"], json!("basic-technical-v1"));
+        assert_eq!(ev["selected_source"], json!("card/b.jpg"));
+        assert_eq!(ev["target"], json!("2012-09-09 07.36.11.jpg"));
+        // Ranked order, scores, confidences, and reasons are preserved.
+        let ranked = ev["ranked"].as_array().unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0]["source"], json!("card/b.jpg"));
+        assert_eq!(ranked[0]["score"].as_f64().unwrap(), 92.34);
+        assert_eq!(ranked[0]["confidence"].as_f64().unwrap(), 0.95);
+        assert_eq!(ranked[0]["reasons"], json!(["good technical quality"]));
+        assert_eq!(ranked[1]["source"], json!("card/a.jpg"));
+        assert_eq!(ranked[1]["score"].as_f64().unwrap(), 81.2);
+        assert_eq!(ranked[1]["confidence"].as_f64().unwrap(), 0.8);
+        assert_eq!(ranked[1]["reasons"], json!(["soft focus"]));
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.contains(
+            "BEST-SHOT mode=basic profile=auto model=basic-technical-v1 \
+             selected=card/b.jpg target=2012-09-09 07.36.11.jpg"
+        ));
+        assert!(report.contains("score=92.3 confidence=0.95"));
+        assert!(report.contains("ranking=[card/b.jpg=92.3, card/a.jpg=81.2]"));
+        assert!(report.contains("reasons=[good technical quality]"));
+        // Skipped level: the JSON event still streams, but no report line.
+        let skipped = dir.path().join("skipped.txt");
+        let mut buf2 = Vec::new();
+        {
+            let mut sink = JsonSink::new(
+                &mut buf2,
+                Some(File::create(&skipped).unwrap()),
+                LogLevel::Skipped,
+            );
+            sink.on_best_shot(&best_shot_sample()).unwrap();
+        }
+        assert!(String::from_utf8(buf2)
+            .unwrap()
+            .contains("\"type\":\"best_shot\""));
+        assert!(std::fs::read_to_string(&skipped).unwrap().is_empty());
     }
 }

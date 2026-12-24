@@ -10,6 +10,7 @@
 mod tui;
 
 use clap::Parser;
+use pixmov_core::bestshot::{BestShotMode, BestShotProfile};
 use pixmov_core::config::{
     load_config_file, resolve_settings, ConfigFile, ConfigOverrides, LogLevel, MissingDatePolicy,
 };
@@ -20,7 +21,7 @@ use pixmov_core::engine::EventSink;
 use pixmov_core::engine::{execute, open_report_file, validate_setup};
 use pixmov_core::metadata::ExifToolProvider;
 use pixmov_core::report::{
-    format_report_footer, ItemRecord, ItemStatus, RunErrorRecord, RunSummary,
+    format_report_footer, BestShotRecord, ItemRecord, ItemStatus, RunErrorRecord, RunSummary,
 };
 use pixmov_core::report::{format_report_header, ReportHeader};
 use std::fs::File;
@@ -52,6 +53,10 @@ CONFIGURATION
                           (number, default 2).
     burst_threshold       Maximum perceptual-hash Hamming distance for burst
                           similarity (integer 0-64, default 12).
+    best_shot             Best-shot selection mode: \"off\", \"basic\"
+                          (default), or \"smart\" (bundled local face model).
+    best_shot_profile     Best-shot profile: \"auto\" (default), \"portrait\",
+                          or \"group\".
 
   Precedence: CLI options override the configuration file, which overrides defaults.
 
@@ -66,6 +71,10 @@ CONFIGURATION
     skip_bursts = true
     burst_window_seconds = 2
     burst_threshold = 12
+    # Default is \"basic\"; \"smart\" uses the bundled local face model.
+    best_shot = \"basic\"
+    # Default is \"auto\"; \"portrait\" and \"group\" weight scoring.
+    best_shot_profile = \"auto\"
 
 NAMING
 
@@ -119,15 +128,34 @@ BURSTS
   Frames cluster around a fixed leader/representative, so near-identical
   frames never chain transitively into one group.
 
-  By default the best-quality frame of each group (scored by sharpness,
-  exposure, and resolution) is kept and later frames are skipped, printed
-  as \"SKIP <file> [burst] -> <kept target>\"; duplicate detection takes
-  precedence over burst grouping. Photos without a reliable capture date
-  (the mtime or mtime-utc fallback) are classified \"[similar]\" instead.
+  By default the kept frame of each group is chosen by best-shot selection
+  (default \"basic\" technical ranking; see BEST SHOT) and later frames are
+  skipped, printed as \"SKIP <file> [burst] -> <kept target>\"; duplicate
+  detection takes precedence over burst grouping. \"--best-shot off\"
+  restores the legacy quality heuristic (sharpness, exposure, and
+  resolution). Photos without a reliable capture date (the mtime or
+  mtime-utc fallback) are classified \"[similar]\" instead.
   \"--skip-bursts\" states the default explicitly; \"--keep-bursts\" (or
   skip_bursts = false in the configuration) imports every burst frame.
   Videos are never burst-skipped. The summary prints Bursts: and
   Similar: counters.
+
+BEST SHOT
+
+  Best-shot selection ranks the candidate frames of a burst group and
+  keeps the best one. The default \"basic\" mode uses deterministic
+  technical ranking -- sharpness, gradient energy (Tenengrad), exposure
+  and clipping balance, noise, and a directional motion indicator -- to
+  pick the kept frame; \"--best-shot off\" restores the legacy quality
+  heuristic and emits no best-shot records, while \"smart\" enables
+  smarter selection using the bundled local face model.
+  \"--best-shot-profile\" (config key best_shot_profile) selects the
+  scoring profile: auto (default), portrait, or group.
+
+  Each selection prints a \"BEST-SHOT\" line with the ranking, scores, and
+  reasons, and is written to --log-file at log level \"info\"; \"--quiet\"
+  hides it from the terminal. In --output json mode the same outcome is
+  emitted as a \"best_shot\" NDJSON event.
 
 LOG LEVELS
 
@@ -269,6 +297,18 @@ struct Cli {
     )]
     burst_threshold: Option<String>,
     #[arg(
+        long = "best-shot",
+        value_name = "off|basic|smart",
+        help = "Best-shot selection mode: off, basic (default), or smart (bundled local face model)"
+    )]
+    best_shot: Option<String>,
+    #[arg(
+        long = "best-shot-profile",
+        value_name = "auto|portrait|group",
+        help = "Best-shot profile: auto (default), portrait, or group"
+    )]
+    best_shot_profile: Option<String>,
+    #[arg(
         long = "config",
         value_name = "PATH",
         help = "Read configuration from PATH (conventional name: pixmov.conf)"
@@ -393,6 +433,20 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         },
         None => None,
     };
+    let best_shot = match &cli.best_shot {
+        Some(value) => Some(
+            BestShotMode::parse(value)
+                .map_err(|e| CliFailure::new("INVALID_BEST_SHOT_MODE", e, 2))?,
+        ),
+        None => None,
+    };
+    let best_shot_profile = match &cli.best_shot_profile {
+        Some(value) => Some(
+            BestShotProfile::parse(value)
+                .map_err(|e| CliFailure::new("INVALID_BEST_SHOT_PROFILE", e, 2))?,
+        ),
+        None => None,
+    };
     let config = match &cli.config {
         Some(path) => {
             load_config_file(path).map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?
@@ -414,6 +468,8 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         },
         burst_window_seconds: burst_window,
         burst_threshold,
+        best_shot,
+        best_shot_profile,
     };
     let settings = resolve_settings(&config, &overrides)
         .map_err(|e| CliFailure::new("CONFIG_ERROR", e.to_string(), 2))?;
@@ -432,6 +488,8 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         template,
         burst_window_seconds: settings.burst_window_seconds,
         burst_threshold: settings.burst_threshold,
+        best_shot_mode: settings.best_shot,
+        best_shot_profile: settings.best_shot_profile,
     })
 }
 
@@ -488,6 +546,19 @@ impl EventSink for CliSink<'_> {
         let line = record.format_line();
         writeln!(self.err, "{line}")?;
         if record.allowed_by(self.log_level) {
+            self.write_report_line(&line)?;
+        }
+        Ok(())
+    }
+
+    fn on_best_shot(&mut self, record: &BestShotRecord) -> io::Result<()> {
+        let line = record.format_line();
+        // Item-style line: --quiet hides it from the terminal, but the log
+        // file still receives it at info level.
+        if self.verbose {
+            writeln!(self.out, "{line}")?;
+        }
+        if self.log_level.allows_transfer() {
             self.write_report_line(&line)?;
         }
         Ok(())
@@ -760,6 +831,11 @@ mod tests_help_options {
             "--keep-bursts",
             "--burst-window",
             "--burst-threshold",
+            "--best-shot",
+            "--best-shot-profile",
+            "best_shot",
+            "best_shot_profile",
+            "BEST SHOT",
             "--log-file",
             "--log-level",
             "--verify-duplicates",
@@ -832,6 +908,8 @@ mod tests_help_options {
         assert!(options.skip_bursts);
         assert_eq!(options.burst_window_seconds, 2.0);
         assert_eq!(options.burst_threshold, 12);
+        assert_eq!(options.best_shot_mode, BestShotMode::Basic);
+        assert_eq!(options.best_shot_profile, BestShotProfile::Auto);
         assert!(!options.dry_run && !options.verify_duplicates && !options.rebuild_index);
         assert!(options.log_file.is_none());
         let options = resolve_options(&cli(&[
@@ -880,6 +958,18 @@ mod tests_help_options {
         let options =
             resolve_options(&cli(&["pixmov", "src", "dst", "--skip-bursts"])).expect("skip-bursts");
         assert!(options.skip_bursts);
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--best-shot",
+            "smart",
+            "--best-shot-profile",
+            "group",
+        ]))
+        .expect("best-shot flags");
+        assert_eq!(options.best_shot_mode, BestShotMode::Smart);
+        assert_eq!(options.best_shot_profile, BestShotProfile::Group);
         for conflicting in [
             vec!["pixmov", "src", "dst", "--skip-bursts", "--keep-bursts"],
             vec!["pixmov", "src", "dst", "--verbose", "--quiet"],
@@ -1019,6 +1109,14 @@ mod tests_help_options {
                 &["pixmov", "src", "dst", "--burst-threshold", "abc"],
                 "INVALID_BURST_THRESHOLD",
             ),
+            (
+                &["pixmov", "src", "dst", "--best-shot", "turbo"],
+                "INVALID_BEST_SHOT_MODE",
+            ),
+            (
+                &["pixmov", "src", "dst", "--best-shot-profile", "landscape"],
+                "INVALID_BEST_SHOT_PROFILE",
+            ),
         ];
         for (args, code) in cases {
             let failure = resolve_options(&cli(args)).expect_err(code);
@@ -1116,6 +1214,96 @@ mod tests_help_options {
         assert_eq!(failure.exit_code, 2);
     }
     #[test]
+    fn resolve_options_best_shot_config_and_cli() {
+        let dir = tempdir().unwrap();
+        let conf = dir.path().join("bestshot.conf");
+        std::fs::write(
+            &conf,
+            "best_shot = \"off\"\nbest_shot_profile = \"portrait\"\n",
+        )
+        .unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        // Config-file keys feed the resolved settings.
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg]))
+            .expect("config best-shot");
+        assert_eq!(options.best_shot_mode, BestShotMode::Off);
+        assert_eq!(options.best_shot_profile, BestShotProfile::Portrait);
+        // CLI flags override the config file.
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_arg,
+            "--best-shot",
+            "basic",
+        ]))
+        .expect("CLI overrides config best-shot");
+        assert_eq!(options.best_shot_mode, BestShotMode::Basic);
+        assert_eq!(options.best_shot_profile, BestShotProfile::Portrait);
+        // Parsing is case-insensitive and trims whitespace.
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--best-shot",
+            " SMART ",
+            "--best-shot-profile",
+            "Group",
+        ]))
+        .expect("case-insensitive best-shot");
+        assert_eq!(options.best_shot_mode, BestShotMode::Smart);
+        assert_eq!(options.best_shot_profile, BestShotProfile::Group);
+        // Invalid values in either source fail with exit code 2.
+        let bad = dir.path().join("bad-bestshot.conf");
+        std::fs::write(&bad, "best_shot = \"turbo\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("invalid config best_shot");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+    }
+    #[test]
+    fn invalid_best_shot_flag_fails_without_running() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        let dest = root.join("Events");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            [
+                "pixmov",
+                src.to_str().unwrap(),
+                dest.to_str().unwrap(),
+                "--best-shot",
+                "turbo",
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+            &DummyProvider,
+            &AtomicBool::new(false),
+            &mut out,
+            &mut err,
+            false,
+        );
+        assert_eq!(code, 2);
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            err_text.contains("INVALID_BEST_SHOT_MODE"),
+            "stderr: {err_text}"
+        );
+        // No summary or other output is produced for an invalid mode.
+        assert!(out.is_empty());
+    }
+    #[test]
     fn parse_output_mode_accepts_documented_values() {
         assert_eq!(parse_output_mode("tui"), Ok(OutputMode::Tui));
         assert_eq!(parse_output_mode("plain"), Ok(OutputMode::Plain));
@@ -1171,8 +1359,8 @@ mod tests_flow {
     use pixmov_core::config::LogLevel;
     use pixmov_core::metadata::{DateProvenance, MetadataError, MetadataProvider, RawMetadata};
     use pixmov_core::report::{
-        IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunStatus,
-        RunSummary, Timings,
+        BestShotFrameRecord, BestShotRecord, IndexDiagnostics, ItemRecord, ItemStatus, RunCounters,
+        RunErrorRecord, RunStatus, RunSummary, Timings,
     };
     use std::fs;
     use std::path::Path;
@@ -1308,6 +1496,96 @@ mod tests_flow {
         assert!(out_text.contains("COPY") && out_text.contains("SKIP"));
         assert!(!out_text.contains("ERROR") && !out_text.contains("RUN"));
         assert!(err_text.contains("ERROR") && err_text.contains("RUN ERROR"));
+    }
+
+    fn best_shot_sample() -> BestShotRecord {
+        BestShotRecord {
+            mode: "basic".into(),
+            profile: "auto".into(),
+            model_version: "basic-technical-v1".into(),
+            selected_source: "card/b.jpg".into(),
+            target: "2012-09-09 07.36.11.jpg".into(),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: "card/b.jpg".into(),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good technical quality".into()],
+                },
+                BestShotFrameRecord {
+                    source: "card/a.jpg".into(),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec!["soft focus".into()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn cli_sink_best_shot_line() {
+        let record = best_shot_sample();
+        // Verbose console and info-level log file both receive the line.
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("report.log");
+        let file = fs::File::create(&log).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: Some(file),
+                out: &mut out,
+                err: &mut err,
+            };
+            sink.on_best_shot(&record).unwrap();
+        }
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(out_text.contains(
+            "BEST-SHOT mode=basic profile=auto model=basic-technical-v1 \
+             selected=card/b.jpg target=2012-09-09 07.36.11.jpg"
+        ));
+        assert!(out_text.contains("score=92.3 confidence=0.95"));
+        assert!(out_text.contains("ranking=[card/b.jpg=92.3, card/a.jpg=81.2]"));
+        assert!(out_text.contains("reasons=[good technical quality]"));
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert_eq!(log_text.trim(), out_text.trim());
+        // --quiet hides the line from the console, but the info-level log
+        // file still receives it.
+        let quiet_log = dir.path().join("quiet.log");
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: false,
+                log_level: LogLevel::Info,
+                log_file: Some(fs::File::create(&quiet_log).unwrap()),
+                out: &mut out2,
+                err: &mut err2,
+            };
+            sink.on_best_shot(&record).unwrap();
+        }
+        assert!(String::from_utf8(out2).unwrap().is_empty());
+        assert!(fs::read_to_string(&quiet_log)
+            .unwrap()
+            .contains("BEST-SHOT mode=basic"));
+        // Non-info log levels hide the line from the log file too.
+        let skipped_log = dir.path().join("skipped.log");
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Skipped,
+                log_file: Some(fs::File::create(&skipped_log).unwrap()),
+                out: &mut out3,
+                err: &mut err3,
+            };
+            sink.on_best_shot(&record).unwrap();
+        }
+        assert!(String::from_utf8(out3).unwrap().contains("BEST-SHOT"));
+        assert!(fs::read_to_string(&skipped_log).unwrap().is_empty());
     }
 
     #[test]

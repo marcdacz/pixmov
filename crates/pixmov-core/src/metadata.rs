@@ -212,6 +212,19 @@ pub trait MetadataProvider {
         let _ = (path, raw);
         Ok(None)
     }
+
+    /// Load a decoded image for best-shot analysis from `path`. The default
+    /// implementation decodes the file directly, honoring EXIF orientation.
+    fn best_shot_image(
+        &self,
+        path: &Path,
+        raw: &RawMetadata,
+    ) -> Result<Option<image::DynamicImage>, MetadataError> {
+        Ok(crate::burst::analysis_image_from_path(
+            path,
+            raw.orientation.as_deref(),
+        ))
+    }
 }
 
 /// Parse a UTC offset such as `Z`, `+08:00`, `-0500`, or `+08`. Whitespace
@@ -637,6 +650,20 @@ impl MetadataProvider for ExifToolProvider {
     ) -> Result<Option<crate::burst::VisualFeatures>, MetadataError> {
         crate::burst::extract_visual_features(&self.binary, path, raw.orientation.as_deref())
             .map_err(MetadataError::Unavailable)
+    }
+
+    /// Load a decoded image for best-shot analysis by delegating to
+    /// [`crate::burst::extract_analysis_image`].
+    fn best_shot_image(
+        &self,
+        path: &Path,
+        raw: &RawMetadata,
+    ) -> Result<Option<image::DynamicImage>, MetadataError> {
+        Ok(crate::burst::extract_analysis_image(
+            &self.binary,
+            path,
+            raw.orientation.as_deref(),
+        ))
     }
 }
 
@@ -1288,5 +1315,83 @@ mod tests_provider {
             ExifToolProvider::with_binary(&missing).read_raw(&file),
             Err(MetadataError::Spawn(_))
         ));
+    }
+
+    #[test]
+    fn best_shot_image_default_and_exiftool() {
+        struct NullProvider;
+        impl MetadataProvider for NullProvider {
+            fn check_available(&self) -> Result<(), MetadataError> {
+                Ok(())
+            }
+            fn read_raw(&self, _path: &Path) -> Result<RawMetadata, MetadataError> {
+                Ok(RawMetadata::default())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_path = dir.path().join("real.png");
+        let rgb = image::RgbImage::from_fn(32, 16, |x, y| {
+            image::Rgb([(x * 3) as u8, 200, (y * 15) as u8])
+        });
+        image::DynamicImage::ImageRgb8(rgb)
+            .save(&real_path)
+            .unwrap();
+        let raw = RawMetadata::default();
+
+        // Default implementation decodes the file directly, honoring
+        // orientation, and returns Ok(None) for undecodable paths.
+        let default_img = NullProvider
+            .best_shot_image(&real_path, &raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!((default_img.width(), default_img.height()), (32, 16));
+        let rotated_raw = RawMetadata {
+            orientation: Some("Rotate 90 CW".to_string()),
+            ..Default::default()
+        };
+        let rotated = NullProvider
+            .best_shot_image(&real_path, &rotated_raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!((rotated.width(), rotated.height()), (16, 32));
+        assert_eq!(
+            NullProvider
+                .best_shot_image(&dir.path().join("missing.png"), &raw)
+                .unwrap(),
+            None
+        );
+
+        // ExifToolProvider delegates to extract_analysis_image: a real file
+        // is decoded directly without invoking the binary at all.
+        let bin = script(dir.path(), "never-called.sh", "exit 1");
+        let got = ExifToolProvider::with_binary(&bin)
+            .best_shot_image(&real_path, &raw)
+            .unwrap();
+        assert_eq!(
+            got.as_ref().map(|i| (i.width(), i.height())),
+            Some((32, 16))
+        );
+
+        // With a preview-serving binary, the preview wins for junk originals.
+        let preview_path = dir.path().join("preview.png");
+        let preview = image::RgbImage::from_fn(10, 4, |x, y| {
+            image::Rgb([(x * 20) as u8, (y * 40) as u8, 7])
+        });
+        image::DynamicImage::ImageRgb8(preview)
+            .save(&preview_path)
+            .unwrap();
+        let serving = script(
+            dir.path(),
+            "serve-preview.sh",
+            &format!("cat \"{}\"", preview_path.display()),
+        );
+        let junk = dir.path().join("junk.jpg");
+        std::fs::write(&junk, b"not an image").unwrap();
+        let previewed = ExifToolProvider::with_binary(&serving)
+            .best_shot_image(&junk, &raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!((previewed.width(), previewed.height()), (10, 4));
     }
 }

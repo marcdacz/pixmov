@@ -138,6 +138,96 @@ impl RunErrorRecord {
     }
 }
 
+/// One candidate frame considered during best-shot selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BestShotFrameRecord {
+    /// Source file of the candidate frame.
+    pub source: PathBuf,
+    /// Quality score assigned to the frame.
+    pub score: f64,
+    /// Model confidence for the frame.
+    pub confidence: f64,
+    /// Human-readable reasons behind the frame's score.
+    pub reasons: Vec<String>,
+}
+
+/// The best-shot selection outcome for one run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BestShotRecord {
+    /// Selection mode that produced this record.
+    pub mode: String,
+    /// Selection profile that produced this record.
+    pub profile: String,
+    /// Version of the scoring model used.
+    pub model_version: String,
+    /// Source of the selected best-shot frame.
+    pub selected_source: PathBuf,
+    /// Destination path of the selected best-shot frame.
+    pub target: PathBuf,
+    /// Ranked candidate frames, best first.
+    pub ranked: Vec<BestShotFrameRecord>,
+}
+
+/// Format `value` for report output, mapping non-finite values to `0.0` so
+/// the rendered line stays deterministic.
+fn finite_for_report(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+impl BestShotRecord {
+    /// The one-line escaped report line for this record.
+    ///
+    /// Paths are escaped with [`escape_path`] and mode, profile, model
+    /// version, and reasons with [`escape_text`]. Score and confidence come
+    /// from the ranked frame whose source equals [`selected_source`][Self::selected_source];
+    /// when no such frame exists they fall back to `0.0`. Non-finite values
+    /// are formatted as `0.0` to keep the output deterministic.
+    pub fn format_line(&self) -> String {
+        let selected = self
+            .ranked
+            .iter()
+            .find(|frame| frame.source == self.selected_source);
+        let (score, confidence, reasons) = match selected {
+            Some(frame) => (
+                finite_for_report(frame.score),
+                finite_for_report(frame.confidence),
+                frame.reasons.clone(),
+            ),
+            None => (0.0, 0.0, Vec::new()),
+        };
+        let ranking: Vec<String> = self
+            .ranked
+            .iter()
+            .map(|frame| {
+                format!(
+                    "{}={:.1}",
+                    escape_path(&frame.source),
+                    finite_for_report(frame.score)
+                )
+            })
+            .collect();
+        let reasons_escaped: Vec<String> =
+            reasons.iter().map(|reason| escape_text(reason)).collect();
+        format!(
+            "BEST-SHOT mode={} profile={} model={} selected={} target={} \
+             score={:.1} confidence={:.2} ranking=[{}] reasons=[{}]",
+            escape_text(&self.mode),
+            escape_text(&self.profile),
+            escape_text(&self.model_version),
+            escape_path(&self.selected_source),
+            escape_path(&self.target),
+            score,
+            confidence,
+            ranking.join(", "),
+            reasons_escaped.join("; ")
+        )
+    }
+}
+
 /// Escape `path` for single-line report output (Unix).
 ///
 /// Valid UTF-8 text (including Unicode and spaces) is preserved. Backslash is
@@ -700,6 +790,97 @@ mod tests_items {
         assert!(err.allowed_by(LogLevel::Error));
         assert!(err.allowed_by(LogLevel::Issues));
         assert!(!err.allowed_by(LogLevel::Skipped));
+    }
+
+    fn best_shot_record(selected: &str) -> BestShotRecord {
+        BestShotRecord {
+            mode: "basic".into(),
+            profile: "auto".into(),
+            model_version: "basic-technical-v1".into(),
+            selected_source: selected.into(),
+            target: "2012/09/one.jpg".into(),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: "a/one.jpg".into(),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good technical quality".into()],
+                },
+                BestShotFrameRecord {
+                    source: "b/two.jpg".into(),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn best_shot_record_format_line_exact() {
+        let record = best_shot_record("a/one.jpg");
+        assert_eq!(
+            record.format_line(),
+            "BEST-SHOT mode=basic profile=auto model=basic-technical-v1 \
+             selected=a/one.jpg target=2012/09/one.jpg score=92.3 \
+             confidence=0.95 ranking=[a/one.jpg=92.3, b/two.jpg=81.2] \
+             reasons=[good technical quality]"
+        );
+    }
+
+    #[test]
+    fn best_shot_record_missing_selected_frame_falls_back_to_zero() {
+        let record = best_shot_record("a/missing.jpg");
+        assert_eq!(
+            record.format_line(),
+            "BEST-SHOT mode=basic profile=auto model=basic-technical-v1 \
+             selected=a/missing.jpg target=2012/09/one.jpg score=0.0 \
+             confidence=0.00 ranking=[a/one.jpg=92.3, b/two.jpg=81.2] reasons=[]"
+        );
+    }
+
+    #[test]
+    fn best_shot_record_escapes_paths_and_text() {
+        let record = BestShotRecord {
+            mode: "basic".into(),
+            profile: "auto".into(),
+            model_version: "basic-technical-v1".into(),
+            selected_source: "a/one\t.jpg".into(),
+            target: "2012/09/one x.jpg".into(),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: "a/one\t.jpg".into(),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good\nquality".into(), "sharp".into()],
+                },
+                BestShotFrameRecord {
+                    source: "b/two.jpg".into(),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec![],
+                },
+            ],
+        };
+        // Spaces are preserved by escape_path; tabs and newlines are escaped.
+        assert_eq!(
+            record.format_line(),
+            "BEST-SHOT mode=basic profile=auto model=basic-technical-v1 \
+             selected=a/one\\t.jpg target=2012/09/one x.jpg score=92.3 \
+             confidence=0.95 ranking=[a/one\\t.jpg=92.3, b/two.jpg=81.2] \
+             reasons=[good\\nquality; sharp]"
+        );
+    }
+
+    #[test]
+    fn best_shot_record_non_finite_numbers_format_as_zero() {
+        let mut record = best_shot_record("a/one.jpg");
+        record.ranked[0].score = f64::NAN;
+        record.ranked[0].confidence = f64::INFINITY;
+        record.ranked[1].score = f64::NEG_INFINITY;
+        assert!(record
+            .format_line()
+            .contains("score=0.0 confidence=0.00 ranking=[a/one.jpg=0.0, b/two.jpg=0.0]"));
     }
 }
 

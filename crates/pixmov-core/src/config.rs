@@ -1,8 +1,9 @@
 //! Configuration loading, parsing, and effective-settings resolution.
 //!
 //! Configuration files are TOML with a small, fixed set of keys:
-//! `template`, `missing_date`, and `log_level` (strings), `skip_bursts`
-//! (boolean), and `burst_window_seconds` / `burst_threshold` (numbers).
+//! `template`, `missing_date`, `log_level`, `best_shot`, and
+//! `best_shot_profile` (strings), `skip_bursts` (boolean), and
+//! `burst_window_seconds` / `burst_threshold` (numbers).
 //! Comment lines starting with `#` are ignored by the TOML parser. CLI-style
 //! overrides are merged on top of the file configuration by
 //! [`resolve_settings`], where CLI values win over file values, and file
@@ -11,6 +12,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::bestshot::{BestShotMode, BestShotProfile};
 use crate::burst::{DEFAULT_BURST_THRESHOLD, DEFAULT_BURST_WINDOW_SECONDS};
 
 /// Default destination template used when no other template is configured.
@@ -130,6 +132,12 @@ pub struct ConfigFile {
     /// Minimum Hamming-distance threshold for near-duplicate frames; see
     /// [`crate::burst::DEFAULT_BURST_THRESHOLD`].
     pub burst_threshold: u32,
+    /// How aggressively best-shot analysis runs; see
+    /// [`crate::bestshot::BestShotMode`].
+    pub best_shot: BestShotMode,
+    /// Shooting-profile hint for best-shot scoring; see
+    /// [`crate::bestshot::BestShotProfile`].
+    pub best_shot_profile: BestShotProfile,
 }
 
 impl Default for ConfigFile {
@@ -141,6 +149,8 @@ impl Default for ConfigFile {
             skip_bursts: true,
             burst_window_seconds: DEFAULT_BURST_WINDOW_SECONDS,
             burst_threshold: DEFAULT_BURST_THRESHOLD,
+            best_shot: BestShotMode::Basic,
+            best_shot_profile: BestShotProfile::Auto,
         }
     }
 }
@@ -164,6 +174,10 @@ pub struct ConfigOverrides {
     pub burst_window_seconds: Option<f64>,
     /// Burst threshold override.
     pub burst_threshold: Option<u32>,
+    /// Best-shot mode override.
+    pub best_shot: Option<BestShotMode>,
+    /// Best-shot profile override.
+    pub best_shot_profile: Option<BestShotProfile>,
 }
 
 /// Configuration after merging file settings with CLI overrides.
@@ -183,6 +197,10 @@ pub struct EffectiveSettings {
     pub burst_window_seconds: f64,
     /// Minimum Hamming-distance threshold for near-duplicate frames.
     pub burst_threshold: u32,
+    /// Best-shot analysis mode.
+    pub best_shot: BestShotMode,
+    /// Shooting-profile hint for best-shot scoring.
+    pub best_shot_profile: BestShotProfile,
 }
 
 /// Errors produced while loading or resolving configuration.
@@ -218,6 +236,12 @@ pub enum ConfigError {
     /// The burst threshold value is outside the allowed range.
     #[error("Invalid burst_threshold value `{0}`: expected an integer between 0 and 64.")]
     InvalidBurstThreshold(i64),
+    /// The best-shot mode value is not `off`, `basic`, or `smart`.
+    #[error("Invalid best-shot mode `{0}`. Expected one of: off, basic, smart.")]
+    InvalidBestShotMode(String),
+    /// The best-shot profile value is not `auto`, `portrait`, or `group`.
+    #[error("Invalid best-shot profile `{0}`. Expected one of: auto, portrait, group.")]
+    InvalidBestShotProfile(String),
     /// `--template` was combined with `--folder-format` or `--file-format`.
     #[error("--template cannot be combined with --folder-format or --file-format.")]
     ConflictingTemplateOptions,
@@ -225,12 +249,13 @@ pub enum ConfigError {
 
 /// Parse configuration from a TOML string.
 ///
-/// Only the keys `template`, `missing_date`, `log_level`, `skip_bursts`,
-/// `burst_window_seconds`, and `burst_threshold` are allowed. The first three
-/// must be strings; `skip_bursts` must be a boolean; `burst_window_seconds`
-/// must be a finite non-negative number and `burst_threshold` an integer in
-/// `[0, 64]`. An empty (or comment-only) document yields the default
-/// configuration.
+/// Only the keys `template`, `missing_date`, `log_level`, `best_shot`,
+/// `best_shot_profile`, `skip_bursts`, `burst_window_seconds`, and
+/// `burst_threshold` are allowed. `template`, `missing_date`, `log_level`,
+/// `best_shot`, and `best_shot_profile` must be strings; `skip_bursts` must be
+/// a boolean; `burst_window_seconds` must be a finite non-negative number and
+/// `burst_threshold` an integer in `[0, 64]`. An empty (or comment-only)
+/// document yields the default configuration.
 pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     let table = match text.parse::<toml::Table>() {
         Ok(table) => table,
@@ -245,6 +270,8 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
             "template"
                 | "missing_date"
                 | "log_level"
+                | "best_shot"
+                | "best_shot_profile"
                 | "skip_bursts"
                 | "burst_window_seconds"
                 | "burst_threshold"
@@ -294,6 +321,16 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
                     "template" => config.template = value.to_string(),
                     "missing_date" => config.missing_date = MissingDatePolicy::parse(value)?,
                     "log_level" => config.log_level = LogLevel::parse(value)?,
+                    "best_shot" => {
+                        config.best_shot = BestShotMode::parse(value).map_err(|_| {
+                            ConfigError::InvalidBestShotMode(value.trim().to_string())
+                        })?;
+                    }
+                    "best_shot_profile" => {
+                        config.best_shot_profile = BestShotProfile::parse(value).map_err(|_| {
+                            ConfigError::InvalidBestShotProfile(value.trim().to_string())
+                        })?;
+                    }
                     _ => unreachable!("keys are validated above"),
                 }
             }
@@ -351,6 +388,10 @@ pub fn resolve_settings(
             .burst_window_seconds
             .unwrap_or(config.burst_window_seconds),
         burst_threshold: overrides.burst_threshold.unwrap_or(config.burst_threshold),
+        best_shot: overrides.best_shot.unwrap_or(config.best_shot),
+        best_shot_profile: overrides
+            .best_shot_profile
+            .unwrap_or(config.best_shot_profile),
     })
 }
 
@@ -389,6 +430,8 @@ mod tests {
         assert_eq!(config.burst_window_seconds, 2.0);
         assert_eq!(config.burst_threshold, DEFAULT_BURST_THRESHOLD);
         assert_eq!(config.burst_threshold, 12);
+        assert_eq!(config.best_shot, BestShotMode::Basic);
+        assert_eq!(config.best_shot_profile, BestShotProfile::Auto);
     }
 
     #[test]
@@ -447,6 +490,8 @@ mod tests {
         assert_eq!(overrides.skip_bursts, None);
         assert_eq!(overrides.burst_window_seconds, None);
         assert_eq!(overrides.burst_threshold, None);
+        assert_eq!(overrides.best_shot, None);
+        assert_eq!(overrides.best_shot_profile, None);
     }
 
     #[test]
@@ -655,6 +700,9 @@ template = \"x.ext\" # trailing comment
             ("template = true", "template"),
             ("log_level = true", "log_level"),
             ("missing_date = [\"skip\"]", "missing_date"),
+            ("best_shot = 42", "best_shot"),
+            ("best_shot = true", "best_shot"),
+            ("best_shot_profile = [\"group\"]", "best_shot_profile"),
             ("[template]\nname = \"x\"", "template"),
         ];
         for (text, key) in cases {
@@ -856,6 +904,64 @@ template = \"x.ext\" # trailing comment
     }
 
     #[test]
+    fn parse_config_best_shot() {
+        // Omitted: the defaults are Basic / Auto.
+        let config = parse_config_str("").unwrap();
+        assert_eq!(config.best_shot, BestShotMode::Basic);
+        assert_eq!(config.best_shot_profile, BestShotProfile::Auto);
+
+        // Each key parses independently; the other keeps its default.
+        let config = parse_config_str("best_shot = \"smart\"").unwrap();
+        assert_eq!(config.best_shot, BestShotMode::Smart);
+        assert_eq!(config.best_shot_profile, BestShotProfile::Auto);
+        let config = parse_config_str("best_shot_profile = \"group\"").unwrap();
+        assert_eq!(config.best_shot, BestShotMode::Basic);
+        assert_eq!(config.best_shot_profile, BestShotProfile::Group);
+
+        // Both together, alongside other keys.
+        let config = parse_config_str(
+            "template = \"x.ext\"\nbest_shot = \"smart\"\nbest_shot_profile = \"group\"",
+        )
+        .unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert_eq!(config.best_shot, BestShotMode::Smart);
+        assert_eq!(config.best_shot_profile, BestShotProfile::Group);
+
+        // Parsing is case-insensitive (BestShotMode::parse behavior).
+        let config = parse_config_str("best_shot = \"OFF\"").unwrap();
+        assert_eq!(config.best_shot, BestShotMode::Off);
+        let config = parse_config_str("best_shot_profile = \"Portrait\"").unwrap();
+        assert_eq!(config.best_shot_profile, BestShotProfile::Portrait);
+
+        // Parsed config flows through to effective settings.
+        let config =
+            parse_config_str("best_shot = \"off\"\nbest_shot_profile = \"group\"").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.best_shot, BestShotMode::Off);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Group);
+    }
+
+    #[test]
+    fn parse_config_invalid_best_shot() {
+        let err = parse_config_str("best_shot = \"turbo\"").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidBestShotMode("turbo".to_string()));
+        assert_eq!(
+            err.to_string(),
+            "Invalid best-shot mode `turbo`. Expected one of: off, basic, smart."
+        );
+
+        let err = parse_config_str("best_shot_profile = \"landscape\"").unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::InvalidBestShotProfile("landscape".to_string())
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid best-shot profile `landscape`. Expected one of: auto, portrait, group."
+        );
+    }
+
+    #[test]
     fn load_config_file_reads_and_parses() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pixmov.toml");
@@ -911,6 +1017,8 @@ template = \"x.ext\" # trailing comment
         assert_eq!(settings.burst_window_seconds, 2.0);
         assert_eq!(settings.burst_threshold, DEFAULT_BURST_THRESHOLD);
         assert_eq!(settings.burst_threshold, 12);
+        assert_eq!(settings.best_shot, BestShotMode::Basic);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Auto);
     }
 
     #[test]
@@ -1122,6 +1230,54 @@ template = \"x.ext\" # trailing comment
         let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
         assert_eq!(settings.burst_window_seconds, 5.0);
         assert_eq!(settings.burst_threshold, 30);
+    }
+
+    #[test]
+    fn resolve_best_shot_overrides_beat_config() {
+        let config = ConfigFile {
+            best_shot: BestShotMode::Off,
+            best_shot_profile: BestShotProfile::Portrait,
+            ..ConfigFile::default()
+        };
+
+        // Both overrides present: CLI wins for both.
+        let overrides = ConfigOverrides {
+            best_shot: Some(BestShotMode::Smart),
+            best_shot_profile: Some(BestShotProfile::Group),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.best_shot, BestShotMode::Smart);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Group);
+
+        // Only mode override: profile keeps the config value.
+        let overrides = ConfigOverrides {
+            best_shot: Some(BestShotMode::Basic),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.best_shot, BestShotMode::Basic);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Portrait);
+
+        // Only profile override: mode keeps the config value.
+        let overrides = ConfigOverrides {
+            best_shot_profile: Some(BestShotProfile::Auto),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.best_shot, BestShotMode::Off);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Auto);
+
+        // No overrides: config values are kept.
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.best_shot, BestShotMode::Off);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Portrait);
+
+        // Defaults without config or overrides: Basic / Auto.
+        let settings =
+            resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.best_shot, BestShotMode::Basic);
+        assert_eq!(settings.best_shot_profile, BestShotProfile::Auto);
     }
 
     #[test]
