@@ -1,0 +1,39 @@
+$ pixmov /tmp/bestshot-portrait /tmp/Events --best-shot smart --dry-run --output plain
+BEST-SHOT mode=smart profile=auto model=smart-face-v1 selected=sharp.jpg target=2017/08_Aug/2017-08-22/2017-08-22 10.00.00.jpg score=81.6 confidence=0.46 ranking=[sharp.jpg=81.6, bright.jpg=77.0, blur.jpg=60.8] reasons=[face analysis: 1 face(s); smiling; top-ranked of 3 frame(s) in group]
+SKIP blur.jpg [burst] -> 2017/08_Aug/2017-08-22/2017-08-22 10.00.00.jpg
+SKIP bright.jpg [burst] -> 2017/08_Aug/2017-08-22/2017-08-22 10.00.00.jpg
+PLAN sharp.jpg -> 2017/08_Aug/2017-08-22/2017-08-22 10.00.00.jpg [exif-original]
+Status: completed
+Scanned: 3  Transferred: 0  Would transfer: 1
+Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
+Bursts: 2
+Similar: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 0  Bytes planned: 210444
+Elapsed: 4.046s
+Index diagnostics
+Destination media paths inspected: 0
+Cached digests reused during refresh: 0
+Destination digests newly computed: 0
+Source payload bytes read for preflight hashing: 210444
+Destination payload bytes read for duplicate hashing: 0
+
+$ pixmov /tmp/bestshot-group /tmp/Events --best-shot smart --best-shot-profile group --dry-run --output plain
+BEST-SHOT mode=smart profile=group model=smart-face-v1 selected=sharp.jpg target=2013/08_Aug/2013-08-12/2013-08-12 10.00.00.jpg score=76.2 confidence=0.48 ranking=[sharp.jpg=76.2, bright.jpg=61.8, blur.jpg=56.4] reasons=[face analysis: 8 face(s); group score balances average and worst primary subject; smiling; soft face focus; asymmetrical eyes; top-ranked of 3 frame(s) in group]
+SKIP blur.jpg [burst] -> 2013/08_Aug/2013-08-12/2013-08-12 10.00.00.jpg
+SKIP bright.jpg [burst] -> 2013/08_Aug/2013-08-12/2013-08-12 10.00.00.jpg
+PLAN sharp.jpg -> 2013/08_Aug/2013-08-12/2013-08-12 10.00.00.jpg [exif-original]
+Status: completed
+Scanned: 3  Transferred: 0  Would transfer: 1
+Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
+Bursts: 2
+Similar: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 0  Bytes planned: 142301
+Elapsed: 3.672s
+Index diagnostics
+Destination media paths inspected: 0
+Cached digests reused during refresh: 0
+Destination digests newly computed: 0
+Source payload bytes read for preflight hashing: 142301
+Destination payload bytes read for duplicate hashing: 0

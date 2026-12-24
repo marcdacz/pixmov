@@ -9,6 +9,7 @@ pub mod index;
 pub mod metadata;
 pub mod report;
 pub mod scan;
+pub mod smartshot;
 pub mod template;
 pub mod transfer;
 

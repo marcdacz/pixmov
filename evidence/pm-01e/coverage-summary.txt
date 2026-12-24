@@ -1,20 +1,22 @@
 Filename                         Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-pixmov-cli/src/json.rs               478                40    91.63%          20                 2    90.00%         337                14    95.85%           0                 0         -
-pixmov-cli/src/main.rs              1517               108    92.88%          49                 6    87.76%        1280                65    94.92%           0                 0         -
-pixmov-cli/src/tui/model.rs          678                36    94.69%          47                 2    95.74%         634                35    94.48%           0                 0         -
+pixmov-cli/src/json.rs               618                41    93.37%          26                 2    92.31%         432                14    96.76%           0                 0         -
+pixmov-cli/src/main.rs              1738               105    93.96%          56                 6    89.29%        1489                63    95.77%           0                 0         -
+pixmov-cli/src/tui/model.rs          783                39    95.02%          50                 2    96.00%         721                37    94.87%           0                 0         -
 pixmov-cli/src/tui/render.rs        1156                71    93.86%          57                 0   100.00%        1021                58    94.32%           0                 0         -
-pixmov-cli/src/tui/run.rs            425               176    58.59%          37                22    40.54%         369               166    55.01%           0                 0         -
-pixmov-core/src/burst.rs             398                 9    97.74%          34                 0   100.00%         268                 9    96.64%           0                 0         -
-pixmov-core/src/config.rs            908                 1    99.89%          65                 0   100.00%         752                 1    99.87%           0                 0         -
+pixmov-cli/src/tui/run.rs            501               177    64.67%          40                22    45.00%         430               166    61.40%           0                 0         -
+pixmov-core/src/bestshot.rs          572                 8    98.60%          34                 0   100.00%         351                 8    97.72%           0                 0         -
+pixmov-core/src/burst.rs             515                10    98.06%          42                 0   100.00%         350                10    97.14%           0                 0         -
+pixmov-core/src/config.rs           1059                 1    99.91%          70                 0   100.00%         854                 1    99.88%           0                 0         -
 pixmov-core/src/duplicate.rs         874                84    90.39%          31                 5    83.87%         619                45    92.73%           0                 0         -
-pixmov-core/src/engine.rs           4062               490    87.94%         196                19    90.31%        3441               549    84.05%           0                 0         -
+pixmov-core/src/engine.rs           4464               519    88.37%         218                20    90.83%        3727               580    84.44%           0                 0         -
 pixmov-core/src/index.rs            2417               210    91.31%         139                 4    97.12%        2092                42    97.99%           0                 0         -
 pixmov-core/src/lib.rs                11                 0   100.00%           2                 0   100.00%           7                 0   100.00%           0                 0         -
-pixmov-core/src/metadata.rs         1039                40    96.15%          79                 5    93.67%         888                34    96.17%           0                 0         -
-pixmov-core/src/report.rs            466                 0   100.00%          32                 0   100.00%         514                 0   100.00%           0                 0         -
+pixmov-core/src/metadata.rs         1114                46    95.87%          87                 7    91.95%         974                40    95.89%           0                 0         -
+pixmov-core/src/report.rs            554                 0   100.00%          42                 0   100.00%         630                 0   100.00%           0                 0         -
 pixmov-core/src/scan.rs              312                 8    97.44%          23                 2    91.30%         253                 5    98.02%           0                 0         -
+pixmov-core/src/smartshot.rs         954                92    90.36%          70                25    64.29%         615                90    85.37%           0                 0         -
 pixmov-core/src/template.rs          450                 7    98.44%          33                 0   100.00%         294                 7    97.62%           0                 0         -
 pixmov-core/src/transfer.rs          683                34    95.02%          41                 2    95.12%         529                25    95.27%           0                 0         -
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-TOTAL                              15874              1314    91.72%         885                69    92.20%       13298              1055    92.07%           0                 0         -
+TOTAL                              18775              1452    92.27%        1061                97    90.86%       15388              1191    92.26%           0                 0         -

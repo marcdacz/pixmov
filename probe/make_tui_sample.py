@@ -71,6 +71,7 @@ la_title = "├─ Live activity  Filter: ALL  Follow: ON "
 la_dashes = W + 3 - len(la_title) - 2
 lines.append(la_title + "─" * la_dashes + "┤")
 entries = [
+    ("22:14:00", "BEST-SHOT", "green", "IMG_4821.HEIC  -> 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.heic [basic auto score 82.4 confidence 0.91]"),
     ("22:14:01", "COPY", "green", "IMG_4821.HEIC → 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.heic"),
     ("22:14:01", "DUPLICATE", "yellow", "IMG_4822.JPG → 2024/06_Jun/2024-06-15/2024-06-15 22.14.01.jpg"),
     ("22:14:02", "COPY", "green", "DSC_1024.NEF → 2024/06_Jun/2024-06-15/2024-06-15 22.14.02.dng"),

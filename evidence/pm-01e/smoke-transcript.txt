@@ -18,6 +18,7 @@ card/notes.txt
 card/unknown.png
 
 === real run: pixmov card Events --verbose --log-file run1.log
+BEST-SHOT mode=basic profile=auto model=basic-technical-v1 selected=a/IMG_0001.JPG target=2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg score=19.6 confidence=0.41 ranking=[a/IMG_0001.JPG=19.6, b/IMG_0001-copy.jpg=19.6] reasons=[soft focus; shadows crushed; possible motion blur; top-ranked of 2 frame(s) in group]
 COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 COPY b/IMG_0002.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]
@@ -32,7 +33,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 1.772s
+Elapsed: 1.681s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -41,19 +42,20 @@ Source payload bytes read for preflight hashing: 11000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
-Elapsed (index refresh): 0.007s
+Elapsed (index refresh): 0.006s
 Elapsed (duplicate detection): 0.002s
-Elapsed (metadata extraction): 1.728s
-Elapsed (transfer): 0.028s
+Elapsed (metadata extraction): 1.635s
+Elapsed (transfer): 0.030s
 exit=0
 
 === generated log ./run1.log
 Pixmov report
 real
 Log level: info
-Start: 2026-12-24T03:41:55Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-4nofDe/card
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-4nofDe/Events
+Start: 2026-12-24T10:18:25Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-0WJ2kG/card
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-0WJ2kG/Events
+BEST-SHOT mode=basic profile=auto model=basic-technical-v1 selected=a/IMG_0001.JPG target=2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg score=19.6 confidence=0.41 ranking=[a/IMG_0001.JPG=19.6, b/IMG_0001-copy.jpg=19.6] reasons=[soft focus; shadows crushed; possible motion blur; top-ranked of 2 frame(s) in group]
 COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 COPY b/IMG_0002.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]
@@ -61,7 +63,7 @@ COPY b/clip.MOV -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-key
 SKIP b/old.mp4 [duplicate] -> misc/archived.mp4
 SKIP notes.txt [unsupported]
 SKIP unknown.png [missing-date]
-End: 2026-12-24T03:41:57Z
+End: 2026-12-24T10:18:26Z
 Status: completed
 Scanned: 7  Transferred: 3  Would transfer: 0
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
@@ -69,7 +71,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 1.772s
+Elapsed: 1.681s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -78,10 +80,10 @@ Source payload bytes read for preflight hashing: 11000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
-Elapsed (index refresh): 0.007s
+Elapsed (index refresh): 0.006s
 Elapsed (duplicate detection): 0.002s
-Elapsed (metadata extraction): 1.728s
-Elapsed (transfer): 0.028s
+Elapsed (metadata extraction): 1.635s
+Elapsed (transfer): 0.030s
 
 === after real run tree
 Events
@@ -122,7 +124,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 0
-Elapsed: 0.166s
+Elapsed: 0.163s
 Index diagnostics
 Destination media paths inspected: 4
 Cached digests reused during refresh: 4
@@ -133,11 +135,12 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.002s
 Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 0.163s
+Elapsed (metadata extraction): 0.159s
 Elapsed (transfer): 0.000s
 exit=0
 
 === dry run against a fresh destination copy
+BEST-SHOT mode=basic profile=auto model=basic-technical-v1 selected=a/IMG_0001.JPG target=2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg score=19.6 confidence=0.41 ranking=[a/IMG_0001.JPG=19.6, b/IMG_0001-copy.jpg=19.6] reasons=[soft focus; shadows crushed; possible motion blur; top-ranked of 2 frame(s) in group]
 PLAN a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 PLAN b/IMG_0002.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]
@@ -152,7 +155,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 1.661s
+Elapsed: 1.807s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -163,7 +166,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.001s
 Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 1.658s
+Elapsed (metadata extraction): 1.803s
 Elapsed (transfer): 0.000s
 exit=0
 
@@ -217,6 +220,12 @@ Options:
       --burst-threshold <DISTANCE>
           Maximum perceptual-hash Hamming distance for burst similarity, 0-64 (default: 12)
 
+      --best-shot <off|basic|smart>
+          Best-shot selection mode: off, basic (default), or smart (bundled local face model)
+
+      --best-shot-profile <auto|portrait|group>
+          Best-shot profile: auto (default), portrait, or group
+
       --config <PATH>
           Read configuration from PATH (conventional name: pixmov.conf)
 
@@ -225,10 +234,4 @@ Options:
 
       --folder-format <PATTERN>
           Override only the relative folder pattern (use . for destination root)
-
-      --file-format <PATTERN>
-          Override only the filename pattern, including .{ext}
-
-      --missing-date <skip|mtime|mtime-utc>
-          Missing capture date policy: mtime (default, local file modification time), mtime-utc, or skip
 

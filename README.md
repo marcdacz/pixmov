@@ -21,6 +21,8 @@ Prerequisites:
 - Rust 2021 toolchain (`rustc`/`cargo`; developed with Rust 1.100.1).
 - [ExifTool](https://exiftool.org/) on `PATH` (validated with 13.68). Required
   for real imports and dry runs; `--help` and `--version` do not require it.
+- Build-time network access for the pinned ONNX Runtime static library
+  downloaded by `ort-sys` (runtime analysis itself is fully offline).
 - Optional for regenerating/probing fixtures: `ffmpeg`/`ffprobe`, macOS
   `sips`, Python 3.
 
@@ -100,6 +102,8 @@ What a run does:
 | `--keep-bursts` | Import every burst frame instead of skipping later frames. Mutually exclusive with `--skip-bursts`. |
 | `--burst-window <SECONDS>` | Capture-time window used to find inferred burst candidates (default `2`; must be finite and non-negative). |
 | `--burst-threshold <DISTANCE>` | Maximum 64-bit perceptual-hash Hamming distance for inferred burst similarity, `0`–`64` (default `12`). |
+| `--best-shot <off\|basic\|smart>` | Best-shot selection mode for burst groups. Default `basic` (technical ranking without ML). `off` restores the legacy quality heuristic; `smart` uses the bundled local face model. |
+| `--best-shot-profile <auto\|portrait\|group>` | Scoring profile for best-shot selection (default `auto`). `group` balances average and worst primary-face quality. |
 | `-h`, `--help` | Display complete usage, configuration values, naming tokens and examples without traversing or requiring ExifTool. |
 | `-V`, `--version` | Display `pixmov 0.1.0` without traversing. |
 
@@ -130,6 +134,8 @@ log_level = "info"
 skip_bursts = true
 burst_window_seconds = 2
 burst_threshold = 12
+best_shot = "basic"        # off, basic, or smart
+best_shot_profile = "auto" # auto, portrait, or group
 ```
 
 | Key | Allowed values | Default |
@@ -140,6 +146,8 @@ burst_threshold = 12
 | `skip_bursts` | boolean `true` / `false` | `true` |
 | `burst_window_seconds` | finite non-negative number | `2` |
 | `burst_threshold` | integer `0`–`64` | `12` |
+| `best_shot` | `off`, `basic`, `smart` | `basic` |
+| `best_shot_profile` | `auto`, `portrait`, `group` | `auto` |
 
 Unknown keys, malformed syntax, wrong value types (except boolean
 `skip_bursts` and numeric burst keys) and invalid values fail before any media
@@ -280,6 +288,49 @@ frame in an inferred group — regardless of group size — stays classified as
 burst/similar on every rerun instead of being regrouped and copied. Repeated
 identical imports are idempotent.
 
+### Best-shot selection
+
+For every burst/similar group, the best-shot selector chooses which frame is
+kept. It is **on by default in `basic` mode**, deterministic, and never
+modifies the burst grouping itself.
+
+- **`basic` (default)** — pure Rust technical analysis: Laplacian-variance
+  sharpness, Tenengrad gradient energy, directional balance (motion-blur
+  indicator), exposure mean with highlight/shadow clipping, noise estimate on
+  flat regions and resolution. When the image cannot be decoded, it falls back
+  to the existing stored visual quality score.
+- **`smart`** — runs bundled local models on the decoded image: YuNet face
+  detection (MIT) and MediaPipe Face Mesh 468 landmarks (Apache-2.0) via
+  statically linked ONNX Runtime (MIT, telemetry disabled). It scores eye
+  openness (EAR), mouth/expression geometry, head orientation, face
+  visibility/confidence, facial sharpness, exposure and resolution. Images
+  without confident faces (or if smart analysis cannot run) fall back to basic
+  technical scoring with an explicit reason. No network calls occur during
+  analysis.
+- **`off`** — restores the legacy sharpness/exposure/resolution quality
+  heuristic and emits no best-shot record.
+- **Profiles** — `auto` (technical/face fallback, group aggregation when
+  multiple faces are present), `portrait` (single-primary-face focus) and
+  `group` (50% average primary-face quality, 35% worst primary face, 15%
+  technical score). Primary faces are filtered so tiny background faces do not
+  dominate.
+
+Each group emits a `BEST-SHOT` record with mode, profile, model version,
+selected frame/target, score, confidence and the ranked frames with reasons.
+It is printed in plain output (unless `--quiet`), written to `--log-file` at
+`info` level, emitted as a `best_shot` NDJSON event in `--output json`, and
+shown as a green `BEST-SHOT` row in the TUI. The chosen kept frame is copied
+and logged by the normal `COPY`/`PLAN` event; lower-ranked frames remain
+`[burst]`/`[similar]` skips (never exact duplicates).
+
+**Known limitations of this first release:** smart analysis is per-image; it
+does not persist an inference cache across runs (each burst group is analyzed
+once per run) and does not maintain cross-frame identity tracks for subject
+association. A destination file that the user manually replaces is reconciled
+into the index by signature/content change, but its burst metadata is cleared
+until recomputed. The full license texts and model hashes are in
+`THIRD_PARTY_NOTICES.md` and `crates/pixmov-core/models/`.
+
 ## Duplicate detection, collisions and the SQLite cache
 
 A duplicate is any regular supported media file with identical content,
@@ -388,8 +439,8 @@ estimate; live statistics (copied/would copy, duplicates, bursts, similars,
 unsupported, missing date, errors, bytes copied/planned, skipped bytes); a
 rolling 60-second throughput chart with files/s, MB/s, average rate, elapsed
 and active phase; and a scrollable colour-coded activity log (COPY/PLAN green,
-DUPLICATE yellow, BURST magenta, SIMILAR cyan, skipped grey, ERROR/RUN ERROR
-red). Each activity row shows **both source and destination** (or skip
+DUPLICATE yellow, BURST magenta, SIMILAR cyan, BEST-SHOT green, skipped grey,
+ERROR/RUN ERROR red). Each activity row shows **both source and destination** (or skip
 reason/kept path); `D` additionally reveals entry sizes. The activity title
 explicitly shows `Filter: <filter>` and `Follow: ON` or
 `Follow: PAUSED (Space to resume)` — pausing only freezes auto-scroll, not

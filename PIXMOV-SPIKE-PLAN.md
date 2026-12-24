@@ -563,4 +563,34 @@ preserves UTC wall-time naming (`mtime-utc`); `missing_date = "skip"` /
 fallback was considered and explicitly rejected. Evidence:
 `evidence/pm-01e/REPORT.md` and `tests/default_mtime.rs`.
 
-**Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23), with the owner-approved burst/similar-photo extension at revision `d40f838`. Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, and `smoke-transcript.txt`. Unit-only coverage: 92.73% lines (workspace), 187 tests passing (166 core unit, 8 CLI unit, 13 integration). No contract deviations were required, all formats/dates were verified in PM-01A, and the repository remains local (not pushed). Recording is not required for this CLI feature.
+**Owner-approved best-shot extension (2026-12-24):** the owner approved local
+best-shot selection for burst groups with basic mode on by default, automatic
+kept-frame selection, logging for review, destination-wins reruns, no
+`--keep-best N` / no separate `burst scan`, and all smart assets bundled in
+the release (no model manager or runtime download). Implemented:
+
+- **Basic mode (default):** pure-Rust technical ranking in `bestshot.rs`
+  (Laplacian-variance sharpness, Tenengrad, directional balance, exposure with
+  highlight/shadow clipping, flat-region noise, resolution), deterministic
+  tie-breaking and stored-quality fallback. `--best-shot off` restores the
+  legacy quality heuristic; `--best-shot basic|smart`,
+  `--best-shot-profile auto|portrait|group`, and matching config keys.
+- **Smart mode (bundled, opt-in):** embedded YuNet (MIT) + MediaPipe Face Mesh
+  (Apache-2.0) models with statically linked ONNX Runtime (MIT, telemetry
+  disabled). Face detection, 468 landmarks, EAR/MAR/expression geometry, head
+  orientation, facial sharpness, visibility and exposure scoring; group
+  profile aggregates average/worst primary face with technical floor;
+  no-face/failed-analysis falls back to basic with reasons. Analysis is local
+  and offline; models/license hashes are recorded in `THIRD_PARTY_NOTICES.md`.
+- **Reporting:** additive `BEST-SHOT` plain lines, `best_shot` NDJSON events,
+  log-file lines at info level, and a green TUI `BEST-SHOT` activity row with
+  mode/profile/model/score/confidence/reasons; lower-ranked frames remain
+  burst/similar skips.
+- **Evidence:** unit/engine/CLI integration tests, public-domain/CC0 probe
+  samples (`probe/bestshot/`), 10-frame 11.25 MP benchmark
+  (`bestshot-benchmark.txt`: basic median 1.76 s, smart median 2.66 s, smart
+  peak RSS ~188 MB), and evidence in `REPORT.md`. Known limitations: no
+  persistent analysis cache across runs and no cross-frame subject identity
+  tracking yet; smart performance is measured on macOS arm64 only.
+
+**Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23), with the owner-approved burst/similar-photo extension at revision `d40f838`, presentation/TUI extensions, schema v4 idempotency follow-ups, and the best-shot extension above. Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, `bestshot-benchmark.txt`, and `smoke-transcript.txt`. Recording is not required for this CLI feature.

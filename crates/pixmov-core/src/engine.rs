@@ -31,6 +31,7 @@ use crate::scan::{
     scan_destination, scan_source, signature_of_regular_file, DestinationEntry, FileSignature,
     SourceEntryKind,
 };
+use crate::smartshot::{analyze_smart_image, SMART_MODEL_VERSION};
 use crate::template::NameTemplate;
 use crate::template::TemplateError;
 use crate::transfer::{
@@ -2076,12 +2077,13 @@ fn group_photo_plans(
 ///
 /// [`BestShotMode::Off`] keeps the legacy selection: the member with the
 /// highest [`photo_score`], ties broken by the lowest plan index, with no
-/// best-shot record emitted. Basic and Smart modes (temporarily scored
-/// identically by the basic engine) rank the members by technical score —
-/// decoding each frame when possible and falling back to its stored quality
-/// metrics — choose the highest-scoring member with ties broken by the
-/// earlier member in `members` order, and emit the ranked selection as a
-/// [`BestShotRecord`].
+/// best-shot record emitted. Basic and Smart modes rank the members by
+/// technical score — decoding each frame when possible and falling back to
+/// its stored quality metrics — choose the highest-scoring member with ties
+/// broken by the earlier member in `members` order, and emit the ranked
+/// selection as a [`BestShotRecord`]. Smart additionally scores each decoded
+/// frame with the bundled face analysis, falling back to the basic technical
+/// score when the models are unavailable.
 fn select_best_member(
     state: &mut EngineState<'_>,
     provider: &dyn MetadataProvider,
@@ -2121,10 +2123,38 @@ fn select_best_member(
         state.timings.metadata_extraction += start.elapsed();
         let (score, confidence, reasons) = if let Some(img) = img {
             let bs = analyze_basic_image(&img, profile);
-            (bs.score, bs.confidence, bs.reasons)
+            if mode == BestShotMode::Smart {
+                match analyze_smart_image(&img, profile, &bs) {
+                    Ok(sa) => (sa.score, sa.confidence, sa.reasons),
+                    Err(e) => (
+                        bs.score,
+                        (bs.confidence * 0.5).clamp(0.0, 1.0),
+                        bs.reasons
+                            .into_iter()
+                            .chain(std::iter::once(format!(
+                                "smart analysis unavailable; technical fallback: {e}"
+                            )))
+                            .collect(),
+                    ),
+                }
+            } else {
+                (bs.score, bs.confidence, bs.reasons)
+            }
         } else if let Some(f) = features {
             let bs = basic_from_quality(&f.quality, profile);
-            (bs.score, bs.confidence, bs.reasons)
+            if mode == BestShotMode::Smart {
+                let mut reasons = bs.reasons;
+                reasons.push("smart model requires decoded image; technical fallback".to_string());
+                (bs.score, (bs.confidence * 0.5).clamp(0.0, 1.0), reasons)
+            } else {
+                (bs.score, bs.confidence, bs.reasons)
+            }
+        } else if mode == BestShotMode::Smart {
+            (
+                0.0,
+                0.0,
+                vec!["no analysis data; smart analysis unavailable".to_string()],
+            )
         } else {
             (0.0, 0.0, vec!["no analysis data".to_string()])
         };
@@ -2166,7 +2196,11 @@ fn select_best_member(
         let record = BestShotRecord {
             mode: mode.as_str().to_string(),
             profile: profile.as_str().to_string(),
-            model_version: BASIC_MODEL_VERSION.to_string(),
+            model_version: if mode == BestShotMode::Smart {
+                SMART_MODEL_VERSION.to_string()
+            } else {
+                BASIC_MODEL_VERSION.to_string()
+            },
             selected_source: plans[best].0.clone(),
             target,
             ranked,
@@ -4939,6 +4973,107 @@ mod tests_burst_enhanced {
                 kept: legacy_kept.into()
             }
         );
+    }
+
+    #[test]
+    fn smart_best_shot_runs_bundled_models_and_falls_back_without_faces() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        fs::create_dir_all(source.join("a")).unwrap();
+
+        // Real PNGs: smooth dark and light gradients with different bytes.
+        // Neither frame contains a face, so smart analysis reports a
+        // technical fallback for both.
+        let dark = image::RgbImage::from_fn(160, 120, |x, y| {
+            let v = ((x * 255) / 159 + (y * 255) / 119) / 4; // 0..=127
+            image::Rgb([v as u8, v as u8, v as u8])
+        });
+        dark.save(source.join("a/dark.png")).unwrap();
+        let light = image::RgbImage::from_fn(160, 120, |x, y| {
+            let v = 128 + ((x * 255) / 159 + (y * 255) / 119) / 4; // 128..=255
+            image::Rgb([v as u8, v as u8, v as u8])
+        });
+        light.save(source.join("a/light.png")).unwrap();
+        assert_ne!(
+            fs::read(source.join("a/dark.png")).unwrap(),
+            fs::read(source.join("a/light.png")).unwrap()
+        );
+
+        // Identical visual features (same dHash and quality score) for both
+        // frames: they burst-group together.
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "dark.png" {
+                    "2012:09:09 07:36:10"
+                } else {
+                    "2012:09:09 07:36:11"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|_| Some(feat(0, 1.0)));
+
+        let dest = dir.path().join("Events");
+        let mut opts = options(&source, &dest, false);
+        opts.best_shot_mode = BestShotMode::Smart;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+
+        // Exactly one frame transfers and the other is a burst member of it.
+        // The winner depends on the exposure metrics, so derive the
+        // expectations from the emitted items instead of hard-coding it.
+        assert_eq!(sink.items.len(), 2);
+        let transferred = sink
+            .items
+            .iter()
+            .find(|r| matches!(r.status, ItemStatus::Transferred { .. }))
+            .expect("exactly one frame must transfer");
+        let ItemStatus::Transferred { target, .. } = &transferred.status else {
+            panic!("unexpected transferred status: {:?}", transferred.status)
+        };
+        let burst = sink
+            .items
+            .iter()
+            .find(|r| matches!(r.status, ItemStatus::Burst { .. }))
+            .expect("the other frame must be a burst member");
+        let ItemStatus::Burst { kept } = &burst.status else {
+            panic!("unexpected burst status: {:?}", burst.status)
+        };
+        assert_eq!(kept, target);
+        assert!(dest.join(target).is_file());
+
+        assert_eq!(sink.best_shots.len(), 1);
+        let record = &sink.best_shots[0];
+        assert_eq!(record.mode, "smart");
+        assert_eq!(record.model_version, crate::smartshot::SMART_MODEL_VERSION);
+        assert_eq!(record.selected_source, transferred.source);
+        assert_eq!(record.target.as_path(), Path::new(target));
+        assert_eq!(record.ranked.len(), 2);
+        // Blank/smooth images contain no faces: every ranked frame reports a
+        // technical-fallback reason.
+        for frame in &record.ranked {
+            assert!(
+                frame
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("no faces detected") || r.contains("technical fallback")),
+                "unexpected reasons for {}: {:?}",
+                frame.source.display(),
+                frame.reasons
+            );
+        }
     }
 }
 

@@ -125,16 +125,16 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 254 tests total):
+Commands: `cargo test --workspace` (all pass, 290 tests total):
 
-- `pixmov-core` unit tests: 204
-- `pixmov-cli` unit tests: 33 (CLI/output modes, JSON sink, TUI model/render/runtime)
+- `pixmov-core` unit tests: 231
+- `pixmov-cli` unit tests: 39 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
-  fixtures): 17
-  - `burst_detection.rs` 3, `cli_contract.rs` 3, `cli_interrupt.rs` 1,
-    `cli_lock_recovery.rs` 2, `default_mtime.rs` 1, `real_formats.rs` 1,
-    `real_timezone.rs` 1, `section8_failure.rs` 1, `section8_flow.rs` 1,
-    `section8_levels.rs` 3
+  fixtures + bundled smart models): 20
+  - `bestshot.rs` 3, `burst_detection.rs` 3, `cli_contract.rs` 3,
+    `cli_interrupt.rs` 1, `cli_lock_recovery.rs` 2, `default_mtime.rs` 1,
+    `real_formats.rs` 1, `real_timezone.rs` 1, `section8_failure.rs` 1,
+    `section8_flow.rs` 1, `section8_levels.rs` 3
 
 Owner follow-up (revisions `e079479`, `f2faf03`, `98f9e3e`): undated files (for
 example screenshots) are no longer skipped by default. `missing_date = "mtime"`
@@ -238,6 +238,78 @@ Implemented:
   ExifTool exposing an embedded preview/thumbnail; without one those files can
   still group by explicit burst ID or exact content duplicate.
 
+## Best-shot selection extension (2026-12-24)
+
+Owner decisions: no separate `burst scan`; **basic mode on by default**
+(`--best-shot off` restores the legacy quality heuristic); best shot
+automatically changes the kept frame and logs ranking/reasons for later review;
+existing destination anchors win on reruns (manual destination replacements
+are reconciled into the index); no `--keep-best N`; smart assets are bundled in
+the release with no model manager or runtime download; only minimal
+redistributable modules are bundled.
+
+Implemented:
+
+- **Basic engine (`bestshot.rs`):** deterministic pure-Rust analysis of decoded
+  images (max 512 px luma): Laplacian sharpness, Tenengrad gradient energy,
+  directional balance, exposure with highlight/shadow clipping, flat-region
+  noise and resolution; monotonic fallback to stored visual quality when no
+  image is available. Profiles `auto`/`portrait`/`group`; config keys
+  `best_shot`/`best_shot_profile` and flags `--best-shot`/`--best-shot-profile`
+  (off/basic/smart and auto/portrait/group), with invalid values failing exit 2.
+- **Smart engine (`smartshot.rs`):** embedded YuNet face detector (MIT,
+  `face_detection_yunet_2023mar.onnx`), embedded MediaPipe Face Mesh 468
+  landmarks (Apache-2.0, `face_mesh_Nx3x192x192.onnx`) and statically linked
+  ONNX Runtime (MIT, telemetry disabled) via `ort` 2.0.0-rc.15. YuNet detects
+  faces (640×640 letterbox, BGR 0..255, NMS); Face Mesh runs on a rotated
+  1.5× square crop to produce EAR eye openness, MAR/mouth-width expression
+  geometry, roll/yaw orientation, visibility confidence, crop Laplacian
+  sharpness and exposure. Primary faces filter tiny background faces; `group`
+  uses 50% average + 35% worst primary face + 15% technical score, single-face
+  uses 85% face + 15% technical. No confident face or analysis error falls back
+  to basic with an explicit reason.
+- **Engine/CLI/reporting:** selection happens during burst group marking before
+  copy; lower-ranked frames stay `[burst]`/`[similar]` (never duplicates). New
+  additive `EventSink::on_best_shot` emits a `BEST-SHOT` plain line (suppressed
+  by `--quiet`), NDJSON `best_shot` event (mode/profile/model/selected/target/
+  ranked scores/confidence/reasons), log-file line at info level and TUI green
+  `BEST-SHOT` activity row.
+- **Bundled size:** release binary grew from ~6.2 MB to ~35 MB (≈29 MB
+  increase, under the 75 MB target); models + licenses live in
+  `crates/pixmov-core/models/`; `THIRD_PARTY_NOTICES.md` records sources,
+  hashes and licenses. Build-time `ort-sys` downloads the pinned ONNX Runtime
+  static library; runtime analysis makes zero network calls (telemetry off).
+- **Tests:** 9 `bestshot` unit tests, 7 `smartshot` tests (including embedded
+  model load/blank fallback, real public-domain portrait face detection, and
+  the NASA group photo multiple-face path), engine default-basic vs off and
+  smart fallback tests, CLI unit tests for flags/config/reporting, and 3
+  compiled-binary integration tests in `tests/bestshot.rs`. Public-domain/CC0
+  samples and attribution are under `probe/bestshot/samples/`.
+- **Demo evidence (real public-domain portrait, 3-frame burst with
+  sharp/blur/overexposed variants):**
+  `BEST-SHOT mode=smart profile=auto model=smart-face-v1 selected=sharp.jpg
+  target=2017/08_Aug/2017-08-22/2017-08-22 10.00.00.jpg score=81.6
+  confidence=0.46 ranking=[sharp.jpg=81.6, bright.jpg=77.0, blur.jpg=60.8]
+  reasons=[face analysis: 1 face(s); smiling; top-ranked of 3 frame(s) in
+  group]`
+  Group photo (NASA Group 21): 8 faces detected, sharp frame selected at 76.2
+  vs 61.8/56.4 with reason `group score balances average and worst primary
+  subject`.
+- **Benchmark (`bestshot-benchmark.txt`, `probe/bestshot/benchmark_bestshot.py`):**
+  10-frame single burst, 11.25 MP JPEGs (3000×3750), 5 runs each on the local
+  Mac mini (Apple Silicon macos 27.3.1): basic median **1.76 s** (p95 1.87 s,
+  peak RSS 90.8 MB); smart median **2.66 s** (p95 2.78 s, peak RSS 187.7 MB)
+  with 1 face detected and correct sharp frame selection. Targets: <3 s median,
+  <6 s p95, <500 MB extra memory — met on this hardware.
+- **Known limitations:** no persisted inference cache across runs (the <100 ms
+  cached-analysis target is not yet implemented); no cross-frame subject
+  identity tracking yet (per-image primary-face aggregation); smart mode was
+  benchmarked/validated on macOS arm64 only; expression/eye thresholds are
+  starting heuristics not calibrated on a labelled real-world expression
+  corpus. License/redistribution evidence is recorded in
+  `THIRD_PARTY_NOTICES.md`; public-domain sample photographs are attribution-
+  tracked in `probe/bestshot/samples/SOURCES.md`.
+
 ## Unit-only coverage breakdown
 
 Command: `cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lib
@@ -246,37 +318,42 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 
 | File | Lines covered / total | Line % | Region % | Function % |
 | --- | ---: | ---: | ---: | ---: |
-| pixmov-cli/src/json.rs | 323 / 337 | 95.85% | 91.63% | 90.00% |
-| pixmov-cli/src/main.rs | 1215 / 1280 | 94.92% | 92.88% | 87.76% |
-| pixmov-cli/src/tui/model.rs | 599 / 634 | 94.48% | 94.69% | 95.74% |
+| pixmov-cli/src/json.rs | 418 / 432 | 96.76% | 93.37% | 92.31% |
+| pixmov-cli/src/main.rs | 1426 / 1489 | 95.77% | 93.96% | 89.29% |
+| pixmov-cli/src/tui/model.rs | 684 / 721 | 94.87% | 95.02% | 96.00% |
 | pixmov-cli/src/tui/render.rs | 963 / 1021 | 94.32% | 93.86% | 100.00% |
-| pixmov-cli/src/tui/run.rs | 203 / 369 | 55.01% | 58.59% | 40.54% |
-| pixmov-core/src/burst.rs | 259 / 268 | 96.64% | 97.74% | 100.00% |
-| pixmov-core/src/config.rs | 751 / 752 | 99.87% | 99.89% | 100.00% |
+| pixmov-cli/src/tui/run.rs | 264 / 430 | 61.40% | 64.67% | 45.00% |
+| pixmov-core/src/bestshot.rs | 343 / 351 | 97.72% | 98.60% | 100.00% |
+| pixmov-core/src/burst.rs | 340 / 350 | 97.14% | 98.06% | 100.00% |
+| pixmov-core/src/config.rs | 853 / 854 | 99.88% | 99.91% | 100.00% |
 | pixmov-core/src/duplicate.rs | 574 / 619 | 92.73% | 90.39% | 83.87% |
-| pixmov-core/src/engine.rs | 2892 / 3441 | 84.05% | 87.94% | 90.31% |
+| pixmov-core/src/engine.rs | 3147 / 3727 | 84.44% | 88.37% | 90.83% |
 | pixmov-core/src/index.rs | 2050 / 2092 | 97.99% | 91.31% | 97.12% |
 | pixmov-core/src/lib.rs | 7 / 7 | 100.00% | 100.00% | 100.00% |
-| pixmov-core/src/metadata.rs | 854 / 888 | 96.17% | 96.15% | 93.67% |
-| pixmov-core/src/report.rs | 514 / 514 | 100.00% | 100.00% | 100.00% |
+| pixmov-core/src/metadata.rs | 934 / 974 | 95.89% | 95.87% | 91.95% |
+| pixmov-core/src/report.rs | 630 / 630 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/scan.rs | 248 / 253 | 98.02% | 97.44% | 91.30% |
+| pixmov-core/src/smartshot.rs | 525 / 615 | 85.37% | 90.36% | 64.29% |
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
-| **Core crate total** | **8940 / 9657** | **92.58%** | **92.40%** | **94.52%** |
-| **CLI crate total** | **3303 / 3641** | **90.72%** | **89.87%** | **84.76%** |
-| **Workspace total** | **12243 / 13298** | **92.07%** | **91.72%** | **92.20%** |
+| **Core crate total** | **10442 / 11295** | **92.45%** | **92.71%** | **92.19%** |
+| **CLI crate total** | **3755 / 4093** | **91.74%** | **90.97%** | **86.03%** |
+| **Workspace total** | **14197 / 15388** | **92.26%** | **92.27%** | **90.86%** |
 
-Presentation extension coverage note: `tui/run.rs` is 55.01% because the real
+Presentation extension coverage note: `tui/run.rs` is 61.40% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (90.72%) and the workspace gate (92.07%).
+per-crate line threshold (91.74%) and the workspace gate (92.26%).
+`smartshot.rs` is 85.37% lines; remaining uncovered lines are defensive ONNX
+load/error branches and geometry fallback paths, while real portrait/group
+inference paths are covered by the public-domain sample tests.
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
-lowest at 84.05%; its remaining uncovered lines are defensive error/race arcs
+lowest at 84.44%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
-variants, planning failure fallbacks). Other core modules are 92–100%
-line-covered; workspace aggregate exceeds the 90% gate by 2.07 points. Full
+variants, planning failure fallbacks). Other core modules are 85–100%
+line-covered; workspace aggregate exceeds the 90% gate by 2.26 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)

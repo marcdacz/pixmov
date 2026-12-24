@@ -16,3 +16,4 @@ walkdir = { workspace = true }
 tempfile = { workspace = true }
 fs2 = { workspace = true }
 image = { workspace = true }
+ort = { workspace = true }
