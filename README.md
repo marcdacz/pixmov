@@ -454,9 +454,12 @@ file remains complete; dropped UI events are reported in the footer. The
 engine runs on a worker thread with a bounded event channel, terminal redraws
 are throttled (~10 fps), and the terminal is restored on completion,
 cancellation, errors and panics. After the dashboard exits, a coloured visual
-completion box is printed to normal terminal scrollback with status headline,
-100% progress bar, complete counters, throughput, index summary and full
-diagnostics.
+completion box is printed to normal terminal scrollback with a status headline,
+a compact results grid (scanned/transferred/planned, duplicates/bursts/similars,
+unsupported/missing/special, failed/run errors), copied/planned bytes, elapsed
+time, throughput and a pointer to the full index diagnostics printed below.
+The full layout keeps statistics compact and gives the reclaimed rows to the
+live activity log.
 
 | Key | Action |
 | --- | --- |

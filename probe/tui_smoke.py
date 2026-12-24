@@ -122,13 +122,13 @@ def main():
                      f"brand={'pixmov' in text and '█' in text} progress={'Overall' in text and 'progress' in text} "
                      f"stats={'Statistics' in text} activity={'Live' in text and 'activity' in text}")
         lines.append("contains completion summary: "
-                     f"Status={'Status: completed' in text} diagnostics={'Index diagnostics' in text}")
+                     f"completed={'Pixmov completed successfully' in text} diagnostics={'Index diagnostics' in text}")
         lines.append("ANSI escape sequences present in live draw: " + str("\x1b[" in raw.decode("utf-8", "replace")))
         lines.append("--- scrollback tail (ANSI stripped) ---")
         lines.append(text[-2500:])
         lines.append("")
         assert code == 0, f"TUI dry-run exit {code}"
-        assert "Status: completed" in text
+        assert "Pixmov completed successfully" in text
         assert "Overall" in text and "progress" in text
         assert "Live" in text and "activity" in text
 
@@ -147,13 +147,13 @@ def main():
         lines.append("dashboard rendered: "
                      f"brand={'pixmov' in text_real and '█' in text_real} activity={'Live' in text_real and 'activity' in text_real}")
         lines.append("completion summary in scrollback: "
-                     f"Status={'Status: completed' in text_real} "
-                     f"Transferred={'Transferred: 3' in text_real}")
+                     f"completed={'Pixmov completed successfully' in text_real} "
+                     f"Transferred={'Transferred 3' in text_real}")
         lines.append("--- scrollback tail (ANSI stripped) ---")
         lines.append(text_real[-1200:])
         lines.append("")
         assert code_real == 0, f"TUI real import exit {code_real}"
-        assert "Status: completed" in text_real and "Transferred: 3" in text_real
+        assert "Pixmov completed successfully" in text_real and "Transferred 3" in text_real
 
         # 2. Cancel with q during a longer real import.
         card2 = work / "card2"
@@ -170,12 +170,12 @@ def main():
         text2 = strip_ansi(raw2.decode("utf-8", "replace"))
         lines.append("=== TUI q cancellation during real import (251 photos) ===")
         lines.append(f"exit code: {code2}")
-        lines.append("contains interrupted summary: " + str("Status: interrupted" in text2))
+        lines.append("contains interrupted summary: " + str("Pixmov interrupted" in text2))
         lines.append("contains terminal-restored summary tail:")
         lines.append(text2[-1500:])
         lines.append("")
         assert code2 == 130, f"TUI cancel exit {code2} (expected 130)"
-        assert "Status: interrupted" in text2
+        assert "Pixmov interrupted" in text2
     finally:
         shutil.rmtree(work, ignore_errors=True)
         EVID.parent.mkdir(parents=True, exist_ok=True)

@@ -147,10 +147,10 @@ fn draw_full(frame: &mut Frame, app: &mut TuiApp) {
         .constraints([
             Constraint::Length(4), // header
             Constraint::Length(4), // progress
-            Constraint::Length(8), // statistics
-            Constraint::Length(9), // throughput
+            Constraint::Length(5), // statistics
+            Constraint::Length(6), // throughput
             Constraint::Min(5),    // activity
-            Constraint::Length(2), // footer
+            Constraint::Length(1), // footer
         ])
         .split(frame.area());
     draw_header(frame, chunks[0], app);
@@ -352,6 +352,8 @@ fn stat_rows(app: &TuiApp) -> [[(&'static str, String, Color); 3]; 3] {
 }
 
 /// Statistics grid: three columns of `label value` lines, one row per group.
+/// The rows stack without blank separators, so the grid fits a three-line
+/// inner area (five lines including the block borders).
 fn draw_stats(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let block = Block::default().borders(Borders::ALL).title(" Statistics ");
     let inner = block.inner(area);
@@ -362,14 +364,13 @@ fn draw_stats(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .constraints([Constraint::Ratio(1, 3); 3])
         .split(inner);
     for (index, column) in columns.iter().enumerate() {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        for row in &grid {
-            let (label, value, color) = &row[index];
-            if !lines.is_empty() {
-                lines.push(Line::from(""));
-            }
-            lines.push(stat_line(label, value.clone(), *color));
-        }
+        let lines: Vec<Line<'static>> = grid
+            .iter()
+            .map(|row| {
+                let (label, value, color) = &row[index];
+                stat_line(label, value.clone(), *color)
+            })
+            .collect();
         frame.render_widget(Paragraph::new(lines), *column);
     }
 }
@@ -731,8 +732,8 @@ fn key_line(key: &str, description: &str) -> Line<'static> {
 
 /// Total visible width of the completion box, including the side borders.
 const COMPLETION_WIDTH: usize = 74;
-/// Number of block characters in the full progress bar.
-const COMPLETION_BAR_BLOCKS: usize = 60;
+/// Uniform visible width of one results-grid cell in the completion box.
+const COMPLETION_CELL_WIDTH: usize = 22;
 /// SGR code for the dim cyan box borders.
 const DIM_CYAN: &str = "2;36";
 
@@ -856,6 +857,16 @@ fn status_code(status: RunStatus) -> &'static str {
     }
 }
 
+/// One results-grid cell in the completion box: a dim label, a space, then a
+/// bold colored value, padded to [`COMPLETION_CELL_WIDTH`] visible characters
+/// so the grid columns line up.
+fn completion_cell(label: &str, value: u64, value_code: &str) -> String {
+    let value = value.to_string();
+    let text = format!("{} {}", paint("2", label), paint(value_code, &value));
+    let pad = COMPLETION_CELL_WIDTH.saturating_sub(visible_len(label) + 1 + value.len());
+    format!("{text}{}", " ".repeat(pad))
+}
+
 /// Format the final completion summary for `summary` as an ANSI-styled box
 /// for the terminal scrollback, with no trailing newline.
 pub fn format_completion(summary: &RunSummary) -> String {
@@ -879,47 +890,88 @@ pub fn format_completion(summary: &RunSummary) -> String {
     }
     rows.extend(completion_rows(&headline, inner));
 
-    // Full progress bar, colored by the run status.
-    let bar = format!("{} 100%", "█".repeat(COMPLETION_BAR_BLOCKS));
+    // Results grid: three padded cells per row, dim labels with bold colored
+    // values. Failure counters turn red only when something actually failed.
+    rows.extend(completion_rows("", inner));
+    let counters = &summary.counters;
+    let error_code = |n: u64| if n > 0 { "1;31" } else { "2" };
     rows.extend(completion_rows(
-        &paint(status_code(summary.status), &bar),
+        &format!(
+            "{}{}{}",
+            completion_cell("Scanned", counters.scanned, "1;36"),
+            completion_cell("Transferred", counters.transferred, "1;32"),
+            completion_cell("Would transfer", counters.would_transfer, "1;32"),
+        ),
+        inner,
+    ));
+    rows.extend(completion_rows(
+        &format!(
+            "{}{}{}",
+            completion_cell("Duplicates", counters.duplicates, "1;33"),
+            completion_cell("Bursts", counters.bursts, "1;35"),
+            completion_cell("Similars", counters.similars, "1;36"),
+        ),
+        inner,
+    ));
+    rows.extend(completion_rows(
+        &format!(
+            "{}{}{}",
+            completion_cell("Unsupported", counters.unsupported, "1;37"),
+            completion_cell("Missing date", counters.missing_date, "1;37"),
+            completion_cell("Special", counters.special, "1;37"),
+        ),
+        inner,
+    ));
+    rows.extend(completion_rows(
+        &format!(
+            "{}{}",
+            completion_cell("Failed", counters.failed, error_code(counters.failed)),
+            completion_cell(
+                "Run errors",
+                counters.run_errors,
+                error_code(counters.run_errors)
+            ),
+        ),
         inner,
     ));
 
-    // Blank line, then the plain summary block one box row per line.
+    // Bytes moved and total elapsed time, then overall run throughput.
     rows.extend(completion_rows("", inner));
-    for line in summary.format_summary().lines() {
-        rows.extend(completion_rows(line, inner));
-    }
-
-    // Overall throughput across the whole run.
-    let total = summary.timings.total.as_secs_f64().max(1e-6);
-    let files_per_sec = summary.counters.scanned as f64 / total;
     let bytes = if summary.dry_run {
-        summary.counters.bytes_planned
+        counters.bytes_planned
     } else {
-        summary.counters.bytes_transferred
+        counters.bytes_transferred
     };
+    let byte_word = if summary.dry_run { "planned" } else { "copied" };
+    rows.extend(completion_rows(
+        &format!(
+            "{} {} · {} {}",
+            paint("2", "Bytes:"),
+            paint("36", &format!("{} {byte_word}", format_bytes(bytes))),
+            paint("2", "Elapsed:"),
+            paint(
+                "32",
+                &format!("{:.1}s", summary.timings.total.as_secs_f64())
+            ),
+        ),
+        inner,
+    ));
+    let total = summary.timings.total.as_secs_f64().max(1e-6);
+    let files_per_sec = counters.scanned as f64 / total;
     let mb_per_sec = bytes as f64 / total / (1024.0 * 1024.0);
     rows.extend(completion_rows(
         &format!(
-            "Throughput: {} files/s · {} MB/s",
+            "{} {} files/s · {} MB/s",
+            paint("2", "Throughput:"),
             paint("36", &format!("{files_per_sec:.1}")),
             paint("36", &format!("{mb_per_sec:.2}")),
         ),
         inner,
     ));
 
-    // Destination index diagnostics.
-    let d = &summary.diagnostics;
+    // The full index diagnostics are printed separately below the box.
     rows.extend(completion_rows(
-        &format!(
-            "Index: {} inspected · {} reused · {} digests computed · {} verified bytes",
-            d.destination_paths_inspected,
-            d.cached_digests_reused,
-            d.destination_digests_computed,
-            d.copy_verify_bytes_read,
-        ),
+        &paint("2", "Index diagnostics printed below"),
         inner,
     ));
 
@@ -1209,6 +1261,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn activity_gets_reclaimed_full_layout_space() {
+        let mut app = new_app(false);
+        for i in 0..20 {
+            app.apply_event(item(
+                &format!("f{i:02}.jpg"),
+                ItemStatus::Transferred {
+                    target: PathBuf::from(format!("t{i:02}.jpg")),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+                10,
+            ));
+        }
+        let text = render_text(&mut app, 100, 35);
+        let copies = text.lines().filter(|line| line.contains("COPY")).count();
+        assert!(
+            copies >= 10,
+            "expected at least 10 COPY lines in the reclaimed activity area, got {copies}:\n{text}"
+        );
+    }
+
     // -- completion summary box ---------------------------------------------
 
     /// Remove simple ANSI `ESC[...m` sequences for content and width checks.
@@ -1276,8 +1349,6 @@ mod tests {
     fn completion_box_completed() {
         let text = format_completion(&completion_summary(RunStatus::Completed, false));
         let plain = strip_ansi(&text);
-        // The index line wraps at the inner width, so only its leading
-        // segments are asserted contiguously here.
         assert_contains(
             &plain,
             &[
@@ -1287,19 +1358,25 @@ mod tests {
                 "╰",
                 "╯",
                 "✔  Pixmov completed successfully",
-                "100%",
-                "Status: completed",
-                "Scanned: 7  Transferred: 3",
-                "Duplicates: 2",
-                "Bytes transferred: 17000",
-                "Elapsed:",
+                "Scanned 7",
+                "Transferred 3",
+                "Would transfer 0",
+                "Duplicates 2",
+                "Failed 0",
+                // 17000 bytes format as 16.6 KB with binary units.
+                "Bytes:",
+                "16.6 KB",
+                "Elapsed: 2.0s",
                 "Throughput:",
-                "Index:",
-                "12 inspected",
-                "5 reused",
-                "3 digests computed",
+                "Index diagnostics printed below",
             ],
         );
+        assert!(
+            !plain.contains("Status: completed"),
+            "no duplicated status line:\n{plain}"
+        );
+        assert!(!plain.contains("100%"), "no progress percentage:\n{plain}");
+        assert!(!plain.contains("██"), "no progress bar:\n{plain}");
         assert!(!text.ends_with('\n'), "no trailing newline");
         assert_uniform_box_width(&text);
     }
@@ -1309,14 +1386,11 @@ mod tests {
         let partial = format_completion(&completion_summary(RunStatus::PartialError, false));
         assert_contains(
             &strip_ansi(&partial),
-            &["⚠  Pixmov completed with errors", "Status: partial-error"],
+            &["⚠  Pixmov completed with errors", "Failed", "Run errors"],
         );
         assert_uniform_box_width(&partial);
         let interrupted = format_completion(&completion_summary(RunStatus::Interrupted, false));
-        assert_contains(
-            &strip_ansi(&interrupted),
-            &["■  Pixmov interrupted", "Status: interrupted"],
-        );
+        assert_contains(&strip_ansi(&interrupted), &["■  Pixmov interrupted"]);
         assert_uniform_box_width(&interrupted);
     }
 
@@ -1324,7 +1398,7 @@ mod tests {
     fn completion_box_dry_run_forecast() {
         let text = format_completion(&completion_summary(RunStatus::Completed, true));
         let plain = strip_ansi(&text);
-        assert_contains(&plain, &["· dry run forecast", "Status: completed"]);
+        assert_contains(&plain, &["· dry run forecast", "Would transfer", "planned"]);
         assert_uniform_box_width(&text);
     }
 
