@@ -6,7 +6,7 @@ contains dashboard sections: brand=True progress=True stats=True activity=True
 contains completion summary: Status=True diagnostics=True
 ANSI escape sequences present in live draw: True
 --- scrollback tail (ANSI stripped) ---
-█████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        FinishingPhase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB10.7 KB16.8 files/s elapsed 0s ETA estimating09:28:17 PLAN        a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]09:28:17DUPLICATE   b/IMG_0001-copy.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg09:28:17PLAN        b/IMG_0002.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]09:28:17PLAN        b/clip.MOV  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-keys]09:28:17DUPLICATE   b/old.mp4  -> misc/archived.mp409:28:17UNSUPPORTED notes.txt  [unsupported]09:28:17MISSING-DATEunknown.png  [missing-date] COMPLETED ╭────────────────────────────────────────────────────────────────────────╮
+█████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        FinishingPhase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB10.7 KB16.8 files/s elapsed 0s ETA estimating12:17:35 PLAN        a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]12:17:35DUPLICATE   b/IMG_0001-copy.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg12:17:35PLAN        b/IMG_0002.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]12:17:35PLAN        b/clip.MOV  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-keys]12:17:35DUPLICATE   b/old.mp4  -> misc/archived.mp412:17:35UNSUPPORTED notes.txt  [unsupported]12:17:35MISSING-DATEunknown.png  [missing-date] COMPLETED ╭────────────────────────────────────────────────────────────────────────╮
 │ ✔  Pixmov completed successfully · dry run forecast                    │
 │ ████████████████████████████████████████████████████████████ 100%      │
 │                                                                        │
@@ -17,8 +17,8 @@ ANSI escape sequences present in live draw: True
 │ Similar: 0                                                             │
 │ Failed: 0  Run errors: 0                                               │
 │ Bytes transferred: 0  Bytes planned: 17000                             │
-│ Elapsed: 0.409s                                                        │
-│ Throughput: 17.1 files/s · 0.04 MB/s                                   │
+│ Elapsed: 0.416s                                                        │
+│ Throughput: 16.8 files/s · 0.04 MB/s                                   │
 │ Index: 1 inspected · 0 reused · 1 digests computed · 0 verified bytes  │
 ╰────────────────────────────────────────────────────────────────────────╯
 Index diagnostics
@@ -31,7 +31,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.000s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.408s
+Elapsed (metadata extraction): 0.415s
 Elapsed (transfer): 0.000s
 
 
@@ -45,8 +45,8 @@ te: 1  Special: 0             │
 │ Similar: 0                                                             │
 │ Failed: 0  Run errors: 0                                               │
 │ Bytes transferred: 17000  Bytes planned: 0                             │
-│ Elapsed: 0.455s                                                        │
-│ Throughput: 15.4 files/s · 0.04 MB/s                                   │
+│ Elapsed: 0.451s                                                        │
+│ Throughput: 15.5 files/s · 0.04 MB/s                                   │
 │ Index: 1 inspected · 0 reused · 1 digests computed · 17000 verified    │
 │ bytes                                                                  │
 ╰────────────────────────────────────────────────────────────────────────╯
@@ -60,8 +60,8 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
 Elapsed (index refresh): 0.001s
 Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 0.410s
-Elapsed (transfer): 0.042s
+Elapsed (metadata extraction): 0.415s
+Elapsed (transfer): 0.031s
 
 
 === TUI q cancellation during real import (251 photos) ===
@@ -78,7 +78,7 @@ contains terminal-restored summary tail:
 │ Similar: 0                                                             │
 │ Failed: 0  Run errors: 0                                               │
 │ Bytes transferred: 0  Bytes planned: 0                                 │
-│ Elapsed: 1.082s                                                        │
+│ Elapsed: 1.096s                                                        │
 │ Throughput: 0.0 files/s · 0.00 MB/s                                    │
 │ Index: 0 inspected · 0 reused · 0 digests computed · 0 verified bytes  │
 ╰────────────────────────────────────────────────────────────────────────╯
@@ -92,7 +92,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.001s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 1.081s
+Elapsed (metadata extraction): 1.095s
 Elapsed (transfer): 0.000s
 
 

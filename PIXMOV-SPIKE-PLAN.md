@@ -519,6 +519,17 @@ relation columns; verbose item output by default with `-q/--quiet`. Evidence:
 `tests/burst_detection.rs`. Thresholds are configurable; calibration on a large
 labelled real-world burst corpus remains a documented limitation.
 
+Owner follow-up (burst idempotency, schema v3): repeated imports of the same
+source copied fewer-but-still-nonzero frames because existing destination burst
+representatives were excluded as duplicates before grouping, letting the
+remaining burst frames form a new group and copy. SQLite schema v3 persists
+burst anchor metadata (`capture_time`, `camera_make`, `camera_model`,
+`camera_serial`) alongside the visual/relation columns; legacy rows are
+backfilled from destination files on the next run, and `group_photo_plans`
+matches new photos against existing destination anchors (explicit-ID and
+inferred burst/similar) before new clustering. Regression tests verify run 2
+and run 3 are idempotent (0 transfers, unchanged destination).
+
 Owner-approved presentation extension at revision `d2cf88d`: add `--output
 tui|plain|json` (TUI default on interactive terminals, plain fallback when
 stdout is not a TTY or with `--quiet`; JSON emits NDJSON events plus summary).

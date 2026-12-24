@@ -267,9 +267,16 @@ existing destination files are never deleted. If the kept frame fails, later
 frames can still be processed. Disable grouping per run with `--keep-bursts`
 or persistently with `skip_bursts = false` in `pixmov.conf`; tune inference
 with `--burst-window`/`--burst-threshold` or the matching config keys.
-Perceptual hashes, quality metrics, explicit burst IDs and relation markers
-(`burst`/`similar`) are persisted on kept destination files in the schema-v2
-index (`user_version = 2`; v1 indexes are migrated automatically).
+Perceptual hashes, quality metrics, explicit burst IDs, relation markers
+(`burst`/`similar`) and burst anchor metadata (capture time and camera
+Make/Model/Serial) are persisted on kept destination files in the schema-v3
+index (`user_version = 3`; v1/v2 indexes are migrated automatically, and
+legacy `burst`/`similar` rows missing anchor metadata are backfilled from the
+destination file on the next run). Existing destination burst/similar
+representatives act as anchors during planning, so later frames of a group
+already represented in the destination stay classified as burst/similar on
+every rerun instead of being regrouped and copied — repeated identical imports
+are idempotent.
 
 ## Duplicate detection, collisions and the SQLite cache
 
@@ -278,7 +285,7 @@ regardless of its name, folder or metadata-derived target. Identity ignores
 source device paths and is not filename-based.
 
 - The index lives at `<DESTINATION>/.pixmov/index.sqlite3` (SQLite rollback
-  journal mode, `user_version = 1`) with one `media_files` table keyed by native
+  journal mode, `user_version = 3`) with one `media_files` table keyed by native
   relative-path bytes and a composite `media_files_size_hash` index on
   `(size_bytes, blake3)`. The reserved `.pixmov` directory is excluded from
   media discovery.

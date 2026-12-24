@@ -4,18 +4,18 @@ workload: dry-run (--missing-date skip --keep-bursts), same release binary, real
 timing: Python wall clock + /usr/bin/time -l user/sys CPU and peak RSS
 
 === plain (exit 0) ===
-wall_seconds: 2.167
-user_seconds: 1.950
+wall_seconds: 2.187
+user_seconds: 1.960
 sys_seconds: 0.170
-cpu_seconds: 2.120
-peak_rss_mb: 26.95
-entries_per_sec: 115.4
+cpu_seconds: 2.130
+peak_rss_mb: 26.69
+entries_per_sec: 114.3
 
 === tui (exit 0) ===
-wall_seconds: 2.171
+wall_seconds: 2.173
 user_seconds: 1.950
 sys_seconds: 0.170
 cpu_seconds: 2.120
-peak_rss_mb: 26.66
-entries_per_sec: 115.1
+peak_rss_mb: 27.00
+entries_per_sec: 115.0
 

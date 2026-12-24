@@ -121,9 +121,9 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 246 tests total):
+Commands: `cargo test --workspace` (all pass, 250 tests total):
 
-- `pixmov-core` unit tests: 197
+- `pixmov-core` unit tests: 201
 - `pixmov-cli` unit tests: 32 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures): 17
@@ -186,9 +186,22 @@ Implemented:
   `[burst]`; content duplicates take precedence via execution-time recheck.
 - **Persistence:** SQLite `user_version = 2` adds `perceptual_hash`,
   `perceptual_algo`, `quality_score`, `quality_sharpness`, `quality_exposure`,
-  `quality_pixels`, `burst_id`, `relation`, `related_path`; v1 databases migrate
-  atomically on open; changed signatures/digest rewrites clear feature columns;
-  dry-run snapshots preserve v2 features read-only.
+  `quality_pixels`, `burst_id`, `relation`, `related_path`; `user_version = 3`
+  (follow-up) adds `capture_time`, `camera_make`, `camera_model`,
+  `camera_serial`; v1/v2 databases migrate atomically on open; changed
+  signatures/digest rewrites clear feature/anchor columns; dry-run snapshots
+  preserve features read-only.
+- **Rerun idempotency (schema v3 follow-up):** discovered on the owner's real
+  collection — a second/third identical import copied a few hundred / fewer
+  frames because already-copied burst representatives were excluded as
+  duplicates before grouping, so remaining burst frames regrouped and became
+  "kept". Fix: `Index::burst_anchors()` loads destination rows with a relation,
+  legacy rows missing capture time/camera metadata are backfilled from the
+  destination file, and `group_photo_plans` resolves new photos against
+  existing destination anchors (explicit-ID key or inferred camera/time/dHash
+  match) before new clustering. Added regression tests for inferred burst
+  reruns (runs 2–3) and explicit-ID legacy backfill + similar mtime reruns;
+  destination and counters are stable and 0 files transfer on reruns.
 - **Reporting/CLI/config:** `[burst]`/`[similar]` skip lines, `Bursts:` and
   `Similar:` summary counters, skip-level report filtering; `skip_bursts`
   (boolean, default true), `burst_window_seconds` (default 2), `burst_threshold`
@@ -229,17 +242,17 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/burst.rs | 259 / 268 | 96.64% | 97.74% | 100.00% |
 | pixmov-core/src/config.rs | 751 / 752 | 99.87% | 99.89% | 100.00% |
 | pixmov-core/src/duplicate.rs | 574 / 619 | 92.73% | 90.39% | 83.87% |
-| pixmov-core/src/engine.rs | 2330 / 2850 | 81.75% | 86.21% | 87.90% |
-| pixmov-core/src/index.rs | 1671 / 1709 | 97.78% | 91.71% | 96.69% |
+| pixmov-core/src/engine.rs | 2679 / 3226 | 83.04% | 87.06% | 89.39% |
+| pixmov-core/src/index.rs | 1930 / 1970 | 97.97% | 91.46% | 96.92% |
 | pixmov-core/src/lib.rs | 7 / 7 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/metadata.rs | 854 / 888 | 96.17% | 96.15% | 93.67% |
 | pixmov-core/src/report.rs | 514 / 514 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/scan.rs | 248 / 253 | 98.02% | 97.44% | 91.30% |
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
-| **Core crate total** | **7999 / 8683** | **92.12%** | **92.29%** | **94.01%** |
+| **Core crate total** | **8607 / 9320** | **92.35%** | **92.26%** | **94.30%** |
 | **CLI crate total** | **3270 / 3609** | **90.61%** | **89.76%** | **84.69%** |
-| **Workspace total** | **11269 / 12292** | **91.68%** | **91.57%** | **91.66%** |
+| **Workspace total** | **11877 / 12929** | **91.86%** | **91.58%** | **91.96%** |
 
 Presentation extension coverage note: `tui/run.rs` is 55.01% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
@@ -247,11 +260,11 @@ PTY smoke script rather than unit tests; the CLI crate still clears the 90%
 per-crate line threshold (90.61%) and the workspace gate (91.68%).
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
-lowest at 81.83%; its remaining uncovered lines are defensive error/race arcs
+lowest at 83.04%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other core modules are 92–100%
-line-covered; workspace aggregate exceeds the 90% gate by 1.55 points. Full
+line-covered; workspace aggregate exceeds the 90% gate by 1.86 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)

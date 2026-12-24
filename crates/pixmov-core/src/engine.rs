@@ -14,7 +14,7 @@ use crate::config::{LogLevel, MissingDatePolicy};
 use crate::duplicate::{check_duplicate, DuplicateError, DuplicateOutcome};
 use crate::duplicate::{compare_files, hash_file, virtual_signature};
 use crate::index::{
-    acquire_lock, open_for_dry_run, DestinationLock, Index, IndexError, StoredFeatures,
+    acquire_lock, open_for_dry_run, BurstAnchor, DestinationLock, Index, IndexError, StoredFeatures,
 };
 use crate::metadata::CaptureDate;
 use crate::metadata::{
@@ -726,6 +726,139 @@ fn camera_identity_key(
         normalized_identity(raw.camera_model.as_deref()),
         normalized_identity(raw.camera_serial.as_deref()),
     )
+}
+
+/// Format a capture timestamp for storage in the index `capture_time`
+/// column: ISO-like text with fractional-second precision.
+fn format_burst_timestamp(dt: chrono::NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S.%f").to_string()
+}
+
+/// Parse a timestamp written by [`format_burst_timestamp`].
+fn parse_burst_timestamp(s: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S.%f").ok()
+}
+
+/// One destination file anchoring a burst or similar-frame relation,
+/// resolved from the destination index with anchor metadata backfilled
+/// from the destination file where needed.
+#[derive(Debug, Clone)]
+struct DestinationAnchor {
+    relative_path: PathBuf,
+    explicit_burst_id: Option<String>,
+    relation: RelationKind,
+    camera: (Option<String>, Option<String>, Option<String>),
+    timestamp: chrono::NaiveDateTime,
+    hash: Option<u64>,
+}
+
+/// Load destination burst anchors from the index. Rows missing a capture
+/// time — or burst rows missing a perceptual hash — are backfilled by
+/// reading the destination file, and the enriched features are persisted
+/// back to the index. Rows without a recognized relation, an unreadable or
+/// invalid file, or a missing date are skipped. Index errors abort with
+/// `Err(())` after emitting a run error.
+fn load_destination_anchors(
+    state: &mut EngineState<'_>,
+    provider: &dyn MetadataProvider,
+) -> Result<Vec<DestinationAnchor>, ()> {
+    let rows: Vec<BurstAnchor> = match state.index.burst_anchors() {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = state.emit_run_error(e.code(), e.to_string());
+            return Err(());
+        }
+    };
+    let mut anchors = Vec::new();
+    for row in rows {
+        let relation = match row.relation.as_deref() {
+            Some("burst") => RelationKind::Burst,
+            Some("similar") => RelationKind::Similar,
+            _ => continue,
+        };
+        let mut capture_time = row.capture_time.clone();
+        let mut camera = (
+            row.camera_make.clone(),
+            row.camera_model.clone(),
+            row.camera_serial.clone(),
+        );
+        let mut hash = row.perceptual_hash;
+        let quality = row.quality_score.unwrap_or(0.0);
+        // Backfill missing anchor metadata from the destination file.
+        if capture_time.is_none() || (relation == RelationKind::Burst && hash.is_none()) {
+            let dest_abs = state.prepared.destination_root.join(&row.relative_path);
+            let start = Instant::now();
+            let raw = match provider.read_raw(&dest_abs) {
+                Ok(r) => r,
+                Err(_) => {
+                    state.timings.metadata_extraction += start.elapsed();
+                    continue;
+                }
+            };
+            if validate_media_format(&dest_abs, &raw).is_err() {
+                state.timings.metadata_extraction += start.elapsed();
+                continue;
+            }
+            let date = select_capture_date(
+                MediaKind::Photo,
+                &raw,
+                crate::config::MissingDatePolicy::Skip,
+                None,
+            );
+            let features = if hash.is_none() {
+                provider.visual_features(&dest_abs, &raw).unwrap_or(None)
+            } else {
+                None
+            };
+            state.timings.metadata_extraction += start.elapsed();
+            let Some(date) = date else { continue };
+            let ts = crate::burst::effective_timestamp(&date, &raw);
+            capture_time = Some(format_burst_timestamp(ts));
+            camera = camera_identity_key(&raw);
+            let mut sf = match state.index.features_for_path(&row.relative_path) {
+                Ok(Some(f)) => f,
+                Ok(None) => StoredFeatures::default(),
+                Err(e) => {
+                    let _ = state.emit_run_error(e.code(), e.to_string());
+                    return Err(());
+                }
+            };
+            sf.capture_time = capture_time.clone();
+            sf.camera_make = camera.0.clone();
+            sf.camera_model = camera.1.clone();
+            sf.camera_serial = camera.2.clone();
+            sf.relation = row.relation.clone();
+            sf.burst_id = row.explicit_burst_id.clone();
+            if let Some(vf) = features {
+                hash = Some(vf.hash);
+                sf.perceptual_hash = Some(vf.hash);
+                sf.perceptual_algo = Some(crate::burst::PERCEPTUAL_ALGO.to_string());
+                sf.quality_score = Some(vf.quality.score);
+                sf.quality_sharpness = Some(vf.quality.sharpness);
+                sf.quality_exposure = Some(vf.quality.exposure);
+                sf.quality_pixels = Some(vf.quality.resolution);
+            } else {
+                sf.perceptual_hash = hash;
+                sf.quality_score = Some(quality);
+            }
+            if let Err(e) = state.index.update_features(&row.relative_path, &sf) {
+                let _ = state.emit_run_error(e.code(), e.to_string());
+                return Err(());
+            }
+        }
+        let Some(timestamp) = capture_time.as_deref().and_then(parse_burst_timestamp) else {
+            continue;
+        };
+        anchors.push(DestinationAnchor {
+            relative_path: row.relative_path,
+            explicit_burst_id: row.explicit_burst_id,
+            relation,
+            camera,
+            timestamp,
+            hash,
+        });
+    }
+    Ok(anchors)
 }
 
 /// Composite quality score of a pending photo's visual features; 0.0 when
@@ -1644,28 +1777,39 @@ fn plan_photo_entries(
     Ok(plans)
 }
 
-/// Phase two of the two-phase photo plan: group the pending photos into
-/// burst groups and mark every group's members.
+/// Phase two of the two-phase photo plan: resolve pending photos against
+/// existing destination anchors, then group the remainder into burst groups
+/// and mark every group's members.
 ///
-/// Photos carrying an explicit burst id group by (burst id, camera identity)
-/// into [`RelationKind::Burst`] groups of two or more; every pending photo
-/// with an explicit burst id is excluded from inferred grouping, even when
-/// its explicit group is a singleton. The remaining photos are grouped by
-/// camera identity in two passes: reliable-capture photos into
-/// [`RelationKind::Burst`] groups, then mtime-timestamped photos into
-/// [`RelationKind::Similar`] groups. Within a camera bucket, frames are
+/// Destination anchors take precedence over new grouping; `anchors` is
+/// ordered by relative path. A pending photo with an explicit burst id whose
+/// (burst id, camera identity) matches an explicit anchor is marked
+/// [`PhotoRole::Burst`] against that anchor's target. A pending photo
+/// matching a non-explicit anchor (same relation, camera, within the burst
+/// window, and hash within the burst threshold) is marked
+/// [`PhotoRole::Burst`] or [`PhotoRole::Similar`] against the anchor's
+/// target. Handled photos never join new grouping.
+///
+/// The remaining photos with an explicit burst id group by (burst id, camera
+/// identity) into [`RelationKind::Burst`] groups of two or more; every
+/// pending photo with an explicit burst id is excluded from inferred
+/// grouping, even when its explicit group is a singleton. The remaining
+/// photos are grouped by camera identity in two passes: reliable-capture
+/// photos into [`RelationKind::Burst`] groups, then mtime-timestamped photos
+/// into [`RelationKind::Similar`] groups. Within a camera bucket, frames are
 /// ordered by timestamp and a frame joins the first cluster whose anchor is
 /// within the burst window and whose anchor hash is within the burst
 /// threshold; anchors never change, so membership is anti-transitive.
 ///
-/// In each group, the member with the highest quality score (ties broken by
-/// the earliest plan index) keeps the frame with its relation recorded;
+/// In each new group, the member with the highest quality score (ties broken
+/// by the earliest plan index) keeps the frame with its relation recorded;
 /// every other member is marked [`PhotoRole::Skipped`] pointing at the kept
 /// index.
 fn group_photo_plans(
     state: &mut EngineState<'_>,
     provider: &dyn MetadataProvider,
     plans: &mut [(PathBuf, PhotoPlan)],
+    anchors: &[DestinationAnchor],
 ) {
     use std::collections::{HashMap, HashSet};
 
@@ -1677,20 +1821,53 @@ fn group_photo_plans(
         .filter(|i| matches!(plans[*i].1, PhotoPlan::Pending { .. }))
         .collect();
 
+    // Indices resolved against an existing destination anchor; they never
+    // join new grouping.
+    let mut handled: HashSet<usize> = HashSet::new();
+
+    // Explicit anchors: the first anchor in slice order (relative-path
+    // order) wins for each (burst id, camera identity) pair.
+    let mut explicit_anchors: HashMap<(String, CameraKey), PathBuf> = HashMap::new();
+    for anchor in anchors {
+        if let Some(id) = anchor
+            .explicit_burst_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            explicit_anchors
+                .entry((id.to_string(), anchor.camera.clone()))
+                .or_insert_with(|| anchor.relative_path.clone());
+        }
+    }
+
     // Explicit groups: pending photos sharing an explicit burst id and
     // camera identity. Every explicitly grouped photo is recorded as an
     // explicit member (excluding it from inferred grouping), even when its
-    // group is a singleton.
+    // group is a singleton. Photos matching an existing explicit anchor are
+    // resolved against the anchor's target instead of joining new grouping.
     let mut explicit_groups: HashMap<(String, CameraKey), Vec<usize>> = HashMap::new();
     let mut explicit_member: HashSet<usize> = HashSet::new();
     for &idx in &pending {
-        if let PhotoPlan::Pending { photo, .. } = &plans[idx].1 {
-            if let Some(id) = photo.explicit_burst_id.as_ref() {
-                explicit_member.insert(idx);
-                explicit_groups
-                    .entry((id.clone(), photo.camera.clone()))
-                    .or_default()
-                    .push(idx);
+        let (id, camera) = match &plans[idx].1 {
+            PhotoPlan::Pending { photo, .. } => match photo.explicit_burst_id.as_ref() {
+                Some(id) => (id.clone(), photo.camera.clone()),
+                None => continue,
+            },
+            _ => continue,
+        };
+        explicit_member.insert(idx);
+        let key = (id, camera);
+        match explicit_anchors.get(&key) {
+            Some(path) => {
+                handled.insert(idx);
+                if let PhotoPlan::Pending { role, .. } = &mut plans[idx].1 {
+                    *role = PhotoRole::Burst {
+                        kept_target: path.clone(),
+                    };
+                }
+            }
+            None => {
+                explicit_groups.entry(key).or_default().push(idx);
             }
         }
     }
@@ -1704,20 +1881,65 @@ fn group_photo_plans(
     // Inferred grouping, twice: reliable-capture photos form Burst groups,
     // then mtime-timestamped photos form Similar groups.
     let window = state.prepared.burst_window_seconds;
+    let threshold = state.prepared.burst_threshold;
     for (reliable, relation) in [(true, RelationKind::Burst), (false, RelationKind::Similar)] {
         let mut camera_buckets: HashMap<CameraKey, Vec<usize>> = HashMap::new();
         for &idx in &pending {
-            if explicit_member.contains(&idx) {
+            if explicit_member.contains(&idx) || handled.contains(&idx) {
                 continue;
             }
-            if let PhotoPlan::Pending { photo, .. } = &plans[idx].1 {
-                if photo.reliable_capture == reliable {
-                    camera_buckets
-                        .entry(photo.camera.clone())
-                        .or_default()
-                        .push(idx);
+            let (camera, timestamp) = match &plans[idx].1 {
+                PhotoPlan::Pending { photo, .. } if photo.reliable_capture == reliable => {
+                    (photo.camera.clone(), photo.timestamp)
                 }
+                _ => continue,
+            };
+            // Existing destination anchors take precedence over new
+            // clustering: when the photo's time and camera match a
+            // non-explicit anchor in this relation, its hash decides
+            // whether it resolves against the anchor's target.
+            let anchor_prefiltered = anchors.iter().any(|a| {
+                a.relation == relation
+                    && a.explicit_burst_id.is_none()
+                    && a.camera == camera
+                    && within_window(a.timestamp, timestamp, window)
+            });
+            let matched = if anchor_prefiltered {
+                ensure_photo_features(state, provider, plans, idx);
+                let photo_hash = match &plans[idx].1 {
+                    PhotoPlan::Pending { photo, .. } => photo.features.as_ref().map(|f| f.hash),
+                    _ => None,
+                };
+                photo_hash.and_then(|h| {
+                    anchors.iter().find(|a| {
+                        a.relation == relation
+                            && a.explicit_burst_id.is_none()
+                            && a.camera == camera
+                            && within_window(a.timestamp, timestamp, window)
+                            && a.hash.is_some_and(|ah| {
+                                crate::burst::hamming_distance(ah, h) <= threshold
+                            })
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(anchor) = matched {
+                let role = match relation {
+                    RelationKind::Burst => PhotoRole::Burst {
+                        kept_target: anchor.relative_path.clone(),
+                    },
+                    RelationKind::Similar => PhotoRole::Similar {
+                        kept_target: anchor.relative_path.clone(),
+                    },
+                };
+                if let PhotoPlan::Pending { role: r, .. } = &mut plans[idx].1 {
+                    *r = role;
+                }
+                handled.insert(idx);
+                continue;
             }
+            camera_buckets.entry(camera).or_default().push(idx);
         }
         for bucket in camera_buckets.values() {
             if bucket.len() < 2 {
@@ -2050,6 +2272,10 @@ fn execute_photo_plan(
                         RelationKind::Burst => "burst".to_string(),
                         RelationKind::Similar => "similar".to_string(),
                     });
+                    stored.capture_time = Some(format_burst_timestamp(photo.timestamp));
+                    stored.camera_make = photo.camera.0.clone();
+                    stored.camera_model = photo.camera.1.clone();
+                    stored.camera_serial = photo.camera.2.clone();
                     if let Err(e) = state.index.update_features(&target, &stored) {
                         let _ = state.emit_run_error("INDEX_UPDATE_FAILED", e.to_string());
                         return false;
@@ -2186,10 +2412,22 @@ pub fn execute(
                 if state.emit_phase(RunPhase::Planning) {
                     match plan_photo_entries(&mut state, provider, &source_inventory) {
                         Ok(mut plans) => {
-                            group_photo_plans(&mut state, provider, &mut plans);
-                            finalize_photo_plans(&mut state, &mut plans);
-                            for (rel, plan) in plans {
-                                photo_plans.insert(rel, plan);
+                            // Load the existing destination anchors; an
+                            // index failure aborts planning like a plan
+                            // failure does.
+                            let anchors = match load_destination_anchors(&mut state, provider) {
+                                Ok(a) => a,
+                                Err(()) => {
+                                    planning_ok = false;
+                                    Vec::new()
+                                }
+                            };
+                            if planning_ok {
+                                group_photo_plans(&mut state, provider, &mut plans, &anchors);
+                                finalize_photo_plans(&mut state, &mut plans);
+                                for (rel, plan) in plans {
+                                    photo_plans.insert(rel, plan);
+                                }
                             }
                         }
                         Err(()) => {
@@ -3950,6 +4188,257 @@ mod tests_burst_enhanced {
                 provenance: prov
             }
         );
+    }
+
+    #[test]
+    fn inferred_burst_reruns_are_idempotent() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/p1.jpg", b"1");
+        write_file(&source, "a/p2.jpg", b"2");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let mut raw = raw_for(p, Some("2012:09:09 07:36:11"));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|p: &Path| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                Some(feat(0, if name == "p1.jpg" { 1.0 } else { 5.0 }))
+            });
+        let prepared = prepared(&options(&source, &dest, false), &provider);
+        let cancel = AtomicBool::new(false);
+        let kept = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        // Run 1: fresh destination; p2 (score 5.0) keeps the inferred burst.
+        let mut sink = CollectSink::new();
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!(
+            (
+                c.scanned,
+                c.transferred,
+                c.bursts,
+                c.duplicates,
+                c.bytes_transferred
+            ),
+            (2, 1, 1, 0, 1)
+        );
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Transferred {
+                target: kept.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        let mut media = Vec::new();
+        media_files(&dest, &mut media);
+        assert_eq!(media, vec![dest.join(kept)]);
+        // Runs 2-3: p1 resolves against the existing anchor, p2 is a duplicate.
+        for _ in 0..2 {
+            let mut sink2 = CollectSink::new();
+            let res2 = execute(&prepared, &provider, &mut sink2, &cancel);
+            assert_eq!(
+                (res2.exit_code(), res2.summary.status),
+                (0, RunStatus::Completed)
+            );
+            let c2 = &res2.summary.counters;
+            assert_eq!(
+                (c2.scanned, c2.transferred, c2.would_transfer, c2.bursts),
+                (2, 0, 0, 1)
+            );
+            assert_eq!(
+                (
+                    c2.duplicates,
+                    c2.bytes_transferred,
+                    c2.failed,
+                    c2.run_errors
+                ),
+                (1, 0, 0, 0)
+            );
+            assert_eq!(
+                sink2.items[0].status,
+                ItemStatus::Burst { kept: kept.into() }
+            );
+            assert_eq!(
+                sink2.items[1].status,
+                ItemStatus::Duplicate {
+                    existing: kept.into()
+                }
+            );
+            let mut media2 = Vec::new();
+            media_files(&dest, &mut media2);
+            assert_eq!(media2, vec![dest.join(kept)]);
+        }
+    }
+
+    #[test]
+    fn explicit_anchor_backfill_and_similar_rerun_idempotent() {
+        // Part A: explicit burst ids; legacy anchor rows missing metadata.
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/p1.jpg", b"1");
+        write_file(&source, "b/p2.jpg", b"2");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "p1.jpg" {
+                    "2012:09:09 07:36:11"
+                } else {
+                    "2012:09:09 08:00:00"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                raw.camera_serial = Some("SERIAL1".into());
+                raw.burst_id_google = Some("ID-1".into());
+                Ok(raw)
+            }))
+            .with_visual(|p: &Path| {
+                let sharp = p.file_name().and_then(|n| n.to_str()) == Some("p2.jpg");
+                Some(feat(
+                    if sharp { 2 } else { 1 },
+                    if sharp { 5.0 } else { 1.0 },
+                ))
+            });
+        let prep = prepared(&options(&source, &dest, false), &provider);
+        let cancel = AtomicBool::new(false);
+        let kept = "2012/09_Sep/2012-09-09/2012-09-09 08.00.00.jpg";
+        // Run 1: p2 (score 5.0) keeps the explicit burst group.
+        let mut sink = CollectSink::new();
+        let res = execute(&prep, &provider, &mut sink, &cancel);
+        let c = &res.summary.counters;
+        assert_eq!(
+            (res.exit_code(), c.scanned, c.transferred, c.bursts),
+            (0, 2, 1, 1)
+        );
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert!(
+            matches!(&sink.items[1].status, ItemStatus::Transferred { target, .. } if target == kept)
+        );
+        // Simulate legacy v2 anchor rows missing capture/camera metadata.
+        let conn = rusqlite::Connection::open(crate::index::index_path(&dest)).unwrap();
+        conn.execute_batch(
+            "UPDATE media_files SET capture_time = NULL, camera_make = NULL, \
+                            camera_model = NULL, camera_serial = NULL;",
+        )
+        .unwrap();
+        drop(conn);
+        // Run 2: the anchor is backfilled from the destination file.
+        let mut sink2 = CollectSink::new();
+        let res2 = execute(&prep, &provider, &mut sink2, &cancel);
+        let c2 = &res2.summary.counters;
+        assert_eq!(
+            (res2.exit_code(), c2.transferred, c2.duplicates, c2.bursts),
+            (0, 0, 1, 1)
+        );
+        assert_eq!(
+            sink2.items[0].status,
+            ItemStatus::Burst { kept: kept.into() }
+        );
+        assert_eq!(
+            sink2.items[1].status,
+            ItemStatus::Duplicate {
+                existing: kept.into()
+            }
+        );
+        let mut media = Vec::new();
+        media_files(&dest, &mut media);
+        assert_eq!(media, vec![dest.join(kept)]);
+        let index = Index::open_persistent(&dest, false).unwrap();
+        let stored = index.features_for_path(Path::new(kept)).unwrap().unwrap();
+        assert!(stored
+            .capture_time
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(stored.camera_make.as_deref(), Some("Cam"));
+        assert_eq!(stored.camera_model.as_deref(), Some("ModelX"));
+        assert_eq!(stored.camera_serial.as_deref(), Some("SERIAL1"));
+        // Part B: mtime-dated similar frames stay idempotent across reruns.
+        let dir2 = tempdir().unwrap();
+        let source2 = dir2.path().join("card");
+        let m1 = write_file(&source2, "a/m1.jpg", b"1");
+        let m2 = write_file(&source2, "a/m2.jpg", b"2");
+        let dest2 = dir2.path().join("Events");
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_347_176_171);
+        for p in [&m1, &m2] {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+        }
+        let provider2 = TestProvider::with_date(None).with_visual(|p: &Path| {
+            match p.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+                "m1.jpg" => Some(feat(0, 5.0)),
+                "m2.jpg" => Some(feat(1, 1.0)),
+                _ => None,
+            }
+        });
+        let mut opts2 = options(&source2, &dest2, false);
+        opts2.missing_date = crate::config::MissingDatePolicy::MtimeUtc;
+        let prepared2 = prepared(&opts2, &provider2);
+        let target2 = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        let mut sink3 = CollectSink::new();
+        let res3 = execute(&prepared2, &provider2, &mut sink3, &cancel);
+        let c3 = &res3.summary.counters;
+        assert_eq!(
+            (res3.exit_code(), c3.transferred, c3.similars, c3.bursts),
+            (0, 1, 1, 0)
+        );
+        assert_eq!(
+            sink3.items[0].status,
+            ItemStatus::Transferred {
+                target: target2.into(),
+                provenance: DateProvenance::MtimeUtc
+            }
+        );
+        assert_eq!(
+            sink3.items[1].status,
+            ItemStatus::Similar {
+                kept: target2.into()
+            }
+        );
+        // Rerun: m1 is a duplicate, m2 resolves against the existing anchor.
+        let mut sink4 = CollectSink::new();
+        let res4 = execute(&prepared2, &provider2, &mut sink4, &cancel);
+        let c4 = &res4.summary.counters;
+        assert_eq!(
+            (
+                res4.exit_code(),
+                c4.transferred,
+                c4.duplicates,
+                c4.similars,
+                c4.bursts
+            ),
+            (0, 0, 1, 1, 0)
+        );
+        assert_eq!(
+            sink4.items[0].status,
+            ItemStatus::Duplicate {
+                existing: target2.into()
+            }
+        );
+        assert_eq!(
+            sink4.items[1].status,
+            ItemStatus::Similar {
+                kept: target2.into()
+            }
+        );
+        let mut media2 = Vec::new();
+        media_files(&dest2, &mut media2);
+        assert_eq!(media2, vec![dest2.join(target2)]);
     }
 }
 
