@@ -393,7 +393,10 @@ red). Each activity row shows **both source and destination** (or skip
 reason/kept path); `D` additionally reveals entry sizes. The activity title
 explicitly shows `Filter: <filter>` and `Follow: ON` or
 `Follow: PAUSED (Space to resume)` — pausing only freezes auto-scroll, not
-processing.
+processing. The `Skipped` filter is an umbrella view of every skip category
+(duplicates, bursts, similars, unsupported, missing date, special) and matches
+the `Skipped` statistics; when a filter matches no entries while activity
+exists, the log shows `No activity matches this filter`.
 
 Activity history is bounded in memory (2,000 entries) while the optional log
 file remains complete; dropped UI events are reported in the footer. The

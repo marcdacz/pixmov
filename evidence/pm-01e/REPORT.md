@@ -17,6 +17,10 @@ header (no extra vertical space), activity rows always show source and
 destination/skip info (details adds sizes), explicit `Filter:`/`Follow:` labels
 with `PAUSED (Space to resume)`, and an ANSI visual completion box (status
 headline, 100% bar, summary counters, throughput and index line) in scrollback.
+Follow-up filter fix: the `SKIPPED` activity filter now matches all skip
+categories (duplicates, bursts, similars, unsupported, missing date, special),
+matching the `Skipped` stats including bytes, and an empty filtered view shows
+`No activity matches this filter` instead of `No activity yet`.
 Plan revision: PM-01 revision 1, finalized 2026-12-22. Validation date:
 2026-12-23 (local time; UTC logs 2026-12-22T23:xxZ).
 
@@ -121,10 +125,10 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 253 tests total):
+Commands: `cargo test --workspace` (all pass, 254 tests total):
 
 - `pixmov-core` unit tests: 204
-- `pixmov-cli` unit tests: 32 (CLI/output modes, JSON sink, TUI model/render/runtime)
+- `pixmov-cli` unit tests: 33 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures): 17
   - `burst_detection.rs` 3, `cli_contract.rs` 3, `cli_interrupt.rs` 1,
@@ -244,8 +248,8 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | --- | ---: | ---: | ---: | ---: |
 | pixmov-cli/src/json.rs | 323 / 337 | 95.85% | 91.63% | 90.00% |
 | pixmov-cli/src/main.rs | 1215 / 1280 | 94.92% | 92.88% | 87.76% |
-| pixmov-cli/src/tui/model.rs | 594 / 630 | 94.29% | 94.49% | 95.74% |
-| pixmov-cli/src/tui/render.rs | 935 / 993 | 94.16% | 93.71% | 100.00% |
+| pixmov-cli/src/tui/model.rs | 599 / 634 | 94.48% | 94.69% | 95.74% |
+| pixmov-cli/src/tui/render.rs | 963 / 1021 | 94.32% | 93.86% | 100.00% |
 | pixmov-cli/src/tui/run.rs | 203 / 369 | 55.01% | 58.59% | 40.54% |
 | pixmov-core/src/burst.rs | 259 / 268 | 96.64% | 97.74% | 100.00% |
 | pixmov-core/src/config.rs | 751 / 752 | 99.87% | 99.89% | 100.00% |
@@ -259,20 +263,20 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
 | **Core crate total** | **8940 / 9657** | **92.58%** | **92.40%** | **94.52%** |
-| **CLI crate total** | **3270 / 3609** | **90.61%** | **89.76%** | **84.69%** |
-| **Workspace total** | **12210 / 13266** | **92.04%** | **91.70%** | **92.19%** |
+| **CLI crate total** | **3303 / 3641** | **90.72%** | **89.87%** | **84.76%** |
+| **Workspace total** | **12243 / 13298** | **92.07%** | **91.72%** | **92.20%** |
 
 Presentation extension coverage note: `tui/run.rs` is 55.01% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (90.61%) and the workspace gate (91.68%).
+per-crate line threshold (90.72%) and the workspace gate (92.07%).
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
 lowest at 84.05%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other core modules are 92–100%
-line-covered; workspace aggregate exceeds the 90% gate by 2.04 points. Full
+line-covered; workspace aggregate exceeds the 90% gate by 2.07 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)

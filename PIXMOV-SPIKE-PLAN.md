@@ -536,6 +536,9 @@ anchor but not to the kept frame (which is chosen by quality). Schema v4 adds
 `anchor_hash` on kept rows so rerun matching uses the original cluster
 anchor's dHash, generalizing to arbitrary cluster sizes (3, 10, more).
 Regression tests cover the 3-frame chain and a 10-frame cluster across reruns.
+TUI filter follow-up: `SKIPPED` now shows all skip categories (duplicates,
+bursts, similars, generic skips) and the empty filtered state reads
+`No activity matches this filter`.
 
 Owner-approved presentation extension at revision `d2cf88d`: add `--output
 tui|plain|json` (TUI default on interactive terminals, plain fallback when

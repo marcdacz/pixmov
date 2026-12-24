@@ -32,7 +32,7 @@ pub enum ActivityCategory {
     Burst,
     /// A file was skipped as a similar duplicate.
     Similar,
-    /// A file was skipped (unsupported, missing date, special).
+    /// Generic skips (unsupported, missing date, special).
     Skipped,
     /// A file failed or a run-level error occurred.
     Error,
@@ -51,7 +51,7 @@ pub enum ActivityFilter {
     Bursts,
     /// Show only similar skips.
     Similars,
-    /// Show only generic skips.
+    /// Show all skipped entries (duplicate, burst, similar, generic).
     Skipped,
     /// Show only errors.
     Errors,
@@ -93,7 +93,13 @@ impl ActivityFilter {
             ActivityFilter::Duplicates => category == ActivityCategory::Duplicate,
             ActivityFilter::Bursts => category == ActivityCategory::Burst,
             ActivityFilter::Similars => category == ActivityCategory::Similar,
-            ActivityFilter::Skipped => category == ActivityCategory::Skipped,
+            ActivityFilter::Skipped => matches!(
+                category,
+                ActivityCategory::Duplicate
+                    | ActivityCategory::Burst
+                    | ActivityCategory::Similar
+                    | ActivityCategory::Skipped
+            ),
             ActivityFilter::Errors => category == ActivityCategory::Error,
         }
     }
@@ -445,6 +451,7 @@ impl TuiApp {
                     ActivityCategory::Duplicate
                         | ActivityCategory::Burst
                         | ActivityCategory::Similar
+                        | ActivityCategory::Skipped
                 ) {
                     self.skipped_bytes += record.size_bytes;
                 }
@@ -846,9 +853,9 @@ mod tests {
                 },
                 30,
             ),
-            item("f.jpg", ItemStatus::Unsupported, 0),
-            item("g.jpg", ItemStatus::MissingDate, 0),
-            item("h.jpg", ItemStatus::Special, 0),
+            item("f.jpg", ItemStatus::Unsupported, 5),
+            item("g.jpg", ItemStatus::MissingDate, 7),
+            item("h.jpg", ItemStatus::Special, 11),
             item(
                 "i.jpg",
                 ItemStatus::Failed {
@@ -876,7 +883,7 @@ mod tests {
         assert!(c.arithmetic_valid());
         assert_eq!(
             (app.skipped_bytes, app.total_errors(), app.total_skipped()),
-            (120, 2, 6)
+            (143, 2, 6)
         );
         assert_eq!((app.activity.len(), app.visible_activity().len()), (10, 10));
         let first = app.activity.front().unwrap();
@@ -893,6 +900,10 @@ mod tests {
         );
         for _ in 0..4 {
             app.toggle_filter();
+            if app.filter == ActivityFilter::Skipped {
+                // dup, burst, similar, unsupported, missing-date, special.
+                assert_eq!(app.visible_activity().len(), 6);
+            }
         }
         assert_eq!(
             (app.filter, app.visible_activity().len()),

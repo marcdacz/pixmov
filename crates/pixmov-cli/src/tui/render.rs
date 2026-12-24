@@ -450,8 +450,13 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
 fn activity_lines(app: &TuiApp, rows: usize, start: usize) -> Vec<Line<'static>> {
     let visible = app.visible_activity();
     if visible.is_empty() {
+        let placeholder = if app.activity.is_empty() {
+            "No activity yet"
+        } else {
+            "No activity matches this filter"
+        };
         return vec![Line::from(Span::styled(
-            "No activity yet",
+            placeholder,
             Style::default().fg(Color::DarkGray),
         ))];
     }
@@ -1168,6 +1173,40 @@ mod tests {
         app.toggle_help();
         let _ = render_text(&mut app, 20, 6);
         let _ = render_text(&mut app, 1, 1);
+    }
+
+    #[test]
+    fn empty_activity_placeholders() {
+        // An empty run logs "No activity yet".
+        let mut app = new_app(false);
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(&text, &["No activity yet"]);
+        // A copied entry hidden by the SKIPPED filter logs the filter placeholder.
+        app.apply_event(item(
+            "a.jpg",
+            ItemStatus::Transferred {
+                target: PathBuf::from("kept.jpg"),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            10,
+        ));
+        for _ in 0..5 {
+            app.toggle_filter();
+        }
+        assert_eq!(
+            app.filter,
+            crate::tui::model::ActivityFilter::Skipped,
+            "five toggles from ALL land on SKIPPED"
+        );
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(
+            &text,
+            &["Filter: SKIPPED", "No activity matches this filter"],
+        );
+        assert!(
+            !text.contains("No activity yet"),
+            "placeholder should reflect the active filter:\n{text}"
+        );
     }
 
     // -- completion summary box ---------------------------------------------
