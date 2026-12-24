@@ -342,13 +342,13 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
 | **Core crate total** | **10442 / 11295** | **92.45%** | **92.71%** | **92.19%** |
-| **CLI crate total** | **3828 / 4159** | **92.03%** | **91.33%** | **86.32%** |
+| **CLI crate total** | **3828 / 4159** | **92.04%** | **91.33%** | **86.32%** |
 | **Workspace total** | **14270 / 15454** | **92.34%** | **92.35%** | **90.90%** |
 
 Presentation extension coverage note: `tui/run.rs` is 61.40% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (92.03%) and the workspace gate (92.34%).
+per-crate line threshold (92.04%) and the workspace gate (92.34%).
 `smartshot.rs` is 85.37% lines; remaining uncovered lines are defensive ONNX
 load/error branches and geometry fallback paths, while real portrait/group
 inference paths are covered by the public-domain sample tests.

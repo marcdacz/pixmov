@@ -18,5 +18,15 @@ pixmov /tmp/card /tmp/Events --best-shot smart --dry-run --output plain
 pixmov /tmp/card /tmp/Events --best-shot basic --dry-run --output json
 ```
 
+For a self-contained run with persistent logs under the destination, use:
+
+```sh
+probe/bestshot/run_eval.sh SOURCE DESTINATION
+# TUI on a terminal (or JSON when stdout is not a TTY), dry-run by default.
+# Add --real for an actual import; logs go to DESTINATION/pixmov-logs.
+```
+
 See `evidence/pm-01e/REPORT.md` for the recorded demo output and benchmark
-results.
+results. `probe/idempotency_smoke.py` verifies two consecutive imports are
+stable, and `probe/update_evidence.py --check` verifies REPORT evidence tables
+against the recorded gate/coverage logs.

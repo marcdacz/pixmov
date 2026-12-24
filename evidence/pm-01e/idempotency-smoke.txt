@@ -1,0 +1,13 @@
+Pixmov two-run idempotency smoke
+
+run1: scanned=6 transferred=4 bursts=2 similars=0 files=4
+run2: scanned=6 transferred=0 duplicates=4 bursts=2 similars=0 files=4
+run2 index: inspected=4 reused=4 computed=0
+PASS: run1 transferred > 0
+PASS: run1 bursts > 0
+PASS: run2 transferred == 0
+PASS: run2 duplicates > 0
+PASS: run2 bursts == run1 bursts
+PASS: destination media unchanged
+PASS: run2 reused existing digests
+

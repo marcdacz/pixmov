@@ -611,6 +611,21 @@ by `python3 probe/benchmark_tui.py` (plain vs TUI in a real PTY, wall/CPU/RSS),
 and `python3 probe/tui_smoke.py` validates TUI rendering, terminal restoration
 and `q` cancellation under a PTY.
 
+Additional repeatable checks:
+
+```sh
+# Verify REPORT test totals/coverage tables match gates/coverage output
+python3 probe/update_evidence.py --check
+
+# Run two consecutive real imports and assert the second transfers nothing
+python3 probe/idempotency_smoke.py
+
+# Self-contained best-shot evaluation with logs (dry-run default; TUI if TTY,
+# otherwise JSON) and logs under DESTINATION/pixmov-logs
+probe/bestshot/run_eval.sh /path/to/source /path/to/destination
+# Real import variant: probe/bestshot/run_eval.sh --real SOURCE DESTINATION
+```
+
 Unit tests cover the TUI event reducer/model (counters, progress/ETA,
 throughput buckets, filters, scrolling, keys, cancellation, bounded activity),
 the JSON/NDJSON sink, and ratatui rendering via `TestBackend` including small
