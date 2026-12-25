@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::config::LogLevel;
+use crate::config::{LogLevel, OperationMode};
 use crate::metadata::DateProvenance;
 
 /// The outcome for one source file in a transfer run.
@@ -24,8 +24,24 @@ pub enum ItemStatus {
         target: PathBuf,
         provenance: DateProvenance,
     },
+    /// The file was moved to `target`.
+    Moved {
+        target: PathBuf,
+        provenance: DateProvenance,
+    },
+    /// The file would be moved to `target` (planned, not yet executed).
+    WouldMove {
+        target: PathBuf,
+        provenance: DateProvenance,
+    },
     /// An identical file already exists at `existing`.
     Duplicate { existing: PathBuf },
+    /// The duplicate source was removed; the identical file remains at
+    /// `existing`.
+    DuplicateRemoved { existing: PathBuf },
+    /// The duplicate source would be removed; the identical file remains at
+    /// `existing` (planned, not yet executed).
+    WouldRemoveDuplicate { existing: PathBuf },
     /// The file was skipped by the burst filter in favor of `kept`.
     Burst { kept: PathBuf },
     /// The file was skipped as a similar duplicate in favor of `kept`.
@@ -59,10 +75,13 @@ impl ItemRecord {
     /// [`LogLevel::allows_error`].
     pub fn allowed_by(&self, level: LogLevel) -> bool {
         match self.status {
-            ItemStatus::Transferred { .. } | ItemStatus::WouldTransfer { .. } => {
-                level.allows_transfer()
-            }
+            ItemStatus::Transferred { .. }
+            | ItemStatus::WouldTransfer { .. }
+            | ItemStatus::Moved { .. }
+            | ItemStatus::WouldMove { .. } => level.allows_transfer(),
             ItemStatus::Duplicate { .. }
+            | ItemStatus::DuplicateRemoved { .. }
+            | ItemStatus::WouldRemoveDuplicate { .. }
             | ItemStatus::Burst { .. }
             | ItemStatus::Similar { .. }
             | ItemStatus::Unsupported
@@ -91,8 +110,30 @@ impl ItemRecord {
                 escape_path(target),
                 provenance
             ),
+            ItemStatus::Moved { target, provenance } => format!(
+                "MOVE {} -> {} [{}]",
+                source,
+                escape_path(target),
+                provenance
+            ),
+            ItemStatus::WouldMove { target, provenance } => format!(
+                "PLAN MOVE {} -> {} [{}]",
+                source,
+                escape_path(target),
+                provenance
+            ),
             ItemStatus::Duplicate { existing } => {
                 format!("SKIP {} [duplicate] -> {}", source, escape_path(existing))
+            }
+            ItemStatus::DuplicateRemoved { existing } => {
+                format!("REMOVE-DUPLICATE {} -> {}", source, escape_path(existing))
+            }
+            ItemStatus::WouldRemoveDuplicate { existing } => {
+                format!(
+                    "PLAN REMOVE-DUPLICATE {} -> {}",
+                    source,
+                    escape_path(existing)
+                )
             }
             ItemStatus::Burst { kept } => {
                 format!("SKIP {} [burst] -> {}", source, escape_path(kept))
@@ -149,6 +190,8 @@ pub struct BestShotFrameRecord {
     pub confidence: f64,
     /// Human-readable reasons behind the frame's score.
     pub reasons: Vec<String>,
+    /// Compact per-face log lines from smart analysis; empty for basic/fallback.
+    pub face_details: Vec<String>,
 }
 
 /// The best-shot selection outcome for one run.
@@ -182,22 +225,26 @@ impl BestShotRecord {
     /// The one-line escaped report line for this record.
     ///
     /// Paths are escaped with [`escape_path`] and mode, profile, model
-    /// version, and reasons with [`escape_text`]. Score and confidence come
-    /// from the ranked frame whose source equals [`selected_source`][Self::selected_source];
-    /// when no such frame exists they fall back to `0.0`. Non-finite values
-    /// are formatted as `0.0` to keep the output deterministic.
+    /// version, reasons, and the selected frame's face details with
+    /// [`escape_text`]. Score and confidence come from the ranked frame whose
+    /// source equals [`selected_source`][Self::selected_source]; when no such
+    /// frame exists they fall back to `0.0`. Non-finite values are formatted
+    /// as `0.0` to keep the output deterministic. When the selected frame has
+    /// face details, a trailing ` faces=[...]` segment lists them (escaped,
+    /// joined by ` | `); the segment is omitted entirely when they are empty.
     pub fn format_line(&self) -> String {
         let selected = self
             .ranked
             .iter()
             .find(|frame| frame.source == self.selected_source);
-        let (score, confidence, reasons) = match selected {
+        let (score, confidence, reasons, face_details) = match selected {
             Some(frame) => (
                 finite_for_report(frame.score),
                 finite_for_report(frame.confidence),
                 frame.reasons.clone(),
+                frame.face_details.clone(),
             ),
-            None => (0.0, 0.0, Vec::new()),
+            None => (0.0, 0.0, Vec::new(), Vec::new()),
         };
         let ranking: Vec<String> = self
             .ranked
@@ -212,7 +259,11 @@ impl BestShotRecord {
             .collect();
         let reasons_escaped: Vec<String> =
             reasons.iter().map(|reason| escape_text(reason)).collect();
-        format!(
+        let faces_escaped: Vec<String> = face_details
+            .iter()
+            .map(|detail| escape_text(detail))
+            .collect();
+        let line = format!(
             "BEST-SHOT mode={} profile={} model={} selected={} target={} \
              score={:.1} confidence={:.2} ranking=[{}] reasons=[{}]",
             escape_text(&self.mode),
@@ -224,7 +275,12 @@ impl BestShotRecord {
             confidence,
             ranking.join(", "),
             reasons_escaped.join("; ")
-        )
+        );
+        if faces_escaped.is_empty() {
+            line
+        } else {
+            format!("{line} faces=[{}]", faces_escaped.join(" | "))
+        }
     }
 }
 
@@ -300,8 +356,18 @@ pub struct RunCounters {
     pub transferred: u64,
     /// Files planned for copy in a dry run.
     pub would_transfer: u64,
+    /// Files moved to the destination.
+    pub moved: u64,
+    /// Files planned for move in a dry run.
+    pub would_move: u64,
     /// Files skipped as duplicates.
     pub duplicates: u64,
+    /// Duplicate sources removed from the source tree (subset of
+    /// `duplicates`).
+    pub duplicates_removed: u64,
+    /// Duplicate sources planned for removal in a dry run (subset of
+    /// `duplicates`).
+    pub would_remove_duplicate: u64,
     /// Files skipped by the burst filter.
     pub bursts: u64,
     /// Files skipped as similar duplicates.
@@ -337,7 +403,23 @@ impl RunCounters {
                 self.would_transfer += 1;
                 self.bytes_planned += size_bytes;
             }
+            ItemStatus::Moved { .. } => {
+                self.moved += 1;
+                self.bytes_transferred += size_bytes;
+            }
+            ItemStatus::WouldMove { .. } => {
+                self.would_move += 1;
+                self.bytes_planned += size_bytes;
+            }
             ItemStatus::Duplicate { .. } => self.duplicates += 1,
+            ItemStatus::DuplicateRemoved { .. } => {
+                self.duplicates += 1;
+                self.duplicates_removed += 1;
+            }
+            ItemStatus::WouldRemoveDuplicate { .. } => {
+                self.duplicates += 1;
+                self.would_remove_duplicate += 1;
+            }
             ItemStatus::Burst { .. } => self.bursts += 1,
             ItemStatus::Similar { .. } => self.similars += 1,
             ItemStatus::Unsupported => self.unsupported += 1,
@@ -357,6 +439,8 @@ impl RunCounters {
         self.scanned
             == self.transferred
                 + self.would_transfer
+                + self.moved
+                + self.would_move
                 + self.duplicates
                 + self.bursts
                 + self.similars
@@ -467,6 +551,8 @@ pub struct RunSummary {
     pub status: RunStatus,
     /// Whether the run was a dry run.
     pub dry_run: bool,
+    /// The operation mode the run was configured for (`Copy` or `Move`).
+    pub operation: OperationMode,
     /// Aggregate item counters.
     pub counters: RunCounters,
     /// Destination index diagnostics.
@@ -491,26 +577,50 @@ impl RunSummary {
     }
 
     /// The multi-line summary block for this run, with no trailing newline.
+    ///
+    /// In move mode an extra `Moved` line follows the `Scanned` line; copy
+    /// mode output is unchanged. When any duplicate source was removed or is
+    /// planned for removal, a `Duplicates removed` line follows the
+    /// `Duplicates` line; otherwise the output is unchanged.
     pub fn format_summary(&self) -> String {
-        format!(
+        let head = format!(
+            "Status: {}\nScanned: {}  Transferred: {}  Would transfer: {}\n",
+            self.status.as_str(),
+            self.counters.scanned,
+            self.counters.transferred,
+            self.counters.would_transfer
+        );
+        let moved_line = match self.operation {
+            OperationMode::Copy => String::new(),
+            OperationMode::Move => format!(
+                "Moved: {}  Would move: {}\n",
+                self.counters.moved, self.counters.would_move
+            ),
+        };
+        let duplicates_line = format!(
+            "Duplicates: {}  Unsupported: {}  Missing date: {}  Special: {}\n",
+            self.counters.duplicates,
+            self.counters.unsupported,
+            self.counters.missing_date,
+            self.counters.special
+        );
+        let duplicates_removed_line =
+            if self.counters.duplicates_removed > 0 || self.counters.would_remove_duplicate > 0 {
+                format!(
+                    "Duplicates removed: {}  Would remove: {}\n",
+                    self.counters.duplicates_removed, self.counters.would_remove_duplicate
+                )
+            } else {
+                String::new()
+            };
+        let tail = format!(
             concat!(
-                "Status: {}\n",
-                "Scanned: {}  Transferred: {}  Would transfer: {}\n",
-                "Duplicates: {}  Unsupported: {}  Missing date: {}  Special: {}\n",
                 "Bursts: {}\n",
                 "Similar: {}\n",
                 "Failed: {}  Run errors: {}\n",
                 "Bytes transferred: {}  Bytes planned: {}\n",
                 "Elapsed: {:.3}s"
             ),
-            self.status.as_str(),
-            self.counters.scanned,
-            self.counters.transferred,
-            self.counters.would_transfer,
-            self.counters.duplicates,
-            self.counters.unsupported,
-            self.counters.missing_date,
-            self.counters.special,
             self.counters.bursts,
             self.counters.similars,
             self.counters.failed,
@@ -518,7 +628,8 @@ impl RunSummary {
             self.counters.bytes_transferred,
             self.counters.bytes_planned,
             self.timings.total.as_secs_f64()
-        )
+        );
+        format!("{head}{moved_line}{duplicates_line}{duplicates_removed_line}{tail}")
     }
 
     /// The multi-line diagnostics block for this run, with no trailing
@@ -628,7 +739,7 @@ mod tests_items {
 
     #[test]
     fn format_line_for_each_status() {
-        let cases: [(ItemRecord, &str); 10] = [
+        let cases: [(ItemRecord, &str); 14] = [
             (
                 item(
                     "src/IMG.JPG",
@@ -651,12 +762,50 @@ mod tests_items {
             ),
             (
                 item(
+                    "src/a\tb.JPG",
+                    ItemStatus::Moved {
+                        target: "2012/09_Sep/a\nb.jpg".into(),
+                        provenance: DateProvenance::ExifOriginal,
+                    },
+                ),
+                "MOVE src/a\\tb.JPG -> 2012/09_Sep/a\\nb.jpg [exif-original]",
+            ),
+            (
+                item(
+                    "src/clip.MOV",
+                    ItemStatus::WouldMove {
+                        target: "x\\ty.jpg".into(),
+                        provenance: DateProvenance::QuicktimeKeys,
+                    },
+                ),
+                "PLAN MOVE src/clip.MOV -> x\\\\ty.jpg [quicktime-keys]",
+            ),
+            (
+                item(
                     "b/old.mp4",
                     ItemStatus::Duplicate {
                         existing: "misc/archived.mp4".into(),
                     },
                 ),
                 "SKIP b/old.mp4 [duplicate] -> misc/archived.mp4",
+            ),
+            (
+                item(
+                    "b/old\tnew.mp4",
+                    ItemStatus::DuplicateRemoved {
+                        existing: "misc/archived\n1.mp4".into(),
+                    },
+                ),
+                "REMOVE-DUPLICATE b/old\\tnew.mp4 -> misc/archived\\n1.mp4",
+            ),
+            (
+                item(
+                    "b/old.mp4",
+                    ItemStatus::WouldRemoveDuplicate {
+                        existing: "misc/archived.mp4".into(),
+                    },
+                ),
+                "PLAN REMOVE-DUPLICATE b/old.mp4 -> misc/archived.mp4",
             ),
             (
                 item(
@@ -719,7 +868,7 @@ mod tests_items {
             LogLevel::Error,
             LogLevel::Issues,
         ];
-        let cases: [(ItemRecord, [bool; 4]); 7] = [
+        let cases: [(ItemRecord, [bool; 4]); 11] = [
             (
                 item(
                     "a",
@@ -743,7 +892,45 @@ mod tests_items {
             (
                 item(
                     "a",
+                    ItemStatus::Moved {
+                        target: "t".into(),
+                        provenance: DateProvenance::ExifOriginal,
+                    },
+                ),
+                [true, false, false, false],
+            ),
+            (
+                item(
+                    "a",
+                    ItemStatus::WouldMove {
+                        target: "t".into(),
+                        provenance: DateProvenance::QuicktimeKeys,
+                    },
+                ),
+                [true, false, false, false],
+            ),
+            (
+                item(
+                    "a",
                     ItemStatus::Duplicate {
+                        existing: "e".into(),
+                    },
+                ),
+                [true, true, false, true],
+            ),
+            (
+                item(
+                    "a",
+                    ItemStatus::DuplicateRemoved {
+                        existing: "e".into(),
+                    },
+                ),
+                [true, true, false, true],
+            ),
+            (
+                item(
+                    "a",
+                    ItemStatus::WouldRemoveDuplicate {
                         existing: "e".into(),
                     },
                 ),
@@ -805,12 +992,14 @@ mod tests_items {
                     score: 92.34,
                     confidence: 0.95,
                     reasons: vec!["good technical quality".into()],
+                    face_details: vec![],
                 },
                 BestShotFrameRecord {
                     source: "b/two.jpg".into(),
                     score: 81.2,
                     confidence: 0.8,
                     reasons: vec![],
+                    face_details: vec![],
                 },
             ],
         }
@@ -853,12 +1042,14 @@ mod tests_items {
                     score: 92.34,
                     confidence: 0.95,
                     reasons: vec!["good\nquality".into(), "sharp".into()],
+                    face_details: vec![],
                 },
                 BestShotFrameRecord {
                     source: "b/two.jpg".into(),
                     score: 81.2,
                     confidence: 0.8,
                     reasons: vec![],
+                    face_details: vec![],
                 },
             ],
         };
@@ -882,6 +1073,56 @@ mod tests_items {
             .format_line()
             .contains("score=0.0 confidence=0.00 ranking=[a/one.jpg=0.0, b/two.jpg=0.0]"));
     }
+
+    #[test]
+    fn best_shot_record_face_details_appended_for_selected_frame() {
+        let record = BestShotRecord {
+            mode: "smart".into(),
+            profile: "auto".into(),
+            model_version: "smart-face-v1".into(),
+            selected_source: "a/one.jpg".into(),
+            target: "2012/09/one.jpg".into(),
+            ranked: vec![
+                BestShotFrameRecord {
+                    source: "a/one.jpg".into(),
+                    score: 92.34,
+                    confidence: 0.95,
+                    reasons: vec!["good technical quality".into()],
+                    face_details: vec![
+                        "face 1: score=90.0\nsmiling\tok".into(),
+                        "face 2: score=80.0 looking_away=true".into(),
+                    ],
+                },
+                BestShotFrameRecord {
+                    source: "b/two.jpg".into(),
+                    score: 81.2,
+                    confidence: 0.8,
+                    reasons: vec![],
+                    face_details: vec!["face 1: nonselected detail".into()],
+                },
+            ],
+        };
+        let line = record.format_line();
+        // Selected frame details are escaped (newline/tab) and joined by " | ".
+        assert!(line.contains(
+            "reasons=[good technical quality] faces=[face 1: score=90.0\\nsmiling\\tok \
+             | face 2: score=80.0 looking_away=true]"
+        ));
+        // The non-selected frame's details never appear.
+        assert!(!line.contains("nonselected detail"));
+    }
+
+    #[test]
+    fn best_shot_record_empty_face_details_omit_faces_segment() {
+        // Basic/fallback frames carry no face details: no ` faces=` segment.
+        let line = best_shot_record("a/one.jpg").format_line();
+        assert!(!line.contains(" faces="));
+        assert!(line.ends_with("reasons=[good technical quality]"));
+        // A missing selected frame also falls back to no faces segment.
+        let line = best_shot_record("a/missing.jpg").format_line();
+        assert!(!line.contains(" faces="));
+        assert!(line.ends_with("reasons=[]"));
+    }
 }
 
 #[cfg(test)]
@@ -898,6 +1139,7 @@ mod tests_summary {
         RunSummary {
             status,
             dry_run: false,
+            operation: OperationMode::Copy,
             counters: RunCounters::default(),
             diagnostics: IndexDiagnostics::default(),
             timings: Timings::default(),
@@ -948,7 +1190,11 @@ mod tests_summary {
                 scanned: 9,
                 transferred: 1,
                 would_transfer: 1,
+                moved: 0,
+                would_move: 0,
                 duplicates: 1,
+                duplicates_removed: 0,
+                would_remove_duplicate: 0,
                 bursts: 1,
                 similars: 1,
                 unsupported: 1,
@@ -962,6 +1208,70 @@ mod tests_summary {
         );
         assert!(c.arithmetic_valid());
         c.duplicates += 1;
+        assert!(!c.arithmetic_valid());
+    }
+
+    #[test]
+    fn record_duplicate_removal_counters() {
+        let mut c = RunCounters::default();
+        c.record_item(
+            &ItemStatus::Duplicate {
+                existing: "e".into(),
+            },
+            0,
+        );
+        c.record_item(
+            &ItemStatus::DuplicateRemoved {
+                existing: "e".into(),
+            },
+            10,
+        );
+        c.record_item(
+            &ItemStatus::WouldRemoveDuplicate {
+                existing: "e".into(),
+            },
+            20,
+        );
+        assert_eq!(c.scanned, 3);
+        // Each duplicate outcome counts once toward `duplicates`; the
+        // removal subcounters refine it without adding to the total.
+        assert_eq!(c.duplicates, 3);
+        assert_eq!(c.duplicates_removed, 1);
+        assert_eq!(c.would_remove_duplicate, 1);
+        // Subcounters are not part of the arithmetic sum, so they never
+        // invalidate it on their own.
+        assert!(c.arithmetic_valid());
+        c.duplicates_removed += 1;
+        c.would_remove_duplicate += 1;
+        assert!(c.arithmetic_valid());
+        c.duplicates += 1;
+        assert!(!c.arithmetic_valid());
+    }
+
+    #[test]
+    fn record_moved_and_would_move_counters() {
+        let mut c = RunCounters::default();
+        c.record_item(
+            &ItemStatus::Moved {
+                target: "t".into(),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            1200,
+        );
+        c.record_item(
+            &ItemStatus::WouldMove {
+                target: "t".into(),
+                provenance: DateProvenance::QuicktimeKeys,
+            },
+            300,
+        );
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.moved, 1);
+        assert_eq!(c.would_move, 1);
+        assert_eq!(c.bytes_transferred, 1200);
+        assert_eq!(c.bytes_planned, 300);
+        assert!(c.arithmetic_valid());
+        c.would_move += 1;
         assert!(!c.arithmetic_valid());
     }
 
@@ -1013,6 +1323,58 @@ mod tests_summary {
              Failed: 0  Run errors: 0\nBytes transferred: 17000  Bytes planned: 0\n\
              Elapsed: 0.012s"
         );
+    }
+
+    #[test]
+    fn format_summary_move_mode_inserts_moved_line() {
+        let mut s = summary(RunStatus::Completed);
+        s.operation = OperationMode::Move;
+        s.counters = RunCounters {
+            scanned: 5,
+            moved: 3,
+            would_move: 2,
+            bytes_transferred: 900,
+            ..RunCounters::default()
+        };
+        s.timings.total = Duration::from_millis(5);
+        assert_eq!(
+            s.format_summary(),
+            "Status: completed\nScanned: 5  Transferred: 0  Would transfer: 0\n\
+             Moved: 3  Would move: 2\n\
+             Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0\n\
+             Bursts: 0\n\
+             Similar: 0\n\
+             Failed: 0  Run errors: 0\nBytes transferred: 900  Bytes planned: 0\n\
+             Elapsed: 0.005s"
+        );
+    }
+
+    #[test]
+    fn format_summary_duplicate_removal_line() {
+        let mut s = summary(RunStatus::Completed);
+        s.counters = RunCounters {
+            scanned: 4,
+            duplicates: 2,
+            duplicates_removed: 1,
+            would_remove_duplicate: 1,
+            ..RunCounters::default()
+        };
+        s.timings.total = Duration::from_millis(3);
+        assert_eq!(
+            s.format_summary(),
+            "Status: completed\nScanned: 4  Transferred: 0  Would transfer: 0\n\
+             Duplicates: 2  Unsupported: 0  Missing date: 0  Special: 0\n\
+             Duplicates removed: 1  Would remove: 1\n\
+             Bursts: 0\n\
+             Similar: 0\n\
+             Failed: 0  Run errors: 0\nBytes transferred: 0  Bytes planned: 0\n\
+             Elapsed: 0.003s"
+        );
+        // In move mode the new line still follows the Duplicates line.
+        s.operation = OperationMode::Move;
+        assert!(s
+            .format_summary()
+            .contains("Duplicates removed: 1  Would remove: 1\n"));
     }
 
     #[test]

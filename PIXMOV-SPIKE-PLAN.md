@@ -96,7 +96,8 @@ CLI version 0.1 should implement the documented options only. Source deletion, s
 The proposed media allowlist is intentionally bounded for the first spike and matched on the final extension, case-insensitively.
 
 - Photos: `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`.
-- Videos: `mov`, `mp4`, `m4v`.
+- Videos: `mov`, `mp4`, `m4v`, `avi` (AVI fallback `RIFF:DateCreated` →
+  `riff-datecreated`).
 
 The probe must cover each proposed extension. Additional camera RAW formats, MKV, AVI, GIF, WebP and other formats can be added after measured provider compatibility. XMP sidecars and other non-media files are counted as unsupported. Live Photo pairs are treated as individual photo and video files. A file selected by extension that the provider explicitly identifies as invalid is a media error.
 
@@ -586,11 +587,38 @@ the release (no model manager or runtime download). Implemented:
   log-file lines at info level, and a green TUI `BEST-SHOT` activity row with
   mode/profile/model/score/confidence/reasons; lower-ranked frames remain
   burst/similar skips.
+- **Clean-source-duplicates follow-up:** `--clean-source-duplicates` (config
+  `clean_source_duplicates = false`) removes only verified duplicate source
+  files after fresh execution-time duplicate/source revalidation; burst/similar/
+  unsupported/missing/error sources never removed; dry-run reports
+  `WouldRemoveDuplicate`; statuses `REMOVE-DUPLICATE`/`PLAN REMOVE-DUPLICATE`,
+  JSON `duplicate_removed`/`would_remove_duplicate`, counters
+  `duplicates_removed`/`would_remove_duplicate`, TUI `REMOVE-DUP`/`PLAN REM-DUP`,
+  summary line when nonzero; source delete failure emits `Duplicate` + run
+  error and exits 1. Tests include `tests/clean_duplicates.rs` and rerun after
+  copy with `--mode move --clean-source-duplicates`.
+- **Scoring follow-up (`smart-face-v2`):** real group-photo validation found a
+  sharper center face could outweigh a subject looking away (orientation weight
+  was 5%) and global exposure masked subject lighting. v2 uses per-face
+  landmark-bounded crop exposure, orientation/gaze weight 15%, sharpness 20%,
+  eye 25%, mouth 20%, visibility 10%, a `-8 × away_fraction` group-gaze penalty
+  for multi-face frames, and per-face breakdowns in plain/log (`faces=[...]`)
+  and JSON (`faces` array). Replayed on the same 3-face group, the preferred
+  frame with all subjects facing the camera now wins (75.95 vs 72.43).
 - **Evidence:** unit/engine/CLI integration tests, public-domain/CC0 probe
   samples (`probe/bestshot/`), 10-frame 11.25 MP benchmark
   (`bestshot-benchmark.txt`: basic median 1.76 s, smart median 2.66 s, smart
   peak RSS ~188 MB), and evidence in `REPORT.md`. Known limitations: no
   persistent analysis cache across runs and no cross-frame subject identity
   tracking yet; smart performance is measured on macOS arm64 only.
+
+**Owner-approved move extension (2026-12-25):** `--mode copy|move` (config
+`mode`, default copy); distinct `MOVE`/`PLAN MOVE` statuses, JSON `move`/
+`would_move`, `moved`/`would_move` counters and shared bytes; per-file delete
+only after verified publish + destination sync + source signature recheck +
+unlink + source parent sync; skipped/failed sources and directories untouched;
+delete failure/source change report `Moved` + run error and exit 1; dry-run
+never deletes; TUI header/stats/completion and README/help updated. Evidence:
+`evidence/pm-01e/REPORT.md`, `gates.txt`, `move_mode.rs` integration tests.
 
 **Plan status:** Finalized revision 1; PM-01A through PM-01E implemented and validated at source revision `d08b635` (2026-12-23), with the owner-approved burst/similar-photo extension at revision `d40f838`, presentation/TUI extensions, schema v4 idempotency follow-ups, and the best-shot extension above. Evidence index: `evidence/pm-01a/FINDINGS.md` and `evidence/pm-01e/REPORT.md` with raw logs `gates.txt`, `coverage-gate.txt`, `coverage-summary.txt`, `benchmark.txt`, `bestshot-benchmark.txt`, and `smoke-transcript.txt`. Recording is not required for this CLI feature.

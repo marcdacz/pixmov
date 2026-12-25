@@ -1,0 +1,39 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Pixmov move demo</title>
+<style>html,body{margin:0;padding:0;background:#05070d}body{padding:18px;font-family:"SF Mono","Menlo","Monaco","Courier New",monospace}
+.term{width:max-content;max-width:1500px;margin:0 auto;background:#0b0f18;border:1px solid #1d2636;border-radius:10px;box-shadow:0 12px 34px rgba(0,0,0,.55);overflow:hidden}
+.bar{height:26px;background:#121826;border-bottom:1px solid #1d2636;display:flex;align-items:center;padding:0 10px;gap:6px;color:#7f8ca6;font-size:10px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+pre{margin:0;padding:12px 14px;color:#d5deee;font-size:11px;line-height:1.45;white-space:pre-wrap}
+.p{color:#45d483}.c{color:#35d0e0}.g{color:#45d483}.y{color:#f6c343}.m{color:#d682ff}.w{color:#d5deee}.b{font-weight:700}
+</style></head><body><div class="term"><div class="bar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span style="margin-left:8px">pixmov — --mode move demo (probe burst fixture: similar_a moved, burst-skipped similar_b retained)</span></div>
+<pre><span class="p">$</span> <span class="c">pixmov /tmp/card /tmp/Events --mode move --dry-run --output plain</span>
+<span class="g b">BEST-SHOT mode=basic profile=auto model=basic-technical-v1 selected=similar_a.jpg target=2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg score=19.5 confidence=0.41 ranking=[similar_a.jpg=19.5, similar_b.jpg=16.7] reasons=[soft focus; highlights clipped; possible motion blur; top-ranked of 2 frame(s) in group]</span>
+<span class="y">PLAN MOVE similar_a.jpg -&gt; 2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg [exif-original]</span>
+<span class="m">SKIP similar_b.jpg [burst] -&gt; 2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg</span>
+<span class="w b">Status: completed</span>
+Scanned: 2  Transferred: 0  Would transfer: 0
+<span class="w b">Moved: 0  Would move: 1</span>
+Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
+Bursts: 1
+Similar: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 0  Bytes planned: 655
+Elapsed: 0.220s
+
+<span class="p">$</span> <span class="c">pixmov /tmp/card /tmp/Events --mode move --output plain</span>
+<span class="g b">BEST-SHOT mode=basic profile=auto model=basic-technical-v1 selected=similar_a.jpg target=2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg score=19.5 confidence=0.41 ranking=[similar_a.jpg=19.5, similar_b.jpg=16.7] reasons=[soft focus; highlights clipped; possible motion blur; top-ranked of 2 frame(s) in group]</span>
+<span class="g b">MOVE similar_a.jpg -&gt; 2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg [exif-original]</span>
+<span class="m">SKIP similar_b.jpg [burst] -&gt; 2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg</span>
+<span class="w b">Status: completed</span>
+Scanned: 2  Transferred: 0  Would transfer: 0
+<span class="w b">Moved: 1  Would move: 0</span>
+Duplicates: 0  Unsupported: 0  Missing date: 0  Special: 0
+Bursts: 1
+Similar: 0
+Failed: 0  Run errors: 0
+Bytes transferred: 655  Bytes planned: 0
+Elapsed: 0.237s
+source after:
+similar_b.jpg
+dest files:
+       1</pre></div></body></html>

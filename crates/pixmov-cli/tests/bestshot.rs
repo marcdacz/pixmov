@@ -167,7 +167,7 @@ fn smart_best_shot_json_event_and_profile() {
         .expect("best_shot event");
     assert_eq!(ev["mode"], serde_json::json!("smart"));
     assert_eq!(ev["profile"], serde_json::json!("group"));
-    assert_eq!(ev["model_version"], serde_json::json!("smart-face-v1"));
+    assert_eq!(ev["model_version"], serde_json::json!("smart-face-v2"));
     assert_eq!(ev["selected_source"], serde_json::json!("similar_a.jpg"));
     let target = ev["target"].as_str().expect("target string");
     assert!(target.ends_with(".jpg"), "target {target:?}");
@@ -186,6 +186,13 @@ fn smart_best_shot_json_event_and_profile() {
         );
         let reasons = frame["reasons"].as_array().expect("reasons array");
         assert!(!reasons.is_empty(), "empty reasons: {frame}");
+        // Every ranked entry carries a "faces" array of strings; it may be
+        // empty when the fixture has no detectable faces.
+        let faces = frame["faces"].as_array().expect("faces array");
+        assert!(
+            faces.iter().all(|f| f.as_str().is_some()),
+            "non-string face entry: {frame}"
+        );
         if reasons.iter().any(|r| {
             r.as_str().is_some_and(|text| {
                 text.contains("technical fallback") || text.contains("no faces detected")

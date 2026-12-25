@@ -278,6 +278,7 @@ pub fn run_tui(
         source: prepared.source_root.clone(),
         destination: prepared.destination_root.clone(),
         dry_run: prepared.dry_run,
+        operation: prepared.mode,
     });
     let mut session = TerminalSession::enter()?;
     let outcome = std::thread::scope(|scope| -> Result<(RunResult, Option<String>), String> {
@@ -368,6 +369,7 @@ pub fn run_tui(
 mod tests {
     use super::*;
     use chrono::Utc;
+    use pixmov_core::config::OperationMode;
     use pixmov_core::metadata::DateProvenance;
     use pixmov_core::report::{
         BestShotFrameRecord, BestShotRecord, IndexDiagnostics, ItemStatus, RunCounters, RunStatus,
@@ -408,12 +410,14 @@ mod tests {
                     score: 92.34,
                     confidence: 0.95,
                     reasons: vec!["good technical quality".into()],
+                    face_details: vec!["face 1: score=90.0 smiling".into()],
                 },
                 BestShotFrameRecord {
                     source: Path::new("card/a.jpg").to_path_buf(),
                     score: 81.2,
                     confidence: 0.8,
                     reasons: vec!["soft focus".into()],
+                    face_details: vec![],
                 },
             ],
         }
@@ -580,6 +584,7 @@ mod tests {
         let summary = RunSummary {
             status: RunStatus::Completed,
             dry_run: false,
+            operation: OperationMode::Copy,
             counters: RunCounters::default(),
             diagnostics: IndexDiagnostics::default(),
             timings: Timings::default(),
@@ -607,6 +612,7 @@ mod tests {
         let summary = RunSummary {
             status: RunStatus::Completed,
             dry_run: false,
+            operation: OperationMode::Copy,
             counters: RunCounters::default(),
             diagnostics: IndexDiagnostics::default(),
             timings: Timings::default(),

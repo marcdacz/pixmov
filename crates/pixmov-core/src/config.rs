@@ -1,8 +1,9 @@
 //! Configuration loading, parsing, and effective-settings resolution.
 //!
 //! Configuration files are TOML with a small, fixed set of keys:
-//! `template`, `missing_date`, `log_level`, `best_shot`, and
-//! `best_shot_profile` (strings), `skip_bursts` (boolean), and
+//! `template`, `missing_date`, `log_level`, `mode`, `best_shot`, and
+//! `best_shot_profile` (strings), `skip_bursts` and
+//! `clean_source_duplicates` (booleans), and
 //! `burst_window_seconds` / `burst_threshold` (numbers).
 //! Comment lines starting with `#` are ignored by the TOML parser. CLI-style
 //! overrides are merged on top of the file configuration by
@@ -115,6 +116,43 @@ impl std::fmt::Display for MissingDatePolicy {
     }
 }
 
+/// What to do with source files after a verified copy: keep them (`copy`,
+/// the default) or remove them (`move`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OperationMode {
+    /// Copy files and keep the sources in place.
+    #[default]
+    Copy,
+    /// Copy files, then remove the sources after the copy is verified.
+    Move,
+}
+
+impl OperationMode {
+    /// Parse a mode from its name, ignoring surrounding whitespace and case.
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "copy" => Ok(OperationMode::Copy),
+            "move" => Ok(OperationMode::Move),
+            _ => Err(ConfigError::InvalidMode(trimmed.to_string())),
+        }
+    }
+
+    /// The canonical lowercase name of this mode.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OperationMode::Copy => "copy",
+            OperationMode::Move => "move",
+        }
+    }
+}
+
+impl std::fmt::Display for OperationMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Settings loaded from a configuration file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigFile {
@@ -124,8 +162,15 @@ pub struct ConfigFile {
     pub missing_date: MissingDatePolicy,
     /// Reporting verbosity.
     pub log_level: LogLevel,
+    /// Operation mode: keep sources after verified copies (`copy`, default)
+    /// or remove them (`move`).
+    pub mode: OperationMode,
     /// Whether burst captures are skipped.
     pub skip_bursts: bool,
+    /// Whether duplicate source files are removed after their content is
+    /// verified to match an existing destination file. Opt-in; the default
+    /// `false` keeps skipped duplicates in the source.
+    pub clean_source_duplicates: bool,
     /// Time window (seconds) within which frames may form a burst; see
     /// [`crate::burst::DEFAULT_BURST_WINDOW_SECONDS`].
     pub burst_window_seconds: f64,
@@ -146,7 +191,9 @@ impl Default for ConfigFile {
             template: DEFAULT_TEMPLATE.to_string(),
             missing_date: MissingDatePolicy::Mtime,
             log_level: LogLevel::Info,
+            mode: OperationMode::Copy,
             skip_bursts: true,
+            clean_source_duplicates: false,
             burst_window_seconds: DEFAULT_BURST_WINDOW_SECONDS,
             burst_threshold: DEFAULT_BURST_THRESHOLD,
             best_shot: BestShotMode::Basic,
@@ -168,8 +215,12 @@ pub struct ConfigOverrides {
     pub missing_date: Option<MissingDatePolicy>,
     /// Log-level override.
     pub log_level: Option<LogLevel>,
+    /// Operation-mode override.
+    pub mode: Option<OperationMode>,
     /// Burst-skipping override.
     pub skip_bursts: Option<bool>,
+    /// Clean-source-duplicates override.
+    pub clean_source_duplicates: Option<bool>,
     /// Burst window (seconds) override.
     pub burst_window_seconds: Option<f64>,
     /// Burst threshold override.
@@ -191,8 +242,14 @@ pub struct EffectiveSettings {
     pub missing_date: MissingDatePolicy,
     /// Reporting verbosity.
     pub log_level: LogLevel,
+    /// Operation mode: keep sources after verified copies (`copy`) or remove
+    /// them (`move`).
+    pub mode: OperationMode,
     /// Whether burst captures are skipped.
     pub skip_bursts: bool,
+    /// Whether duplicate source files are removed after their content is
+    /// verified to match an existing destination file.
+    pub clean_source_duplicates: bool,
     /// Time window (seconds) within which frames may form a burst.
     pub burst_window_seconds: f64,
     /// Minimum Hamming-distance threshold for near-duplicate frames.
@@ -230,6 +287,9 @@ pub enum ConfigError {
     /// The missing-date policy value is not `skip`, `mtime`, or `mtime-utc`.
     #[error("Invalid missing-date policy `{0}`. Expected `skip`, `mtime`, or `mtime-utc`.")]
     InvalidMissingDate(String),
+    /// The operation mode value is not `copy` or `move`.
+    #[error("Invalid mode `{0}`. Expected `copy` or `move`.")]
+    InvalidMode(String),
     /// The burst window value is not a finite non-negative number.
     #[error("Invalid burst_window_seconds value `{0}`: expected a finite non-negative number.")]
     InvalidBurstWindow(f64),
@@ -249,11 +309,12 @@ pub enum ConfigError {
 
 /// Parse configuration from a TOML string.
 ///
-/// Only the keys `template`, `missing_date`, `log_level`, `best_shot`,
-/// `best_shot_profile`, `skip_bursts`, `burst_window_seconds`, and
-/// `burst_threshold` are allowed. `template`, `missing_date`, `log_level`,
-/// `best_shot`, and `best_shot_profile` must be strings; `skip_bursts` must be
-/// a boolean; `burst_window_seconds` must be a finite non-negative number and
+/// Only the keys `template`, `missing_date`, `log_level`, `mode`, `best_shot`,
+/// `best_shot_profile`, `skip_bursts`, `clean_source_duplicates`,
+/// `burst_window_seconds`, and `burst_threshold` are allowed. `template`,
+/// `missing_date`, `log_level`, `mode`, `best_shot`, and `best_shot_profile`
+/// must be strings; `skip_bursts` and `clean_source_duplicates` must be
+/// booleans; `burst_window_seconds` must be a finite non-negative number and
 /// `burst_threshold` an integer in `[0, 64]`. An empty (or comment-only)
 /// document yields the default configuration.
 pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
@@ -270,9 +331,11 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
             "template"
                 | "missing_date"
                 | "log_level"
+                | "mode"
                 | "best_shot"
                 | "best_shot_profile"
                 | "skip_bursts"
+                | "clean_source_duplicates"
                 | "burst_window_seconds"
                 | "burst_threshold"
         ) {
@@ -285,6 +348,11 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
         match key.as_str() {
             "skip_bursts" => {
                 config.skip_bursts = value
+                    .as_bool()
+                    .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
+            }
+            "clean_source_duplicates" => {
+                config.clean_source_duplicates = value
                     .as_bool()
                     .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
             }
@@ -321,6 +389,7 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
                     "template" => config.template = value.to_string(),
                     "missing_date" => config.missing_date = MissingDatePolicy::parse(value)?,
                     "log_level" => config.log_level = LogLevel::parse(value)?,
+                    "mode" => config.mode = OperationMode::parse(value)?,
                     "best_shot" => {
                         config.best_shot = BestShotMode::parse(value).map_err(|_| {
                             ConfigError::InvalidBestShotMode(value.trim().to_string())
@@ -383,7 +452,11 @@ pub fn resolve_settings(
         file_format: file,
         missing_date: overrides.missing_date.unwrap_or(config.missing_date),
         log_level: overrides.log_level.unwrap_or(config.log_level),
+        mode: overrides.mode.unwrap_or(config.mode),
         skip_bursts: overrides.skip_bursts.unwrap_or(config.skip_bursts),
+        clean_source_duplicates: overrides
+            .clean_source_duplicates
+            .unwrap_or(config.clean_source_duplicates),
         burst_window_seconds: overrides
             .burst_window_seconds
             .unwrap_or(config.burst_window_seconds),
@@ -424,7 +497,10 @@ mod tests {
         assert_eq!(config.template, DEFAULT_TEMPLATE);
         assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(config.log_level, LogLevel::Info);
+        assert_eq!(config.mode, OperationMode::Copy);
         assert!(config.skip_bursts);
+        // Duplicate-source cleanup is opt-in: the default keeps sources.
+        assert!(!config.clean_source_duplicates);
         // Burst defaults come from the burst module.
         assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
         assert_eq!(config.burst_window_seconds, 2.0);
@@ -487,7 +563,9 @@ mod tests {
         assert_eq!(overrides.file_format, None);
         assert_eq!(overrides.missing_date, None);
         assert_eq!(overrides.log_level, None);
+        assert_eq!(overrides.mode, None);
         assert_eq!(overrides.skip_bursts, None);
+        assert_eq!(overrides.clean_source_duplicates, None);
         assert_eq!(overrides.burst_window_seconds, None);
         assert_eq!(overrides.burst_threshold, None);
         assert_eq!(overrides.best_shot, None);
@@ -624,6 +702,118 @@ mod tests {
     }
 
     #[test]
+    fn operation_mode_parse() {
+        assert_eq!(OperationMode::parse("copy").unwrap(), OperationMode::Copy);
+        assert_eq!(OperationMode::parse("move").unwrap(), OperationMode::Move);
+        // The default mode is Copy.
+        assert_eq!(OperationMode::default(), OperationMode::Copy);
+        // Parsing is case-insensitive and ignores surrounding whitespace.
+        assert_eq!(OperationMode::parse("COPY").unwrap(), OperationMode::Copy);
+        assert_eq!(OperationMode::parse("Move").unwrap(), OperationMode::Move);
+        assert_eq!(
+            OperationMode::parse("  copy\n").unwrap(),
+            OperationMode::Copy
+        );
+        assert_eq!(
+            OperationMode::parse("\tMOVE ").unwrap(),
+            OperationMode::Move
+        );
+    }
+
+    #[test]
+    fn operation_mode_parse_rejects_invalid() {
+        for bad in ["", "nope", "mv", "copy move", "MOVE COPY"] {
+            let err = OperationMode::parse(bad).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::InvalidMode(bad.trim().to_string()),
+                "input: {bad:?}"
+            );
+        }
+        // Whitespace is trimmed from the reported value.
+        let err = OperationMode::parse("  turbo  ").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidMode("turbo".to_string()));
+    }
+
+    #[test]
+    fn operation_mode_as_str_and_display() {
+        assert_eq!(OperationMode::Copy.as_str(), "copy");
+        assert_eq!(OperationMode::Move.as_str(), "move");
+        assert_eq!(OperationMode::Copy.to_string(), "copy");
+        assert_eq!(OperationMode::Move.to_string(), "move");
+        // Round-trip through parse.
+        assert_eq!(
+            OperationMode::parse(OperationMode::Copy.as_str()).unwrap(),
+            OperationMode::Copy
+        );
+        assert_eq!(
+            OperationMode::parse(OperationMode::Move.as_str()).unwrap(),
+            OperationMode::Move
+        );
+    }
+
+    #[test]
+    fn parse_config_mode() {
+        // Omitted: the default is Copy.
+        assert_eq!(parse_config_str("").unwrap().mode, OperationMode::Copy);
+
+        // Explicit values parse (case-insensitively) and flow to settings.
+        let config = parse_config_str("mode = \"move\"").unwrap();
+        assert_eq!(config.mode, OperationMode::Move);
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.mode, OperationMode::Move);
+
+        let config = parse_config_str("mode = \"MOVE\"").unwrap();
+        assert_eq!(config.mode, OperationMode::Move);
+        let config = parse_config_str("mode = \" Copy \"").unwrap();
+        assert_eq!(config.mode, OperationMode::Copy);
+
+        // Mixed with other keys; other values are kept.
+        let config = parse_config_str("template = \"x.ext\"\nmode = \"move\"").unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert_eq!(config.mode, OperationMode::Move);
+        assert_eq!(config.log_level, LogLevel::Info);
+    }
+
+    #[test]
+    fn parse_config_mode_override_beats_config() {
+        let config = ConfigFile {
+            mode: OperationMode::Move,
+            ..ConfigFile::default()
+        };
+
+        // CLI override beats the config value.
+        let overrides = ConfigOverrides {
+            mode: Some(OperationMode::Copy),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert_eq!(settings.mode, OperationMode::Copy);
+
+        // The other direction: CLI move beats config copy.
+        let overrides = ConfigOverrides {
+            mode: Some(OperationMode::Move),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&ConfigFile::default(), &overrides).unwrap();
+        assert_eq!(settings.mode, OperationMode::Move);
+
+        // No overrides: the config value is kept.
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert_eq!(settings.mode, OperationMode::Move);
+    }
+
+    #[test]
+    fn parse_config_invalid_mode() {
+        let err = parse_config_str("mode = \"nope\"").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidMode("nope".to_string()));
+        assert_eq!(
+            err.to_string(),
+            "Invalid mode `nope`. Expected `copy` or `move`."
+        );
+    }
+
+    #[test]
     fn parse_config_full() {
         let text = "\
 # Pixmov configuration
@@ -700,6 +890,9 @@ template = \"x.ext\" # trailing comment
             ("template = true", "template"),
             ("log_level = true", "log_level"),
             ("missing_date = [\"skip\"]", "missing_date"),
+            ("mode = 42", "mode"),
+            ("mode = true", "mode"),
+            ("mode = [\"move\"]", "mode"),
             ("best_shot = 42", "best_shot"),
             ("best_shot = true", "best_shot"),
             ("best_shot_profile = [\"group\"]", "best_shot_profile"),
@@ -755,6 +948,57 @@ template = \"x.ext\" # trailing comment
                 err,
                 ConfigError::NonBooleanValue {
                     key: "skip_bursts".to_string()
+                },
+                "input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_config_clean_source_duplicates() {
+        // Omitted: the default is false.
+        assert!(!parse_config_str("").unwrap().clean_source_duplicates);
+        assert!(
+            !parse_config_str("template = \"x.ext\"")
+                .unwrap()
+                .clean_source_duplicates
+        );
+
+        // Explicit false and true.
+        let config = parse_config_str("clean_source_duplicates = false").unwrap();
+        assert!(!config.clean_source_duplicates);
+        let config = parse_config_str("clean_source_duplicates = true").unwrap();
+        assert!(config.clean_source_duplicates);
+
+        // Mixed with other keys; other defaults are kept.
+        let config =
+            parse_config_str("template = \"x.ext\"\nclean_source_duplicates = true").unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert!(config.clean_source_duplicates);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
+        assert_eq!(config.log_level, LogLevel::Info);
+
+        // Parsed config flows through to effective settings.
+        let config = parse_config_str("clean_source_duplicates = true").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(settings.clean_source_duplicates);
+    }
+
+    #[test]
+    fn parse_config_clean_source_duplicates_non_boolean() {
+        let cases = [
+            "clean_source_duplicates = \"true\"",
+            "clean_source_duplicates = \"false\"",
+            "clean_source_duplicates = 1",
+            "clean_source_duplicates = 0",
+            "clean_source_duplicates = [true]",
+        ];
+        for text in cases {
+            let err = parse_config_str(text).unwrap_err();
+            assert_eq!(
+                err,
+                ConfigError::NonBooleanValue {
+                    key: "clean_source_duplicates".to_string()
                 },
                 "input: {text:?}"
             );
@@ -1012,7 +1256,9 @@ template = \"x.ext\" # trailing comment
         );
         assert_eq!(settings.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(settings.log_level, LogLevel::Info);
+        assert_eq!(settings.mode, OperationMode::Copy);
         assert!(settings.skip_bursts);
+        assert!(!settings.clean_source_duplicates);
         assert_eq!(settings.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
         assert_eq!(settings.burst_window_seconds, 2.0);
         assert_eq!(settings.burst_threshold, DEFAULT_BURST_THRESHOLD);
@@ -1188,6 +1434,59 @@ template = \"x.ext\" # trailing comment
         };
         let settings = resolve_settings(&config, &overrides).unwrap();
         assert!(settings.skip_bursts);
+    }
+
+    #[test]
+    fn resolve_clean_source_duplicates_follows_config_without_override() {
+        // Default config: effective value is false.
+        let settings =
+            resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
+        assert!(!settings.clean_source_duplicates);
+
+        // Parsed config with clean_source_duplicates = true flows through.
+        let config = parse_config_str("clean_source_duplicates = true").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(settings.clean_source_duplicates);
+
+        // Parsed config with clean_source_duplicates = false stays false.
+        let config = parse_config_str("clean_source_duplicates = false").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(!settings.clean_source_duplicates);
+    }
+
+    #[test]
+    fn resolve_clean_source_duplicates_override_beats_config() {
+        // Override true beats config false.
+        let config = ConfigFile {
+            clean_source_duplicates: false,
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            clean_source_duplicates: Some(true),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(settings.clean_source_duplicates);
+
+        // Override false beats config true.
+        let config = ConfigFile {
+            clean_source_duplicates: true,
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            clean_source_duplicates: Some(false),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(!settings.clean_source_duplicates);
+
+        // No overrides: the config value is kept.
+        let config = ConfigFile {
+            clean_source_duplicates: true,
+            ..ConfigFile::default()
+        };
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(settings.clean_source_duplicates);
     }
 
     #[test]

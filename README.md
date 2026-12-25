@@ -104,6 +104,8 @@ What a run does:
 | `--burst-threshold <DISTANCE>` | Maximum 64-bit perceptual-hash Hamming distance for inferred burst similarity, `0`–`64` (default `12`). |
 | `--best-shot <off\|basic\|smart>` | Best-shot selection mode for burst groups. Default `basic` (technical ranking without ML). `off` restores the legacy quality heuristic; `smart` uses the bundled local face model. |
 | `--best-shot-profile <auto\|portrait\|group>` | Scoring profile for best-shot selection (default `auto`). `group` balances average and worst primary-face quality. |
+| `--mode <copy\|move>` | Operation mode (default `copy`). `move` removes each source file only after its destination copy is verified and published; skipped and failed items remain in the source. |
+| `--clean-source-duplicates` | Opt-in: after revalidating a verified destination duplicate at execution time, remove the duplicate source file. Burst/similar/unsupported/missing-date/error sources are never removed; dry runs report `PLAN REMOVE-DUPLICATE` without deleting. Default off. |
 | `-h`, `--help` | Display complete usage, configuration values, naming tokens and examples without traversing or requiring ExifTool. |
 | `-V`, `--version` | Display `pixmov 0.1.0` without traversing. |
 
@@ -136,6 +138,8 @@ burst_window_seconds = 2
 burst_threshold = 12
 best_shot = "basic"        # off, basic, or smart
 best_shot_profile = "auto" # auto, portrait, or group
+mode = "copy"              # copy (default) or move
+clean_source_duplicates = false # remove verified duplicate sources (opt-in)
 ```
 
 | Key | Allowed values | Default |
@@ -148,6 +152,8 @@ best_shot_profile = "auto" # auto, portrait, or group
 | `burst_threshold` | integer `0`–`64` | `12` |
 | `best_shot` | `off`, `basic`, `smart` | `basic` |
 | `best_shot_profile` | `auto`, `portrait`, `group` | `auto` |
+| `mode` | `copy`, `move` | `copy` |
+| `clean_source_duplicates` | boolean `true` / `false` | `false` |
 
 Unknown keys, malformed syntax, wrong value types (except boolean
 `skip_bursts` and numeric burst keys) and invalid values fail before any media
@@ -203,7 +209,7 @@ Rules and validation:
 Extensions are matched case-insensitively on the final extension:
 
 - **Photos:** `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`
-- **Videos:** `mov`, `mp4`, `m4v`
+- **Videos:** `mov`, `mp4`, `m4v`, `avi`
 
 Other files (including XMP sidecars) are reported as unsupported. Live Photo
 pairs are treated as independent files. A file selected by extension that
@@ -215,6 +221,7 @@ Capture date precedence and reported provenance:
 | --- | --- | --- | --- |
 | Photo | EXIF `DateTimeOriginal` (+ `OffsetTimeOriginal`) → `exif-original` | XMP `DateTimeOriginal` → `xmp-original` | EXIF `CreateDate` → `exif-createdate` |
 | Video | QuickTime `Keys:CreationDate` → `quicktime-keys` | `UserData:DateTimeOriginal` → `quicktime-userdata` | Movie header `QuickTime:CreateDate` → `quicktime-unzoned` |
+| AVI fallback | `RIFF:DateCreated` → `riff-datecreated` | — | — |
 
 - Dates with an explicit offset keep the recorded local date/time when naming.
 - QuickTime dates without a zone are preserved as wall time and reported as
@@ -299,14 +306,17 @@ modifies the burst grouping itself.
   indicator), exposure mean with highlight/shadow clipping, noise estimate on
   flat regions and resolution. When the image cannot be decoded, it falls back
   to the existing stored visual quality score.
-- **`smart`** — runs bundled local models on the decoded image: YuNet face
-  detection (MIT) and MediaPipe Face Mesh 468 landmarks (Apache-2.0) via
-  statically linked ONNX Runtime (MIT, telemetry disabled). It scores eye
-  openness (EAR), mouth/expression geometry, head orientation, face
-  visibility/confidence, facial sharpness, exposure and resolution. Images
-  without confident faces (or if smart analysis cannot run) fall back to basic
-  technical scoring with an explicit reason. No network calls occur during
-  analysis.
+- **`smart`** — `smart-face-v2` runs bundled local models on the decoded image:
+  YuNet face detection (MIT) and MediaPipe Face Mesh 468 landmarks (Apache-2.0)
+  via statically linked ONNX Runtime (MIT, telemetry disabled). Per-face score
+  weights are 20% facial-crop sharpness, 25% eye openness (EAR), 20%
+  mouth/expression geometry, 10% visibility/confidence, 10% per-face crop
+  exposure (landmark-bounded luma with highlight/shadow clipping) and 15%
+  head/gaze orientation (roll + yaw-away). In multi-face group frames, each
+  fraction of primary faces looking away applies an additional `-8` point
+  group-gaze penalty. Images without confident faces (or if smart analysis
+  cannot run) fall back to basic technical scoring with an explicit reason. No
+  network calls occur during analysis.
 - **`off`** — restores the legacy sharpness/exposure/resolution quality
   heuristic and emits no best-shot record.
 - **Profiles** — `auto` (technical/face fallback, group aggregation when
@@ -317,9 +327,12 @@ modifies the burst grouping itself.
 
 Each group emits a `BEST-SHOT` record with mode, profile, model version,
 selected frame/target, score, confidence and the ranked frames with reasons.
-It is printed in plain output (unless `--quiet`), written to `--log-file` at
-`info` level, emitted as a `best_shot` NDJSON event in `--output json`, and
-shown as a green `BEST-SHOT` row in the TUI. The chosen kept frame is copied
+Smart analyses also include per-face breakdowns (left-to-right score, confidence,
+sharpness, eyes, mouth, exposure, orientation, visibility, looking-away bool and
+reasons) in the plain/log `faces=[...]` segment and in the JSON `faces` array
+for every ranked frame. It is printed in plain output (unless `--quiet`),
+written to `--log-file` at `info` level, emitted as a `best_shot` NDJSON event
+in `--output json`, and shown as a green `BEST-SHOT` row in the TUI. The chosen kept frame is copied
 and logged by the normal `COPY`/`PLAN` event; lower-ranked frames remain
 `[burst]`/`[similar]` skips (never exact duplicates).
 
@@ -386,6 +399,81 @@ inspected, cached digests reused, destination digests newly computed, source
 bytes read for preflight hashing, destination bytes read for duplicate hashing,
 strict comparison bytes, copy verification bytes, and timings for index refresh,
 duplicate detection, metadata extraction and transfer.
+
+## Copy and move modes
+
+`--mode copy` (the default) leaves source files untouched. `--mode move` moves
+each successfully transferred source file using the same safe copy pipeline:
+the file is staged, digest-verified, published atomically without clobbering,
+the destination directory is synced, and the source signature is rechecked
+before the source file is unlinked. The source parent directory is then synced.
+Move never uses rename, never deletes directories, and never removes a source
+when the copy, verification, cache update, or report write fails.
+
+Outcomes and reporting are distinct from copy:
+
+- Real moves are reported as `MOVE <source> -> <target> [provenance]`; dry runs
+  as `PLAN MOVE <source> -> <target> [provenance]`.
+- JSON item statuses are `move` and `would_move`; JSON start/summary events
+  include `"operation": "copy"|"move"`, and summary counters include `moved`
+  and `would_move`. The TUI header shows `COPY`/`MOVE`, the first statistics
+  card shows `Moved`/`Would move` in move mode, and the completion grid shows
+  moved/would-move counts.
+- Move mode adds `Moved: N  Would move: N` to the plain summary; copy-mode
+  summary output is unchanged.
+- Moved bytes count in `bytes_transferred` and would-move bytes count in
+  `bytes_planned`, so byte totals and throughput remain destination-write
+  totals.
+
+Only successfully transferred files are removed from the source. Duplicates,
+burst/similar skips, unsupported/missing-date/special files and failed items
+always remain in the source and are logged with their normal statuses. With
+best-shot enabled, only the kept/transferred frame is moved; skipped burst or
+similar frames stay in the source. Empty source directories are left untouched.
+
+Failure handling:
+
+- **Destination copy/verification fails:** source remains untouched.
+- **Source deletion fails:** verified destination copy remains, source remains,
+  item is recorded as `Moved`, and `RUN ERROR [SOURCE_DELETE_FAILED]` is emitted
+  (partial error, exit 1).
+- **Source changes before deletion:** destination copy remains, source remains,
+  `Moved` item plus `RUN ERROR [SOURCE_CHANGED_BEFORE_DELETE]`, exit 1.
+- **Source parent directory sync fails after unlink:** destination remains,
+  `RUN ERROR [SOURCE_SYNC_FAILED]`, exit 1.
+- Dry runs never delete anything and report planned moves as `WouldMove`.
+
+### Cleaning duplicate source files (`--clean-source-duplicates`)
+
+By default, a source file that matches an existing destination file is logged
+as `SKIP <source> [duplicate] -> <existing>` and remains in the source, even in
+move mode. `--clean-source-duplicates` (or `clean_source_duplicates = true`)
+explicitly opts into removing those duplicate source files.
+
+Safe cleanup behavior:
+
+- Duplicate source files found during planning are revalidated at execution
+  time with a fresh source signature and fresh duplicate check before deletion;
+  duplicates found during execution are cleaned immediately after that check.
+- The source signature is rechecked again immediately before unlink, and the
+  source parent directory is synced after removal. The destination duplicate is
+  never modified.
+- Successful cleanup is reported as `REMOVE-DUPLICATE <source> -> <existing>`
+  (JSON status `duplicate_removed`, TUI `REMOVE-DUP`), and increments both
+  `duplicates` and the `duplicates_removed` subcounter.
+- Dry runs report `PLAN REMOVE-DUPLICATE <source> -> <existing>` (JSON
+  `would_remove_duplicate`, TUI `PLAN REM-DUP`) and delete nothing.
+- Delete/revalidation failure leaves the source in place, emits the normal
+  `Duplicate` item, adds `RUN ERROR [SOURCE_DELETE_FAILED]`,
+  `[SOURCE_CHANGED_BEFORE_DELETE]` or `[SOURCE_SYNC_FAILED]`, and exits 1.
+- Only verified duplicates are removed. Burst/similar skips,
+  unsupported/missing-date/special files and failed items always remain.
+- The plain summary adds `Duplicates removed: N  Would remove: M` when either
+  count is nonzero; JSON summary includes both subcounters.
+
+`--clean-source-duplicates` is independent of `--mode move`: copy mode keeps
+unique sources and removes only duplicate sources; move mode removes unique
+sources after verified copy and duplicate sources when cleanup is confirmed.
 
 ## Safe transfers and locking
 

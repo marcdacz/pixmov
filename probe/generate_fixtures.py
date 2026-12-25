@@ -85,6 +85,14 @@ def video(name, container, creation_time):
     return out
 
 
+def avi_video(name, date):
+    out = FIX / name
+    run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", "testsrc=size=64x48:rate=10", "-t", "0.5", "-c:v", "mpeg4",
+        "-q:v", "5", "-metadata", f"date={date}", out)
+    return out
+
+
 def main():
     if FIX.exists():
         shutil.rmtree(FIX)
@@ -164,6 +172,9 @@ def main():
 
     # Zero movie-header date -> ExifTool reports 0000:00:00 00:00:00.
     video("video_missing.mp4", "mp4", None)
+
+    # AVI with RIFF INFO DateCreated (ExifTool reports 2012:09:09T07:36:11).
+    avi_video("video_riff.avi", "2012-09-09T07:36:11")
 
     # Remove temporary base files; only named fixtures remain.
     for p in list(FIX.iterdir()):

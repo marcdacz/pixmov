@@ -11,3 +11,11 @@ PASS: run2 bursts == run1 bursts
 PASS: destination media unchanged
 PASS: run2 reused existing digests
 
+move run1: scanned=2 moved=1 bursts=1 files=1 source=['similar_b.jpg']
+move run2: scanned=1 moved=0 transfers=0 bursts=1 files=1 source=['similar_b.jpg']
+PASS: move run1 moved > 0
+PASS: move run1 kept source removed, skipped source retained
+PASS: move run2 moved/transferred == 0
+PASS: move run2 source unchanged
+PASS: move destination media unchanged
+

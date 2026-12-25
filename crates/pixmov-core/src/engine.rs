@@ -13,7 +13,7 @@ use chrono::Utc;
 use crate::bestshot::{
     analyze_basic_image, basic_from_quality, BestShotMode, BestShotProfile, BASIC_MODEL_VERSION,
 };
-use crate::config::{LogLevel, MissingDatePolicy};
+use crate::config::{LogLevel, MissingDatePolicy, OperationMode};
 use crate::duplicate::{check_duplicate, DuplicateError, DuplicateOutcome};
 use crate::duplicate::{compare_files, hash_file, virtual_signature};
 use crate::index::{
@@ -35,7 +35,7 @@ use crate::smartshot::{analyze_smart_image, SMART_MODEL_VERSION};
 use crate::template::NameTemplate;
 use crate::template::TemplateError;
 use crate::transfer::{
-    copy_file_verified, detect_case_insensitive, prepare_target_parent,
+    copy_file_verified, detect_case_insensitive, prepare_target_parent, sync_dir,
     validate_target_parent_existing, NameReservations, TransferError,
 };
 
@@ -46,11 +46,13 @@ pub struct RunOptions {
     pub destination: PathBuf,
     pub dry_run: bool,
     pub verify_duplicates: bool,
+    pub clean_source_duplicates: bool,
     pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
     pub log_level: LogLevel,
     pub missing_date: MissingDatePolicy,
+    pub mode: OperationMode,
     pub template: NameTemplate,
     pub burst_window_seconds: f64,
     pub burst_threshold: u32,
@@ -89,11 +91,13 @@ pub struct PreparedRun {
     pub destination_root: PathBuf,
     pub dry_run: bool,
     pub verify_duplicates: bool,
+    pub clean_source_duplicates: bool,
     pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
     pub log_level: LogLevel,
     pub missing_date: MissingDatePolicy,
+    pub mode: OperationMode,
     pub template: NameTemplate,
     pub burst_window_seconds: f64,
     pub burst_threshold: u32,
@@ -446,11 +450,13 @@ pub fn validate_setup(
         destination_root,
         dry_run: options.dry_run,
         verify_duplicates: options.verify_duplicates,
+        clean_source_duplicates: options.clean_source_duplicates,
         skip_bursts: options.skip_bursts,
         rebuild_index: options.rebuild_index,
         log_file,
         log_level: options.log_level,
         missing_date: options.missing_date,
+        mode: options.mode,
         template: options.template.clone(),
         burst_window_seconds: options.burst_window_seconds,
         burst_threshold: options.burst_threshold,
@@ -602,10 +608,13 @@ impl EngineState<'_> {
         // Track the last successfully (re-)materialized target for later
         // slices; any non-transfer outcome clears it.
         self.last_success_target = match &record.status {
-            ItemStatus::Transferred { target, .. } | ItemStatus::WouldTransfer { target, .. } => {
-                Some(target.clone())
-            }
+            ItemStatus::Transferred { target, .. }
+            | ItemStatus::WouldTransfer { target, .. }
+            | ItemStatus::Moved { target, .. }
+            | ItemStatus::WouldMove { target, .. } => Some(target.clone()),
             ItemStatus::Duplicate { .. }
+            | ItemStatus::DuplicateRemoved { .. }
+            | ItemStatus::WouldRemoveDuplicate { .. }
             | ItemStatus::Burst { .. }
             | ItemStatus::Similar { .. }
             | ItemStatus::Unsupported
@@ -974,6 +983,130 @@ fn transfer_error_code(error: &TransferError) -> &'static str {
     }
 }
 
+/// Why a source file could not be removed after its verified copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceRemoveError {
+    /// The source no longer matches the expected signature (or could not be
+    /// revalidated), so it must not be deleted.
+    Changed(String),
+    /// The source file could not be removed.
+    Delete(String),
+    /// The source's parent directory could not be synced after removal.
+    Sync(String),
+}
+
+/// Re-check that `source_abs` still matches `expected`, then remove it and
+/// sync its parent directory.
+///
+/// Used in move mode after a verified copy: the source is deleted only once
+/// the destination copy is published, cached, and reported. A source whose
+/// signature changed — or that cannot be revalidated — is never deleted.
+fn verify_and_remove_source(
+    source_abs: &Path,
+    expected: &FileSignature,
+) -> Result<(), SourceRemoveError> {
+    // Re-check the signature immediately before deletion. An unreadable
+    // source cannot be revalidated safely, so it is treated as changed
+    // rather than deleted.
+    match signature_of_regular_file(source_abs) {
+        Ok(sig) if sig == *expected => {}
+        Ok(_) => {
+            return Err(SourceRemoveError::Changed(format!(
+                "Source file changed before deletion: {}",
+                source_abs.display()
+            )))
+        }
+        Err(e) => {
+            return Err(SourceRemoveError::Changed(format!(
+                "Source file could not be revalidated before deletion: {}: {e}",
+                source_abs.display()
+            )))
+        }
+    }
+    fs::remove_file(source_abs).map_err(|e| SourceRemoveError::Delete(e.to_string()))?;
+    // Flush the parent directory so the removal survives a crash. A path
+    // without a parent directory needs no sync.
+    if let Some(parent) = source_abs.parent() {
+        sync_dir(parent).map_err(|e| SourceRemoveError::Sync(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Emit the outcome of one confirmed duplicate: with source cleanup
+/// disabled the item is reported as a plain duplicate; in a dry run the
+/// removal is planned (`WouldRemoveDuplicate`); otherwise the duplicate
+/// source is revalidated and removed while the verified destination copy
+/// is kept (`DuplicateRemoved`).
+///
+/// When the source cannot be removed, a plain `Duplicate` item is emitted
+/// first and the failure is reported as a run-level error; the destination
+/// copy is never lost. Returns `true` when processing should continue.
+fn emit_duplicate_outcome(
+    state: &mut EngineState<'_>,
+    source_relative: &Path,
+    source_abs: &Path,
+    source_sig: &FileSignature,
+    existing: PathBuf,
+    size_bytes: u64,
+) -> bool {
+    if !state.prepared.clean_source_duplicates {
+        let rec = ItemRecord {
+            source: source_relative.to_path_buf(),
+            status: ItemStatus::Duplicate { existing },
+            size_bytes,
+        };
+        return state.emit_item(&rec);
+    }
+    if state.prepared.dry_run {
+        let rec = ItemRecord {
+            source: source_relative.to_path_buf(),
+            status: ItemStatus::WouldRemoveDuplicate { existing },
+            size_bytes,
+        };
+        return state.emit_item(&rec);
+    }
+    // Real cleanup: remove the duplicate source only after its signature is
+    // revalidated; the verified destination copy is always kept.
+    match verify_and_remove_source(source_abs, source_sig) {
+        Ok(()) => {
+            let rec = ItemRecord {
+                source: source_relative.to_path_buf(),
+                status: ItemStatus::DuplicateRemoved { existing },
+                size_bytes,
+            };
+            state.emit_item(&rec)
+        }
+        Err(e) => {
+            let (code, detail) = match e {
+                SourceRemoveError::Changed(m) => ("SOURCE_CHANGED_BEFORE_DELETE", m),
+                SourceRemoveError::Delete(m) => ("SOURCE_DELETE_FAILED", m),
+                SourceRemoveError::Sync(m) => ("SOURCE_SYNC_FAILED", m),
+            };
+            // The source stays: report the item as a plain duplicate first.
+            let rec = ItemRecord {
+                source: source_relative.to_path_buf(),
+                status: ItemStatus::Duplicate {
+                    existing: existing.clone(),
+                },
+                size_bytes,
+            };
+            if !state.emit_item(&rec) {
+                return false;
+            }
+            let message = format!(
+                "{detail} (existing destination copy kept at {})",
+                existing.display()
+            );
+            if !state.emit_run_error(code, message) {
+                return false;
+            }
+            // Processing continues; the run exits partial-error because of
+            // the recorded source-removal error.
+            true
+        }
+    }
+}
+
 /// Plan one item during a dry run: validate the rendered target's parents,
 /// reserve a free target name, determine the source digest (hashing the file
 /// when no preflight digest is available and re-checking the source
@@ -1080,13 +1213,22 @@ fn plan_dry_run(
         let _ = state.emit_run_error(e.code(), e.to_string());
         return false;
     }
-    // Emit the planned outcome.
-    let record = ItemRecord {
-        source: source_relative.to_path_buf(),
-        status: ItemStatus::WouldTransfer {
+    // Emit the planned outcome: move mode reports a planned move, copy mode
+    // the existing planned transfer. Nothing is deleted during planning.
+    let status = if state.prepared.mode == OperationMode::Move {
+        ItemStatus::WouldMove {
             target: target_rel,
             provenance: date.provenance,
-        },
+        }
+    } else {
+        ItemStatus::WouldTransfer {
+            target: target_rel,
+            provenance: date.provenance,
+        }
+    };
+    let record = ItemRecord {
+        source: source_relative.to_path_buf(),
+        status,
         size_bytes: source_sig.size_bytes,
     };
     state.emit_item(&record)
@@ -1100,6 +1242,10 @@ fn plan_dry_run(
 /// `Duplicate` of the occupant, and a different file retries with the next
 /// free collision suffix. The copied file's digest is cached in the index
 /// under its real signature after the item is emitted.
+///
+/// In move mode the digest is cached and the item emitted as `Moved` before
+/// the source is removed; removal failures are reported as run-level errors
+/// and never lose the verified destination copy.
 ///
 /// Returns `true` when processing should continue; `false` when the item
 /// failed or the report could not be written.
@@ -1166,16 +1312,29 @@ fn copy_real(
         state.timings.transfer += copy_start.elapsed();
         match result {
             Ok(copy) => {
-                let record = ItemRecord {
-                    source: source_relative.to_path_buf(),
-                    status: ItemStatus::Transferred {
-                        target: target_rel.clone(),
-                        provenance: date.provenance,
-                    },
-                    size_bytes: copy.size_bytes,
-                };
-                let cont = state.emit_item(&record);
-                // Cache the copied file's digest under its real signature.
+                if state.prepared.mode == OperationMode::Copy {
+                    let record = ItemRecord {
+                        source: source_relative.to_path_buf(),
+                        status: ItemStatus::Transferred {
+                            target: target_rel.clone(),
+                            provenance: date.provenance,
+                        },
+                        size_bytes: copy.size_bytes,
+                    };
+                    let cont = state.emit_item(&record);
+                    // Cache the copied file's digest under its real signature.
+                    let cache = signature_of_regular_file(&target_abs)
+                        .map_err(|e| IndexError::Io(e.to_string()))
+                        .and_then(|sig| state.index.cache_digest(&target_rel, &sig, &copy.digest));
+                    if let Err(e) = cache {
+                        let _ = state.emit_run_error("INDEX_UPDATE_FAILED", e.to_string());
+                        return false;
+                    }
+                    return cont;
+                }
+                // Move mode: cache the destination digest first so the index
+                // reflects the published copy before the source is removed.
+                // A caching failure keeps the source in place.
                 let cache = signature_of_regular_file(&target_abs)
                     .map_err(|e| IndexError::Io(e.to_string()))
                     .and_then(|sig| state.index.cache_digest(&target_rel, &sig, &copy.digest));
@@ -1183,6 +1342,38 @@ fn copy_real(
                     let _ = state.emit_run_error("INDEX_UPDATE_FAILED", e.to_string());
                     return false;
                 }
+                let record = ItemRecord {
+                    source: source_relative.to_path_buf(),
+                    status: ItemStatus::Moved {
+                        target: target_rel.clone(),
+                        provenance: date.provenance,
+                    },
+                    size_bytes: copy.size_bytes,
+                };
+                let cont = state.emit_item(&record);
+                if !cont {
+                    // The report could not be written: keep the source.
+                    return false;
+                }
+                // Remove the source only after the copy was published,
+                // cached, and reported; never rename, never delete
+                // directories.
+                if let Err(e) = verify_and_remove_source(source_abs, source_sig) {
+                    let (code, detail) = match e {
+                        SourceRemoveError::Changed(m) => ("SOURCE_CHANGED_BEFORE_DELETE", m),
+                        SourceRemoveError::Delete(m) => ("SOURCE_DELETE_FAILED", m),
+                        SourceRemoveError::Sync(m) => ("SOURCE_SYNC_FAILED", m),
+                    };
+                    let message = format!(
+                        "{detail} (verified destination copy kept at {})",
+                        target_rel.display()
+                    );
+                    if !state.emit_run_error(code, message) {
+                        return false;
+                    }
+                }
+                // Processing continues; the run exits partial-error because
+                // of any recorded source-removal error.
                 return cont;
             }
             Err(TransferError::TargetExists(_)) => {
@@ -1320,14 +1511,14 @@ fn copy_real(
                     );
                 }
                 if is_duplicate {
-                    let rec = ItemRecord {
-                        source: source_relative.to_path_buf(),
-                        status: ItemStatus::Duplicate {
-                            existing: target_rel.clone(),
-                        },
-                        size_bytes: source_sig.size_bytes,
-                    };
-                    return state.emit_item(&rec);
+                    return emit_duplicate_outcome(
+                        state,
+                        source_relative,
+                        source_abs,
+                        source_sig,
+                        target_rel.clone(),
+                        source_sig.size_bytes,
+                    );
                 }
                 // Not a duplicate: retry with the next free suffix.
                 match state
@@ -1405,11 +1596,14 @@ fn process_media(
     state.timings.duplicate_detection += dup_start.elapsed();
     let preflight_digest = match dup {
         Ok(DuplicateOutcome::Duplicate { existing }) => {
-            return state.emit_item(&ItemRecord {
-                source: source_relative.to_path_buf(),
-                status: ItemStatus::Duplicate { existing },
-                size_bytes: size,
-            });
+            return emit_duplicate_outcome(
+                state,
+                source_relative,
+                &source_abs,
+                &source_sig,
+                existing,
+                size,
+            );
         }
         Ok(DuplicateOutcome::Unique { preflight_digest }) => preflight_digest,
         Err(DuplicateError::Index(e)) => {
@@ -2083,7 +2277,12 @@ fn group_photo_plans(
 /// broken by the earlier member in `members` order, and emit the ranked
 /// selection as a [`BestShotRecord`]. Smart additionally scores each decoded
 /// frame with the bundled face analysis, falling back to the basic technical
-/// score when the models are unavailable.
+/// score when the models are unavailable; on smart success the frame carries
+/// compact per-face log lines in its [`BestShotFrameRecord::face_details`].
+// The `scored` tuple carries (pos, idx, score, confidence, reasons,
+// face_details) for one member; a struct would add no clarity over the
+// positional tuple used throughout this selection loop.
+#[allow(clippy::type_complexity)]
 fn select_best_member(
     state: &mut EngineState<'_>,
     provider: &dyn MetadataProvider,
@@ -2107,8 +2306,9 @@ fn select_best_member(
     // `plans` is never borrowed across the analysis.
     let mode = state.prepared.best_shot_mode;
     let profile = state.prepared.best_shot_profile;
-    // (member position, plan index, score, confidence, reasons)
-    let mut scored: Vec<(usize, usize, f64, f64, Vec<String>)> = Vec::with_capacity(members.len());
+    // (member position, plan index, score, confidence, reasons, face_details)
+    let mut scored: Vec<(usize, usize, f64, f64, Vec<String>, Vec<String>)> =
+        Vec::with_capacity(members.len());
     for (pos, &idx) in members.iter().enumerate() {
         let (source_abs, raw, features) = match &plans[idx].1 {
             PhotoPlan::Pending { photo, .. } => (
@@ -2121,11 +2321,20 @@ fn select_best_member(
         let start = Instant::now();
         let img = provider.best_shot_image(&source_abs, &raw).unwrap_or(None);
         state.timings.metadata_extraction += start.elapsed();
-        let (score, confidence, reasons) = if let Some(img) = img {
+        let (score, confidence, reasons, face_details) = if let Some(img) = img {
             let bs = analyze_basic_image(&img, profile);
             if mode == BestShotMode::Smart {
                 match analyze_smart_image(&img, profile, &bs) {
-                    Ok(sa) => (sa.score, sa.confidence, sa.reasons),
+                    Ok(sa) => (
+                        sa.score,
+                        sa.confidence,
+                        sa.reasons,
+                        sa.face_details
+                            .iter()
+                            .enumerate()
+                            .map(|(i, d)| format!("face {}: {}", i + 1, d.format_log()))
+                            .collect::<Vec<_>>(),
+                    ),
                     Err(e) => (
                         bs.score,
                         (bs.confidence * 0.5).clamp(0.0, 1.0),
@@ -2135,30 +2344,37 @@ fn select_best_member(
                                 "smart analysis unavailable; technical fallback: {e}"
                             )))
                             .collect(),
+                        Vec::new(),
                     ),
                 }
             } else {
-                (bs.score, bs.confidence, bs.reasons)
+                (bs.score, bs.confidence, bs.reasons, Vec::new())
             }
         } else if let Some(f) = features {
             let bs = basic_from_quality(&f.quality, profile);
             if mode == BestShotMode::Smart {
                 let mut reasons = bs.reasons;
                 reasons.push("smart model requires decoded image; technical fallback".to_string());
-                (bs.score, (bs.confidence * 0.5).clamp(0.0, 1.0), reasons)
+                (
+                    bs.score,
+                    (bs.confidence * 0.5).clamp(0.0, 1.0),
+                    reasons,
+                    Vec::new(),
+                )
             } else {
-                (bs.score, bs.confidence, bs.reasons)
+                (bs.score, bs.confidence, bs.reasons, Vec::new())
             }
         } else if mode == BestShotMode::Smart {
             (
                 0.0,
                 0.0,
                 vec!["no analysis data; smart analysis unavailable".to_string()],
+                Vec::new(),
             )
         } else {
-            (0.0, 0.0, vec!["no analysis data".to_string()])
+            (0.0, 0.0, vec!["no analysis data".to_string()], Vec::new())
         };
-        scored.push((pos, idx, score, confidence, reasons));
+        scored.push((pos, idx, score, confidence, reasons, face_details));
     }
 
     // Highest score wins; ties keep the earlier member in `members` order.
@@ -2181,7 +2397,7 @@ fn select_best_member(
     } {
         let ranked: Vec<BestShotFrameRecord> = scored
             .into_iter()
-            .map(|(_, idx, score, confidence, mut reasons)| {
+            .map(|(_, idx, score, confidence, mut reasons, face_details)| {
                 if idx == best {
                     reasons.push(format!("top-ranked of {} frame(s) in group", members.len()));
                 }
@@ -2190,6 +2406,7 @@ fn select_best_member(
                     score,
                     confidence,
                     reasons,
+                    face_details,
                 }
             })
             .collect();
@@ -2324,7 +2541,67 @@ fn execute_photo_plan(
     // needed to execute a planned entry.
     let _ = &provider;
     match plan {
-        PhotoPlan::Item(record) => state.emit_item(&record),
+        PhotoPlan::Item(record) => {
+            // With source cleanup enabled, a duplicate found during planning
+            // is revalidated at execution: the destination duplicate may be
+            // gone and the source may have changed since planning.
+            if state.prepared.clean_source_duplicates
+                && matches!(record.status, ItemStatus::Duplicate { .. })
+            {
+                let source_relative = record.source.clone();
+                let size_bytes = record.size_bytes;
+                let source_abs = state.prepared.source_root.join(&source_relative);
+                let source_sig = match signature_of_regular_file(&source_abs) {
+                    Ok(s) => s,
+                    // The source cannot be revalidated: emit the planned
+                    // duplicate record without deleting anything.
+                    Err(_) => return state.emit_item(&record),
+                };
+                let dup_start = Instant::now();
+                let dup = check_duplicate(
+                    &state.prepared.destination_root,
+                    &source_abs,
+                    &source_sig,
+                    &mut state.index,
+                    state.prepared.verify_duplicates,
+                    &mut state.diagnostics,
+                );
+                state.timings.duplicate_detection += dup_start.elapsed();
+                match dup {
+                    Ok(DuplicateOutcome::Duplicate { existing }) => emit_duplicate_outcome(
+                        state,
+                        &source_relative,
+                        &source_abs,
+                        &source_sig,
+                        existing,
+                        size_bytes,
+                    ),
+                    Ok(DuplicateOutcome::Unique { .. }) => emit_failed(
+                        state,
+                        &source_relative,
+                        "CANDIDATE_CHANGED",
+                        "Duplicate no longer confirmed at execution; source kept".to_string(),
+                        size_bytes,
+                    ),
+                    Err(DuplicateError::Index(e)) => {
+                        let _ = state.emit_run_error(e.code(), e.to_string());
+                        false
+                    }
+                    Err(e) => {
+                        let code = match &e {
+                            DuplicateError::SourceChanged(_) => "SOURCE_CHANGED",
+                            DuplicateError::CandidateChanged(_) => "CANDIDATE_CHANGED",
+                            DuplicateError::Io(_) => "DUPLICATE_CHECK_FAILED",
+                            // Unreachable: the Index variant is handled above.
+                            DuplicateError::Index(_) => "INDEX_ERROR",
+                        };
+                        emit_failed(state, &source_relative, code, e.to_string(), size_bytes)
+                    }
+                }
+            } else {
+                state.emit_item(&record)
+            }
+        }
         PhotoPlan::Pending { photo, role } => {
             // Recheck the source against the destination index: files may
             // have changed between planning and execution. A duplicate
@@ -2341,11 +2618,14 @@ fn execute_photo_plan(
             state.timings.duplicate_detection += dup_start.elapsed();
             let preflight = match dup {
                 Ok(DuplicateOutcome::Duplicate { existing }) => {
-                    return state.emit_item(&ItemRecord {
-                        source: photo.source_relative.clone(),
-                        status: ItemStatus::Duplicate { existing },
-                        size_bytes: photo.source_sig.size_bytes,
-                    });
+                    return emit_duplicate_outcome(
+                        state,
+                        &photo.source_relative,
+                        &photo.source_abs,
+                        &photo.source_sig,
+                        existing,
+                        photo.source_sig.size_bytes,
+                    );
                 }
                 Ok(DuplicateOutcome::Unique { preflight_digest }) => {
                     preflight_digest.or(photo.preflight_digest)
@@ -2489,6 +2769,7 @@ pub fn execute(
             summary: RunSummary {
                 status: RunStatus::PartialError,
                 dry_run: prepared.dry_run,
+                operation: prepared.mode,
                 counters,
                 diagnostics,
                 timings,
@@ -2521,6 +2802,7 @@ pub fn execute(
                     summary: RunSummary {
                         status: RunStatus::PartialError,
                         dry_run: prepared.dry_run,
+                        operation: prepared.mode,
                         counters,
                         diagnostics,
                         timings,
@@ -2688,6 +2970,7 @@ pub fn execute(
         summary: RunSummary {
             status,
             dry_run: prepared.dry_run,
+            operation: prepared.mode,
             counters: state.counters,
             diagnostics: state.diagnostics,
             timings: state.timings,
@@ -2702,7 +2985,7 @@ pub fn execute(
 mod tests_support {
     #![allow(unused_imports)]
     use super::*;
-    use crate::config::{LogLevel, MissingDatePolicy};
+    use crate::config::{LogLevel, MissingDatePolicy, OperationMode};
     use crate::metadata::{lowercase_extension, MetadataError, MetadataProvider, RawMetadata};
     use crate::report::{BestShotRecord, ItemRecord, RunErrorRecord};
     use crate::template::NameTemplate;
@@ -2727,11 +3010,13 @@ mod tests_support {
             destination: destination.to_path_buf(),
             dry_run,
             verify_duplicates: false,
+            clean_source_duplicates: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,
             log_level: LogLevel::Info,
             missing_date: MissingDatePolicy::Skip,
+            mode: OperationMode::Copy,
             template: default_template(),
             burst_window_seconds: 2.0,
             burst_threshold: 12,
@@ -2740,7 +3025,8 @@ mod tests_support {
         }
     }
 
-    /// Extension-derived file type; `date` fills the EXIF and QuickTime date fields.
+    /// Extension-derived file type; `date` fills the EXIF and QuickTime date
+    /// fields, or the AVI RIFF `DateCreated` field for AVI files.
     pub fn raw_for(path: &Path, date: Option<&str>) -> RawMetadata {
         let file_type = match lowercase_extension(path).as_deref() {
             Some("jpg") | Some("jpeg") => "JPEG",
@@ -2752,6 +3038,7 @@ mod tests_support {
             Some("mov") => "MOV",
             Some("mp4") => "MP4",
             Some("m4v") => "M4V",
+            Some("avi") => "AVI",
             _ => "JPEG",
         };
         let mut raw = RawMetadata {
@@ -2759,10 +3046,35 @@ mod tests_support {
             ..RawMetadata::default()
         };
         if let Some(date) = date {
-            raw.exif_datetime_original = Some(date.to_string());
-            raw.quicktime_keys_creation_date = Some(date.to_string());
+            if file_type == "AVI" {
+                raw.riff_date_created = Some(date.to_string());
+            } else {
+                raw.exif_datetime_original = Some(date.to_string());
+                raw.quicktime_keys_creation_date = Some(date.to_string());
+            }
         }
         raw
+    }
+
+    /// An AVI fixture date must reach `select_capture_date` as the RIFF
+    /// candidate rather than the QuickTime fields.
+    #[test]
+    fn raw_for_avi_date_selects_riff_provenance() {
+        let raw = raw_for(Path::new("clip.avi"), Some("2012:09:09 07:36:11"));
+        assert_eq!(raw.file_type.as_deref(), Some("AVI"));
+        assert!(raw.quicktime_keys_creation_date.is_none());
+        let got = crate::metadata::select_capture_date(
+            crate::metadata::MediaKind::Video,
+            &raw,
+            MissingDatePolicy::Skip,
+            None,
+        )
+        .expect("riff date");
+        assert_eq!(
+            got.provenance,
+            crate::metadata::DateProvenance::RiffDateCreated
+        );
+        assert_eq!(got.offset, None);
     }
 
     /// Type alias for the boxed metadata handler used by test providers.
@@ -3430,7 +3742,7 @@ mod tests_dry_run {
 mod tests_cancel_report {
     use super::tests_support::*;
     use super::*;
-    use crate::config::{LogLevel, MissingDatePolicy};
+    use crate::config::{LogLevel, MissingDatePolicy, OperationMode};
     use crate::report::{ItemStatus, RunStatus};
     use std::fs;
     use std::io;
@@ -3532,11 +3844,13 @@ mod tests_cancel_report {
             destination_root: root.join("notdir"),
             dry_run: false,
             verify_duplicates: false,
+            clean_source_duplicates: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,
             log_level: LogLevel::Info,
             missing_date: MissingDatePolicy::Skip,
+            mode: OperationMode::Copy,
             template: default_template(),
             burst_window_seconds: 2.0,
             burst_threshold: 12,
@@ -5176,5 +5490,556 @@ mod tests_events {
             .items
             .iter()
             .all(|r| matches!(r.status, ItemStatus::WouldTransfer { .. })));
+    }
+}
+
+#[cfg(test)]
+mod tests_move {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    /// Standard options switched to move mode.
+    fn move_options(source: &Path, dest: &Path, dry_run: bool) -> RunOptions {
+        let mut opts = options(source, dest, dry_run);
+        opts.mode = OperationMode::Move;
+        opts
+    }
+
+    /// Visual features for burst tests: one perceptual hash and a quality
+    /// score, mirroring the fixture helper in `tests_burst_enhanced`.
+    fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
+        crate::burst::VisualFeatures {
+            hash,
+            quality: crate::burst::Quality {
+                sharpness: score,
+                exposure: 1.0,
+                resolution: 100,
+                score,
+            },
+        }
+    }
+
+    /// Count regular files under `dir`, skipping the index state directory.
+    /// A missing directory counts as zero.
+    fn media_count(dir: &Path) -> usize {
+        if !dir.exists() {
+            return 0;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
+                    count += media_count(&path);
+                }
+            } else {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn move_mode_removes_source_after_verified_copy() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/photo.jpg", b"move-me");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = move_options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 1);
+        assert_eq!(c.moved, 1);
+        assert_eq!(c.transferred, 0);
+        assert_eq!(c.bytes_transferred, 7);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Moved {
+                target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+        assert!(sink.run_errors.is_empty());
+
+        // The source is gone and the destination holds the verified copy.
+        assert!(!source.join("a/photo.jpg").exists());
+        assert_eq!(
+            fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg")).unwrap(),
+            b"move-me"
+        );
+    }
+
+    #[test]
+    fn move_dry_run_reports_would_move_and_keeps_source() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/photo.jpg", b"move-me");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = move_options(&source, &dest, true);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 1);
+        assert_eq!(c.would_move, 1);
+        assert_eq!(c.moved, 0);
+        assert_eq!(c.bytes_planned, 7);
+        assert_eq!(c.bytes_transferred, 0);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::WouldMove {
+                target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into(),
+                provenance: DateProvenance::ExifOriginal,
+            }
+        );
+
+        // Planning deletes nothing: the source stays and no media is written.
+        assert_eq!(fs::read(source.join("a/photo.jpg")).unwrap(), b"move-me");
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    #[test]
+    fn move_leaves_duplicate_source_in_place() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"dup");
+        write_file(&source, "b/two.jpg", b"dup");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = move_options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.moved, c.duplicates), (2, 1, 1));
+        assert!(c.arithmetic_valid());
+
+        // The first (sorted) file moved and its source is gone; the second
+        // identical file was skipped as a duplicate and its source stays.
+        assert!(!source.join("a/one.jpg").exists());
+        assert!(source.join("b/two.jpg").is_file());
+
+        // Exactly one file was published to the destination.
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    #[test]
+    fn move_leaves_burst_skipped_source_in_place() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"1");
+        write_file(&source, "b/two.jpg", b"2");
+        let dest = dir.path().join("Events");
+        // Same camera, timestamps one second apart, identical perceptual
+        // hashes: the two photos form one inferred burst group.
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "one.jpg" {
+                    "2012:09:09 07:36:10"
+                } else {
+                    "2012:09:09 07:36:11"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|_p: &Path| Some(feat(0, 1.0)));
+        let opts = move_options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.moved, c.bursts), (2, 1, 1));
+        assert_eq!(c.bytes_transferred, 1);
+        assert!(c.arithmetic_valid());
+
+        // Exactly one burst member moved (its source removed); the skipped
+        // member's source stays in place.
+        let a_gone = !source.join("a/one.jpg").exists();
+        let b_gone = !source.join("b/two.jpg").exists();
+        assert_ne!(a_gone, b_gone, "exactly one burst member should move");
+        let kept = if a_gone { "b/two.jpg" } else { "a/one.jpg" };
+        assert!(source.join(kept).is_file(), "kept source is missing");
+
+        // Only the kept frame was published to the destination.
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    #[test]
+    fn move_delete_failure_keeps_copy_and_reports_error() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/photo.jpg", b"move-me");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = move_options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+
+        // Make the source's parent directory read-only so removal fails.
+        let a_dir = source.join("a");
+        fs::set_permissions(&a_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        fs::set_permissions(&a_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        assert_eq!(res.summary.counters.moved, 1);
+
+        // The item is reported as moved despite the removal failure.
+        assert!(sink
+            .items
+            .iter()
+            .any(|i| matches!(i.status, ItemStatus::Moved { .. })));
+        assert_eq!(sink.run_errors.len(), 1);
+        assert_eq!(sink.run_errors[0].code, "SOURCE_DELETE_FAILED");
+        assert!(sink.run_errors[0]
+            .message
+            .contains("verified destination copy kept at"));
+
+        // The verified copy stays and the undeletable source stays.
+        assert_eq!(
+            fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg")).unwrap(),
+            b"move-me"
+        );
+        assert!(source.join("a/photo.jpg").exists());
+    }
+
+    #[test]
+    fn verify_and_remove_source_detects_changed_source() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("f.jpg");
+        write_file(dir.path(), "f.jpg", b"one");
+        let sig = signature_of_regular_file(&path).unwrap();
+
+        // Overwrite with different content: the re-check must refuse
+        // deletion and leave the file in place.
+        fs::write(&path, b"two").unwrap();
+        let err = verify_and_remove_source(&path, &sig).unwrap_err();
+        assert!(
+            matches!(err, SourceRemoveError::Changed(_)),
+            "expected Changed, got {err:?}"
+        );
+        assert!(path.exists(), "changed source must not be removed");
+
+        // With a matching signature the file is removed.
+        fs::write(&path, b"three").unwrap();
+        let sig = signature_of_regular_file(&path).unwrap();
+        verify_and_remove_source(&path, &sig).unwrap();
+        assert!(!path.exists(), "verified source must be removed");
+    }
+}
+
+#[cfg(test)]
+mod tests_clean_duplicates {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
+    use crate::report::{ItemStatus, RunStatus};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    /// Visual features for burst tests: one perceptual hash and a quality
+    /// score, mirroring the fixture helper in `tests_move`.
+    fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
+        crate::burst::VisualFeatures {
+            hash,
+            quality: crate::burst::Quality {
+                sharpness: score,
+                exposure: 1.0,
+                resolution: 100,
+                score,
+            },
+        }
+    }
+
+    /// Count regular files under `dir`, skipping the index state directory.
+    /// A missing directory counts as zero.
+    fn media_count(dir: &Path) -> usize {
+        if !dir.exists() {
+            return 0;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
+                    count += media_count(&path);
+                }
+            } else {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn clean_source_duplicates_removes_verified_duplicate_from_planning() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"dup");
+        write_file(&source, "b/two.jpg", b"dup");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, false);
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.duplicates_removed, 1);
+        assert_eq!(c.would_remove_duplicate, 0);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 2);
+        // The copy target is the EXIF-derived timestamp path under the
+        // year/month/day template.
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: target.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::DuplicateRemoved {
+                existing: target.into()
+            }
+        );
+
+        // Copy mode: the copied source stays; the duplicate source is
+        // removed after its content is verified against the destination.
+        assert!(source.join("a/one.jpg").is_file());
+        assert!(!source.join("b/two.jpg").exists());
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    #[test]
+    fn clean_source_duplicates_keep_bursts_process_media_path() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"dup");
+        write_file(&source, "b/two.jpg", b"dup");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, false);
+        opts.skip_bursts = false;
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.duplicates_removed, 1);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 2);
+        let target = match &sink.items[0].status {
+            ItemStatus::Transferred { target, .. } => target.clone(),
+            other => panic!("expected Transferred, got {other:?}"),
+        };
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::DuplicateRemoved { existing: target }
+        );
+
+        assert!(source.join("a/one.jpg").is_file());
+        assert!(!source.join("b/two.jpg").exists());
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    #[test]
+    fn clean_source_duplicates_dry_run_leaves_sources() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"dup");
+        write_file(&source, "b/two.jpg", b"dup");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, true);
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.would_transfer, 1);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.would_remove_duplicate, 1);
+        assert_eq!(c.duplicates_removed, 0);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 2);
+        assert!(matches!(
+            sink.items[0].status,
+            ItemStatus::WouldTransfer { .. }
+        ));
+        assert!(matches!(
+            sink.items[1].status,
+            ItemStatus::WouldRemoveDuplicate { .. }
+        ));
+
+        // A dry run deletes nothing and writes no media.
+        assert!(source.join("a/one.jpg").is_file());
+        assert!(source.join("b/two.jpg").is_file());
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    #[test]
+    fn clean_source_duplicates_does_not_remove_burst_skipped_source() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"1");
+        write_file(&source, "b/two.jpg", b"2");
+        let dest = dir.path().join("Events");
+        // Same camera, timestamps one second apart, identical perceptual
+        // hashes: the two photos form one inferred burst group.
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let date = if name == "one.jpg" {
+                    "2012:09:09 07:36:10"
+                } else {
+                    "2012:09:09 07:36:11"
+                };
+                let mut raw = raw_for(p, Some(date));
+                raw.camera_make = Some("Cam".into());
+                raw.camera_model = Some("ModelX".into());
+                Ok(raw)
+            }))
+            .with_visual(|_p: &Path| Some(feat(0, 1.0)));
+        let mut opts = options(&source, &dest, false);
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.bursts, 1);
+        assert_eq!(c.duplicates_removed, 0);
+        assert!(c.arithmetic_valid());
+
+        // Exactly one transferred frame and one burst-skipped frame.
+        assert_eq!(sink.items.len(), 2);
+        assert!(sink
+            .items
+            .iter()
+            .any(|i| matches!(i.status, ItemStatus::Transferred { .. })));
+        assert!(sink
+            .items
+            .iter()
+            .any(|i| matches!(i.status, ItemStatus::Burst { .. })));
+
+        // Copy mode: the burst-skipped source is not a duplicate and stays.
+        assert!(source.join("a/one.jpg").is_file());
+        assert!(source.join("b/two.jpg").is_file());
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_source_duplicates_delete_failure_keeps_source_and_reports_error() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a/one.jpg", b"dup");
+        write_file(&source, "b/two.jpg", b"dup");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, false);
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+
+        // Make the duplicate source's parent directory read-only so removal
+        // fails; restore permissions before the temp directory is cleaned up.
+        let b_dir = source.join("b");
+        fs::set_permissions(&b_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        fs::set_permissions(&b_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.duplicates_removed, 0);
+        assert!(c.arithmetic_valid());
+
+        // The duplicate is reported as a plain Duplicate, not removed.
+        assert_eq!(sink.items.len(), 2);
+        assert!(matches!(
+            sink.items[0].status,
+            ItemStatus::Transferred { .. }
+        ));
+        assert!(matches!(sink.items[1].status, ItemStatus::Duplicate { .. }));
+        assert_eq!(sink.run_errors.len(), 1);
+        assert_eq!(sink.run_errors[0].code, "SOURCE_DELETE_FAILED");
+        assert!(sink.run_errors[0]
+            .message
+            .contains("existing destination copy kept at"));
+
+        // The verified destination copy stays and the undeletable source stays.
+        assert_eq!(media_count(&dest), 1);
+        assert!(source.join("b/two.jpg").exists());
     }
 }

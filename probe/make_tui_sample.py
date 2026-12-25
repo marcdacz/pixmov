@@ -42,7 +42,7 @@ logo = [
     "█   ███ █ █ █ █ █▄█  █ ",
 ]
 info = [
-    colored("v0.1.0", "cyan") + "  REAL  " + colored("Phase:", "dim") + " Processing",
+    colored("v0.1.0", "cyan") + "  " + colored("COPY", "cyan") + "  REAL  " + colored("Phase:", "dim") + " Processing",
     colored("Source:", "dim") + " /Volumes/2TB LaCie/Pictures/Camera Roll",
     colored("Dest:  ", "dim") + " /Volumes/2TB Dock/Photos",
 ]

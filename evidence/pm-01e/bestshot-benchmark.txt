@@ -1,2 +1,2 @@
-basic: runs=5 median=1.76s min=1.76s max=1.87s p95=1.87s peak_rss=90.8MB selected=f9.jpg score=59.0
-smart: runs=5 median=2.66s min=2.62s max=2.78s p95=2.78s peak_rss=187.7MB selected=f9.jpg score=86.3
+basic: runs=5 median=1.70s min=1.70s max=1.71s p95=1.71s peak_rss=90.9MB selected=f9.jpg score=59.0
+smart: runs=5 median=2.48s min=2.47s max=2.52s p95=2.52s peak_rss=188.1MB selected=f0.jpg score=93.0

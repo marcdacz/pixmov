@@ -24,7 +24,7 @@ pub enum MediaKind {
 pub fn classify_extension(ext: &str) -> Option<MediaKind> {
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" | "png" | "heic" | "heif" | "tif" | "tiff" | "dng" => Some(MediaKind::Photo),
-        "mov" | "mp4" | "m4v" => Some(MediaKind::Video),
+        "mov" | "mp4" | "m4v" | "avi" => Some(MediaKind::Video),
         _ => None,
     }
 }
@@ -56,6 +56,8 @@ pub enum DateProvenance {
     QuicktimeUserdata,
     /// QuickTime/MP4 creation date without timezone information.
     QuicktimeUnzoned,
+    /// AVI/RIFF `RIFF:DateCreated`.
+    RiffDateCreated,
     /// File modification time, interpreted as local wall time.
     MtimeLocal,
     /// File modification time, interpreted as UTC.
@@ -72,6 +74,7 @@ impl DateProvenance {
             Self::QuicktimeKeys => "quicktime-keys",
             Self::QuicktimeUserdata => "quicktime-userdata",
             Self::QuicktimeUnzoned => "quicktime-unzoned",
+            Self::RiffDateCreated => "riff-datecreated",
             Self::MtimeLocal => "mtime-local",
             Self::MtimeUtc => "mtime-utc",
         }
@@ -141,6 +144,8 @@ pub struct RawMetadata {
     pub quicktime_userdata_datetime_original: Option<String>,
     /// QuickTime `CreateDate` atom value.
     pub quicktime_create_date: Option<String>,
+    /// AVI/Riff `RIFF:DateCreated`.
+    pub riff_date_created: Option<String>,
     /// Camera manufacturer (`IFD0:Make`), used for burst grouping.
     pub camera_make: Option<String>,
     /// Camera model (`IFD0:Model`), used for burst grouping.
@@ -365,7 +370,8 @@ pub fn parse_valid_date(
 /// hint), then XMP `DateTimeOriginal`, then EXIF `CreateDate`. Video
 /// precedence: QuickTime keys `CreationDate`, then userdata
 /// `DateTimeOriginal`, then `CreateDate`; a QuickTime date with no parsed
-/// offset is recorded as [`DateProvenance::QuicktimeUnzoned`]. Invalid or
+/// offset is recorded as [`DateProvenance::QuicktimeUnzoned`], then AVI/RIFF
+/// `DateCreated` as [`DateProvenance::RiffDateCreated`]. Invalid or
 /// placeholder fields fall through to the next candidate. When no date is
 /// usable, `Skip` yields `None`, `Mtime` falls back to the file
 /// modification time as local wall time
@@ -405,27 +411,33 @@ pub fn select_capture_date(
             Some((datetime, offset, provenance))
         })
         .next(),
-        MediaKind::Video => [
-            (
-                raw.quicktime_keys_creation_date.as_deref(),
-                Some(DateProvenance::QuicktimeKeys),
-            ),
-            (
-                raw.quicktime_userdata_datetime_original.as_deref(),
-                Some(DateProvenance::QuicktimeUserdata),
-            ),
-            (raw.quicktime_create_date.as_deref(), None),
-        ]
-        .into_iter()
-        .filter_map(|(value, offset_prov)| {
-            let (datetime, offset) = parse_valid_date(value?, None)?;
-            let provenance = match offset_prov {
-                Some(prov) if offset.is_some() => prov,
-                _ => DateProvenance::QuicktimeUnzoned,
-            };
-            Some((datetime, offset, provenance))
-        })
-        .next(),
+        MediaKind::Video => {
+            let quicktime = [
+                (
+                    raw.quicktime_keys_creation_date.as_deref(),
+                    Some(DateProvenance::QuicktimeKeys),
+                ),
+                (
+                    raw.quicktime_userdata_datetime_original.as_deref(),
+                    Some(DateProvenance::QuicktimeUserdata),
+                ),
+                (raw.quicktime_create_date.as_deref(), None),
+            ]
+            .into_iter()
+            .filter_map(|(value, offset_prov)| {
+                let (datetime, offset) = parse_valid_date(value?, None)?;
+                let provenance = match offset_prov {
+                    Some(prov) if offset.is_some() => prov,
+                    _ => DateProvenance::QuicktimeUnzoned,
+                };
+                Some((datetime, offset, provenance))
+            })
+            .next();
+            quicktime.or_else(|| {
+                let (datetime, offset) = parse_valid_date(raw.riff_date_created.as_deref()?, None)?;
+                Some((datetime, offset, DateProvenance::RiffDateCreated))
+            })
+        }
     };
 
     if let Some((datetime, offset, provenance)) = parsed {
@@ -485,6 +497,7 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
         quicktime_keys_creation_date: field("Keys:CreationDate"),
         quicktime_userdata_datetime_original: field("UserData:DateTimeOriginal"),
         quicktime_create_date: field("QuickTime:CreateDate"),
+        riff_date_created: field("RIFF:DateCreated"),
         camera_make: field("IFD0:Make"),
         camera_model: field("IFD0:Model"),
         subsec_time_original: field("ExifIFD:SubSecTimeOriginal"),
@@ -514,6 +527,7 @@ pub fn validate_media_format(
         Some("mov") => "MOV",
         Some("mp4") => "MP4",
         Some("m4v") => "M4V",
+        Some("avi") => "AVI",
         _ => {
             return Err(MetadataError::InvalidMedia {
                 path: path.display().to_string(),
@@ -608,6 +622,7 @@ impl MetadataProvider for ExifToolProvider {
             .arg("-Keys:CreationDate")
             .arg("-UserData:DateTimeOriginal")
             .arg("-QuickTime:CreateDate")
+            .arg("-RIFF:DateCreated")
             .arg("-Make")
             .arg("-Model")
             .arg("-SubSecTimeOriginal")
@@ -676,7 +691,7 @@ mod tests_classify {
         for ext in ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng"] {
             assert_eq!(classify_extension(ext), Some(MediaKind::Photo), "ext {ext}");
         }
-        for ext in ["mov", "mp4", "m4v"] {
+        for ext in ["mov", "mp4", "m4v", "avi"] {
             assert_eq!(classify_extension(ext), Some(MediaKind::Video), "ext {ext}");
         }
         assert_eq!(classify_extension("JPG"), Some(MediaKind::Photo));
@@ -689,6 +704,7 @@ mod tests_classify {
     fn classify_path_cases() {
         assert_eq!(classify_path(Path::new("a/B.JPG")), Some(MediaKind::Photo));
         assert_eq!(classify_path(Path::new("x.MP4")), Some(MediaKind::Video));
+        assert_eq!(classify_path(Path::new("y.AVI")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("noext")), None);
         assert_eq!(classify_path(Path::new("a.b.c")), None);
     }
@@ -711,6 +727,7 @@ mod tests_classify {
             (DateProvenance::QuicktimeKeys, "quicktime-keys"),
             (DateProvenance::QuicktimeUserdata, "quicktime-userdata"),
             (DateProvenance::QuicktimeUnzoned, "quicktime-unzoned"),
+            (DateProvenance::RiffDateCreated, "riff-datecreated"),
             (DateProvenance::MtimeLocal, "mtime-local"),
             (DateProvenance::MtimeUtc, "mtime-utc"),
         ];
@@ -1029,6 +1046,73 @@ mod tests_select {
         );
         assert_eq!(select(MediaKind::Video, &video(None, None, None)), None);
     }
+
+    fn riff(value: Option<&str>) -> RawMetadata {
+        RawMetadata {
+            riff_date_created: value.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn video_riff_date_created_fallback() {
+        // A RIFF-only date selects RiffDateCreated with no offset, even
+        // though the value carries no zone information.
+        let got = select(MediaKind::Video, &riff(Some("2012:09:09 07:36:11"))).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, got.offset),
+            (
+                DateProvenance::RiffDateCreated,
+                dt(2012, 9, 9, 7, 36, 11),
+                None
+            )
+        );
+        // An embedded offset is still parsed but the provenance stays
+        // RiffDateCreated.
+        let got = select(MediaKind::Video, &riff(Some("2012:09:09 07:36:11+08:00"))).unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::RiffDateCreated, Some(28800))
+        );
+        // QuickTime candidates win over RIFF.
+        let raw = RawMetadata {
+            quicktime_keys_creation_date: Some("2013:04:05 06:07:08+09:00".to_string()),
+            riff_date_created: Some("2012:09:09 07:36:11".to_string()),
+            ..Default::default()
+        };
+        let got = select(MediaKind::Video, &raw).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::QuicktimeKeys,
+                dt(2013, 4, 5, 6, 7, 8),
+                Some(32400)
+            )
+        );
+        // A placeholder RIFF date is rejected like any other candidate.
+        assert_eq!(
+            select(MediaKind::Video, &riff(Some("0000:00:00 00:00:00"))),
+            None
+        );
+        assert_eq!(select(MediaKind::Video, &riff(Some("garbage"))), None);
+        // Missing or unusable RIFF dates fall through to the mtime policy.
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let got = select_capture_date(
+            MediaKind::Video,
+            &riff(Some("1970:01:01 00:00:00")),
+            MissingDatePolicy::MtimeUtc,
+            Some(t),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0))
+        );
+        assert_eq!(
+            select_capture_date(MediaKind::Video, &riff(None), MissingDatePolicy::Skip, None),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1044,6 +1128,7 @@ mod tests_json {
         "Keys:CreationDate": "2012:09:09 07:36:11+08:00",
         "UserData:DateTimeOriginal": "2012:09:09 07:36:11+08:00",
         "QuickTime:CreateDate": "2011:01:02 03:04:05",
+        "RIFF:DateCreated": "2012:09:09T07:36:11",
         "IFD0:Make": "Samsung",
         "IFD0:Model": "GT-N7105",
         "ExifIFD:SubSecTimeOriginal": "123456",
@@ -1081,6 +1166,10 @@ mod tests_json {
         assert_eq!(
             raw.quicktime_create_date.as_deref(),
             Some("2011:01:02 03:04:05")
+        );
+        assert_eq!(
+            raw.riff_date_created.as_deref(),
+            Some("2012:09:09T07:36:11")
         );
         assert_eq!(raw.camera_make.as_deref(), Some("Samsung"));
         assert_eq!(raw.camera_model.as_deref(), Some("GT-N7105"));
@@ -1169,6 +1258,7 @@ mod tests_json {
             ("a.mov", "MOV"),
             ("a.mp4", "MP4"),
             ("a.m4v", "M4V"),
+            ("a.avi", "AVI"),
         ] {
             assert!(
                 validate_media_format(Path::new(name), &raw_with(Some(ft))).is_ok(),
@@ -1182,6 +1272,10 @@ mod tests_json {
         match validate_media_format(Path::new("a.JPG"), &raw_with(Some("TXT"))) {
             Err(MetadataError::InvalidMedia { detected, .. }) => assert_eq!(detected, "TXT"),
             other => panic!("expected InvalidMedia with TXT, got {other:?}"),
+        }
+        match validate_media_format(Path::new("a.avi"), &raw_with(Some("MP4"))) {
+            Err(MetadataError::InvalidMedia { detected, .. }) => assert_eq!(detected, "MP4"),
+            other => panic!("expected InvalidMedia with MP4, got {other:?}"),
         }
         assert!(matches!(
             validate_media_format(Path::new("a.jpg"), &raw_with(None)),
@@ -1259,6 +1353,7 @@ mod tests_provider {
         assert!(cap.contains("-j -G1 -a -s"), "capture: {cap}");
         assert!(cap.contains(file.to_str().unwrap()), "capture: {cap}");
         assert!(cap.contains("-QuickTime:CreateDate"), "capture: {cap}");
+        assert!(cap.contains("-RIFF:DateCreated"), "capture: {cap}");
         assert!(cap.contains("-Make"), "capture: {cap}");
         assert!(cap.contains("-Model"), "capture: {cap}");
         assert!(cap.contains("-SubSecTimeOriginal"), "capture: {cap}");

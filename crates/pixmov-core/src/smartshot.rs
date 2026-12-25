@@ -13,7 +13,7 @@ use ort::{session::Session, value::Tensor};
 use crate::bestshot::{BasicScore, BestShotProfile};
 
 /// Version tag for the smart face scoring model.
-pub const SMART_MODEL_VERSION: &str = "smart-face-v1";
+pub const SMART_MODEL_VERSION: &str = "smart-face-v2";
 
 /// Embedded YuNet face-detection model (OpenCV Zoo `face_detection_yunet_2023mar`).
 const YUNET: &[u8] = include_bytes!("../models/face_detection_yunet_2023mar.onnx");
@@ -54,6 +54,80 @@ pub struct SmartAnalysis {
     pub reasons: Vec<String>,
     /// Number of faces used for scoring.
     pub faces: usize,
+    /// Per-face detail breakdown for the primary faces, sorted left to
+    /// right by face position. Empty on technical fallbacks.
+    pub face_details: Vec<FaceDetail>,
+}
+
+/// Per-face scoring detail exposed for logs and JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceDetail {
+    /// Face score in `[0.0, 100.0]`.
+    pub score: f64,
+    /// Face confidence in `[0.0, 1.0]`.
+    pub confidence: f64,
+    /// Sharpness component in `[0.0, 100.0]`.
+    pub sharpness: f64,
+    /// Eye-openness component in `[0.0, 100.0]`.
+    pub eyes: f64,
+    /// Mouth component in `[0.0, 100.0]`.
+    pub mouth: f64,
+    /// Per-face exposure component in `[0.0, 100.0]`.
+    pub exposure: f64,
+    /// Head-orientation component in `[0.0, 100.0]`.
+    pub orientation: f64,
+    /// Visibility component in `[0.0, 100.0]`.
+    pub visibility: f64,
+    /// True when the face yaw proxy exceeds the looking-away threshold.
+    pub looking_away: bool,
+    /// Human-readable observations for this face.
+    pub reasons: Vec<String>,
+}
+
+impl FaceDetail {
+    /// Compact one-line human-readable breakdown for logs/JSON.
+    pub fn format_log(&self) -> String {
+        let reasons: Vec<String> = self.reasons.iter().map(|r| escape_reason(r)).collect();
+        format!(
+            "score={} conf={} sharp={} eyes={} mouth={} expo={} orient={} vis={} looking_away={} reasons=[{}]",
+            fmt_component(self.score, 1),
+            fmt_component(self.confidence, 2),
+            fmt_component(self.sharpness, 1),
+            fmt_component(self.eyes, 1),
+            fmt_component(self.mouth, 1),
+            fmt_component(self.exposure, 1),
+            fmt_component(self.orientation, 1),
+            fmt_component(self.visibility, 1),
+            self.looking_away,
+            reasons.join("; ")
+        )
+    }
+}
+
+/// Escape delimiters and control characters so `FaceDetail::format_log`
+/// stays one compact line.
+fn escape_reason(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    for ch in reason.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ';' => out.push_str("\\;"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format a component value with fixed decimals; non-finite values print
+/// as zero so logs stay well-formed.
+fn fmt_component(value: f64, decimals: usize) -> String {
+    let safe = if value.is_finite() { value } else { 0.0 };
+    format!("{safe:.decimals$}")
 }
 
 /// Lazily initialized ONNX Runtime environment and model sessions.
@@ -114,9 +188,11 @@ impl FaceBox {
     }
 }
 
-/// A face-mesh-scored face: its box area plus quality metrics.
+/// A face-mesh-scored face: its box area, x-center and quality metrics.
 struct ScoredFace {
     area: f32,
+    /// Face-box center x in original image pixels.
+    x_center: f32,
     quality: FaceQuality,
 }
 
@@ -125,6 +201,20 @@ struct ScoredFace {
 struct FaceQuality {
     score: f64,
     confidence: f64,
+    /// Sharpness component in `[0.0, 100.0]`.
+    sharpness: f64,
+    /// Eye-openness component in `[0.0, 100.0]`.
+    eyes: f64,
+    /// Mouth component in `[0.0, 100.0]`.
+    mouth: f64,
+    /// Per-face exposure component in `[0.0, 100.0]`.
+    exposure: f64,
+    /// Head-orientation component in `[0.0, 100.0]`.
+    orientation: f64,
+    /// Visibility component in `[0.0, 100.0]`.
+    visibility: f64,
+    /// True when the yaw proxy exceeds the looking-away threshold.
+    looking_away: bool,
     reasons: Vec<String>,
 }
 
@@ -432,8 +522,76 @@ fn crop_laplacian_variance(crop: &[[f32; 3]]) -> f64 {
     (sum_sq / count - mean * mean).max(0.0)
 }
 
+/// Per-face exposure over the landmark bounding box inside the crop.
+///
+/// Pixels outside the bounding box (min/max x/y of all landmarks, clamped
+/// to the crop) are ignored; an empty point set falls back to the full crop.
+/// Returns `(score, mean_luma, highlights_clipped, shadow_crushed)` with
+/// score in `[0.0, 100.0]`, mean luma in `[0.0, 1.0]`, and the flags set
+/// when more than 10% of the region is blown highlights or crushed shadows.
+fn face_exposure_score(crop: &[[f32; 3]], points: &[[f32; 3]]) -> (f64, f64, bool, bool) {
+    let last = MESH_CROP - 1;
+    let (mut x0, mut x1, mut y0, mut y1) = (0, last, 0, last);
+    if !points.is_empty() {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in points {
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+        }
+        let lo = |v: f32| (v.floor() as i64).clamp(0, last as i64) as usize;
+        let hi = |v: f32| (v.ceil() as i64).clamp(0, last as i64) as usize;
+        let (nx0, nx1, ny0, ny1) = (lo(min_x), hi(max_x), lo(min_y), hi(max_y));
+        if nx0 <= nx1 && ny0 <= ny1 {
+            (x0, x1, y0, y1) = (nx0, nx1, ny0, ny1);
+        }
+    }
+
+    let mut sum = 0.0f64;
+    let mut clipped_hi = 0.0f64;
+    let mut crushed_lo = 0.0f64;
+    let mut count = 0.0f64;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let [r, g, b] = crop[y * MESH_CROP + x];
+            let luma = (f64::from(r) * 0.299 + f64::from(g) * 0.587 + f64::from(b) * 0.114) / 255.0;
+            sum += luma;
+            if luma >= 250.0 / 255.0 {
+                clipped_hi += 1.0;
+            }
+            if luma <= 5.0 / 255.0 {
+                crushed_lo += 1.0;
+            }
+            count += 1.0;
+        }
+    }
+
+    let mean = sum / count;
+    let hi_frac = clipped_hi / count;
+    let lo_frac = crushed_lo / count;
+    let mean_score = (1.0 - (mean - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+    let score =
+        (100.0 * mean_score * (1.0 - 0.7 * hi_frac) * (1.0 - 0.5 * lo_frac)).clamp(0.0, 100.0);
+    (score, mean, hi_frac > 0.10, lo_frac > 0.10)
+}
+
+/// Group gaze penalty: each fraction of primary faces looking away costs 8
+/// points, clamped to `[0.0, 100.0]`. No faces looking away leaves the
+/// score unchanged.
+fn group_gaze_penalty(score: f64, away_count: usize, total: usize) -> f64 {
+    if total == 0 {
+        return score.clamp(0.0, 100.0);
+    }
+    let fraction = away_count as f64 / total as f64;
+    (score - 8.0 * fraction).clamp(0.0, 100.0)
+}
+
 /// Compute per-face quality from mesh landmarks, detection confidence, the
-/// face crop and the frame's basic exposure.
+/// face crop and the frame's basic score (used for confidence).
 fn score_face(
     points: &[[f32; 3]],
     face: &FaceBox,
@@ -481,7 +639,8 @@ fn score_face(
     if roll_deg > 20.0 {
         reasons.push("tilted head".to_string());
     }
-    if yaw_proxy > 0.35 {
+    let looking_away = yaw_proxy > 0.35;
+    if looking_away {
         reasons.push("looking away".to_string());
     }
 
@@ -497,13 +656,23 @@ fn score_face(
         reasons.push("soft face focus".to_string());
     }
 
-    let exposure_score = basic.metrics.exposure * 100.0;
-    let score = (0.30 * sharp_score
+    // Per-face exposure over the landmark bounding box (not the frame-wide
+    // basic exposure), so one blown-out or dim face is scored on its own.
+    let (exposure, mean_luma, highlights_clipped, _shadow_crushed) =
+        face_exposure_score(crop, points);
+    if highlights_clipped && !reasons.iter().any(|r| r == "face highlights clipped") {
+        reasons.push("face highlights clipped".to_string());
+    }
+    if mean_luma < 0.25 && !reasons.iter().any(|r| r == "face underexposed") {
+        reasons.push("face underexposed".to_string());
+    }
+
+    let score = (0.20 * sharp_score
         + 0.25 * eye
         + 0.20 * mouth.score
         + 0.10 * visibility
-        + 0.10 * exposure_score
-        + 0.05 * orientation_score)
+        + 0.10 * exposure
+        + 0.15 * orientation_score)
         .clamp(0.0, 100.0);
     let confidence =
         (f64::from(face.score) * f64::from(mesh_prob) * basic.confidence).clamp(0.0, 1.0);
@@ -511,6 +680,13 @@ fn score_face(
     FaceQuality {
         score,
         confidence,
+        sharpness: sharp_score,
+        eyes: eye,
+        mouth: mouth.score,
+        exposure,
+        orientation: orientation_score,
+        visibility,
+        looking_away,
         reasons,
     }
 }
@@ -537,6 +713,7 @@ pub fn analyze_smart_image(
             confidence: (basic.confidence * 0.8).clamp(0.0, 1.0),
             reasons,
             faces: 0,
+            face_details: Vec::new(),
         });
     }
 
@@ -589,6 +766,7 @@ pub fn analyze_smart_image(
         let points: Vec<[f32; 3]> = landmark_data.as_chunks::<3>().0.to_vec();
         scored.push(ScoredFace {
             area: face.area(),
+            x_center: (face.x1 + face.x2) / 2.0,
             quality: score_face(&points, face, mesh_prob, &crop, basic),
         });
     }
@@ -602,6 +780,7 @@ pub fn analyze_smart_image(
             confidence: (basic.confidence * 0.7).clamp(0.0, 1.0),
             reasons,
             faces: 0,
+            face_details: Vec::new(),
         });
     }
 
@@ -618,6 +797,7 @@ pub fn analyze_smart_image(
             confidence: (basic.confidence * 0.7).clamp(0.0, 1.0),
             reasons,
             faces: 0,
+            face_details: Vec::new(),
         });
     }
 
@@ -637,6 +817,16 @@ pub fn analyze_smart_image(
     } else {
         0.85 * primary[0].quality.score + 0.15 * basic.score
     };
+    // Group gaze penalty: subjects turned away from the camera drag the
+    // group score down proportionally to their share of primary faces.
+    let away_count = if group && primary.len() >= 2 {
+        primary.iter().filter(|s| s.quality.looking_away).count()
+    } else {
+        0
+    };
+    if away_count > 0 {
+        score = group_gaze_penalty(score, away_count, primary.len());
+    }
     score = score.clamp(0.0, 100.0);
     if !score.is_finite() {
         score = 0.0;
@@ -651,6 +841,9 @@ pub fn analyze_smart_image(
     reasons.push(format!("face analysis: {} face(s)", primary.len()));
     if group {
         reasons.push("group score balances average and worst primary subject".to_string());
+        if away_count > 0 {
+            reasons.push(format!("{away_count} primary face(s) looking away"));
+        }
     }
     if worst_score < 50.0 {
         reasons.push("weakest primary subject lowered score".to_string());
@@ -669,11 +862,32 @@ pub fn analyze_smart_image(
         }
     }
 
+    // Per-face details for the primary faces, left to right by face
+    // position in the frame.
+    let mut by_x: Vec<&ScoredFace> = primary.to_vec();
+    by_x.sort_by(|a, b| a.x_center.total_cmp(&b.x_center));
+    let face_details: Vec<FaceDetail> = by_x
+        .into_iter()
+        .map(|s| FaceDetail {
+            score: s.quality.score,
+            confidence: s.quality.confidence,
+            sharpness: s.quality.sharpness,
+            eyes: s.quality.eyes,
+            mouth: s.quality.mouth,
+            exposure: s.quality.exposure,
+            orientation: s.quality.orientation,
+            visibility: s.quality.visibility,
+            looking_away: s.quality.looking_away,
+            reasons: s.quality.reasons.clone(),
+        })
+        .collect();
+
     Ok(SmartAnalysis {
         score,
         confidence,
         reasons,
         faces: primary.len(),
+        face_details,
     })
 }
 
@@ -701,9 +915,47 @@ mod tests {
         points[index] = [x, y, 0.0];
     }
 
+    /// A solid-color 192x192 crop for exposure tests.
+    fn solid_crop(value: u8) -> Vec<[f32; 3]> {
+        vec![[value as f32; 3]; MESH_CROP * MESH_CROP]
+    }
+
+    /// Two corner landmarks spanning the full 192x192 crop.
+    fn full_crop_points() -> Vec<[f32; 3]> {
+        vec![
+            [0.0, 0.0, 0.0],
+            [MESH_CROP as f32 - 1.0, MESH_CROP as f32 - 1.0, 0.0],
+        ]
+    }
+
+    /// Shared checks for the per-face details on real-sample analyses.
+    fn assert_face_details_sane(analysis: &SmartAnalysis) {
+        assert!(!analysis.face_details.is_empty());
+        assert_eq!(analysis.face_details.len(), analysis.faces);
+        for detail in &analysis.face_details {
+            for value in [
+                detail.score,
+                detail.sharpness,
+                detail.eyes,
+                detail.mouth,
+                detail.exposure,
+                detail.orientation,
+                detail.visibility,
+            ] {
+                assert!(value.is_finite() && (0.0..=100.0).contains(&value));
+            }
+            assert!(detail.confidence.is_finite() && (0.0..=1.0).contains(&detail.confidence));
+            let log = detail.format_log();
+            assert!(log.starts_with("score="));
+            assert!(log.contains("looking_away="));
+            assert!(log.contains("reasons=["));
+            assert!(!log.contains('\n'));
+        }
+    }
+
     #[test]
     fn model_version_is_stable() {
-        assert_eq!(SMART_MODEL_VERSION, "smart-face-v1");
+        assert_eq!(SMART_MODEL_VERSION, "smart-face-v2");
     }
 
     #[test]
@@ -818,6 +1070,7 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.contains("no faces detected")));
+        assert!(analysis.face_details.is_empty());
         assert!(analysis.score.is_finite());
         assert!(analysis.confidence.is_finite());
     }
@@ -834,6 +1087,7 @@ mod tests {
         assert!(analysis.score >= 35.0 && analysis.score <= 100.0);
         assert!(analysis.confidence > 0.1);
         assert!(analysis.reasons.iter().any(|r| r.contains("face analysis")));
+        assert_face_details_sane(&analysis);
         // The face path must have changed the outcome away from the bare
         // technical fallback.
         assert!(
@@ -859,5 +1113,72 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.contains("group score balances")));
+        assert_face_details_sane(&analysis);
+    }
+
+    #[test]
+    fn face_exposure_score_handles_bright_dark_and_mid_crops() {
+        let points = full_crop_points();
+        let mid = face_exposure_score(&solid_crop(128), &points);
+        let white = face_exposure_score(&solid_crop(255), &points);
+        let black = face_exposure_score(&solid_crop(0), &points);
+        for (score, mean, _, _) in [mid, white, black] {
+            assert!(score.is_finite() && (0.0..=100.0).contains(&score));
+            assert!(mean.is_finite() && (0.0..=1.0).contains(&mean));
+        }
+        // Mid-gray sits closest to the ideal 0.5 mean and scores highest.
+        assert!(mid.0 > 90.0);
+        // Pure white blows every highlight: flagged and heavily penalized.
+        assert!(white.2);
+        assert!(white.0 < mid.0);
+        // Pure black has the lowest mean luma (and crushed shadows).
+        assert!(black.1 < mid.1);
+        assert!(black.3);
+        // An empty point set falls back to the full crop.
+        let fallback = face_exposure_score(&solid_crop(128), &[]);
+        assert!((fallback.0 - mid.0).abs() < 1e-9);
+        assert!((fallback.1 - mid.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn group_gaze_penalty_weights_looking_away_fraction() {
+        let base = 80.0;
+        // No faces looking away: unchanged.
+        assert!((group_gaze_penalty(base, 0, 3) - base).abs() < 1e-9);
+        // One of three away: down by 8/3; two of three: down by 16/3.
+        assert!((group_gaze_penalty(base, 1, 3) - (base - 8.0 / 3.0)).abs() < 1e-9);
+        assert!((group_gaze_penalty(base, 2, 3) - (base - 16.0 / 3.0)).abs() < 1e-9);
+        // Extreme penalties clamp at zero; an empty group is unchanged.
+        assert_eq!(group_gaze_penalty(4.0, 3, 3), 0.0);
+        assert_eq!(group_gaze_penalty(base, 0, 0), base);
+    }
+
+    #[test]
+    fn face_detail_format_log_is_compact_and_escaped() {
+        let detail = FaceDetail {
+            score: 83.5,
+            confidence: 0.78,
+            sharpness: 61.8,
+            eyes: 100.0,
+            mouth: 95.7,
+            exposure: 78.2,
+            orientation: 76.7,
+            visibility: 93.9,
+            looking_away: false,
+            reasons: vec!["open mouth".to_string(), "smi;ling\nx".to_string()],
+        };
+        let log = detail.format_log();
+        assert!(!log.contains('\n'));
+        assert_eq!(
+            log,
+            "score=83.5 conf=0.78 sharp=61.8 eyes=100.0 mouth=95.7 expo=78.2 \
+             orient=76.7 vis=93.9 looking_away=false reasons=[open mouth; smi\\;ling\\nx]"
+        );
+        // Non-finite components never reach the log.
+        let broken = FaceDetail {
+            score: f64::NAN,
+            ..detail.clone()
+        };
+        assert!(broken.format_log().starts_with("score=0.0"));
     }
 }

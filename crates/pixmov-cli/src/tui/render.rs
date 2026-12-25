@@ -14,6 +14,7 @@ use ratatui::{
     Frame,
 };
 
+use pixmov_core::config::OperationMode;
 use pixmov_core::report::{escape_path, RunStatus, RunSummary};
 
 use super::model::{ActivityCategory, ActivityEntry, TuiApp, TuiStatus};
@@ -53,6 +54,14 @@ fn status_color(status: TuiStatus) -> Color {
         TuiStatus::Running | TuiStatus::Cancelling => Color::Yellow,
         TuiStatus::Completed => Color::Green,
         TuiStatus::PartialError | TuiStatus::Interrupted => Color::Red,
+    }
+}
+
+/// Uppercase operation-mode label shown beside the version: `COPY` or `MOVE`.
+fn operation_label(mode: OperationMode) -> &'static str {
+    match mode {
+        OperationMode::Copy => "COPY",
+        OperationMode::Move => "MOVE",
     }
 }
 
@@ -212,7 +221,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
         .constraints([Constraint::Length(LOGO_WIDTH), Constraint::Min(0)])
         .split(inner);
     frame.render_widget(Paragraph::new(logo_lines()), columns[0]);
-    let mode = if app.config.dry_run {
+    let run_kind = if app.config.dry_run {
         Span::styled(
             "DRY RUN",
             Style::default()
@@ -230,7 +239,13 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            mode,
+            Span::styled(
+                format!("{}  ", operation_label(app.config.operation)),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            run_kind,
             Span::styled(
                 format!("  Phase: {}", app.phase.as_str()),
                 Style::default().fg(Color::DarkGray),
@@ -304,17 +319,37 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &TuiApp) {
 /// The 3x3 statistics grid as `[row][column]` of `(label, value, color)`.
 fn stat_rows(app: &TuiApp) -> [[(&'static str, String, Color); 3]; 3] {
     let dry = app.config.dry_run;
+    // The first cell tracks the operation: copies stay in place, moves remove
+    // the sources, so each mode reports its own counters and labels.
+    let (first_label, first_count) = match app.config.operation {
+        OperationMode::Copy => (
+            if dry { "Would copy" } else { "Copied" },
+            if dry {
+                app.counters.would_transfer
+            } else {
+                app.counters.transferred
+            },
+        ),
+        OperationMode::Move => (
+            if dry { "Would move" } else { "Moved" },
+            if dry {
+                app.counters.would_move
+            } else {
+                app.counters.moved
+            },
+        ),
+    };
+    let bytes_label = if dry {
+        "Bytes planned"
+    } else {
+        match app.config.operation {
+            OperationMode::Copy => "Bytes copied",
+            OperationMode::Move => "Bytes moved",
+        }
+    };
     [
         [
-            (
-                if dry { "Would copy" } else { "Copied" },
-                if dry {
-                    app.counters.would_transfer.to_string()
-                } else {
-                    app.counters.transferred.to_string()
-                },
-                Color::Green,
-            ),
+            (first_label, first_count.to_string(), Color::Green),
             (
                 "Duplicates",
                 app.counters.duplicates.to_string(),
@@ -338,7 +373,7 @@ fn stat_rows(app: &TuiApp) -> [[(&'static str, String, Color); 3]; 3] {
         [
             ("Errors", app.total_errors().to_string(), Color::Red),
             (
-                if dry { "Bytes planned" } else { "Bytes copied" },
+                bytes_label,
                 if dry {
                     format_bytes(app.counters.bytes_planned)
                 } else {
@@ -541,6 +576,12 @@ fn draw_compact(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
+            format!("{} ", operation_label(app.config.operation)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
             app.status_label(),
             Style::default()
                 .fg(status_color(app.status))
@@ -647,6 +688,12 @@ fn draw_tiny(frame: &mut Frame, area: Rect, app: &TuiApp) {
         Line::from(vec![
             Span::styled(
                 format!("PIXMOV v{} ", app.config.version),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} ", operation_label(app.config.operation)),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -895,12 +942,24 @@ pub fn format_completion(summary: &RunSummary) -> String {
     rows.extend(completion_rows("", inner));
     let counters = &summary.counters;
     let error_code = |n: u64| if n > 0 { "1;31" } else { "2" };
+    // Move runs report moved/planned-move counts; copy runs keep the
+    // transferred/would-transfer pair.
+    let (outcome_cell, planned_cell) = match summary.operation {
+        OperationMode::Copy => (
+            completion_cell("Transferred", counters.transferred, "1;32"),
+            completion_cell("Would transfer", counters.would_transfer, "1;32"),
+        ),
+        OperationMode::Move => (
+            completion_cell("Moved", counters.moved, "1;32"),
+            completion_cell("Would move", counters.would_move, "1;32"),
+        ),
+    };
     rows.extend(completion_rows(
         &format!(
             "{}{}{}",
             completion_cell("Scanned", counters.scanned, "1;36"),
-            completion_cell("Transferred", counters.transferred, "1;32"),
-            completion_cell("Would transfer", counters.would_transfer, "1;32"),
+            outcome_cell,
+            planned_cell,
         ),
         inner,
     ));
@@ -942,7 +1001,11 @@ pub fn format_completion(summary: &RunSummary) -> String {
     } else {
         counters.bytes_transferred
     };
-    let byte_word = if summary.dry_run { "planned" } else { "copied" };
+    let byte_word = match (summary.dry_run, summary.operation) {
+        (true, _) => "planned",
+        (false, OperationMode::Move) => "moved",
+        (false, OperationMode::Copy) => "copied",
+    };
     rows.extend(completion_rows(
         &format!(
             "{} {} · {} {}",
@@ -996,6 +1059,7 @@ mod tests {
             source: PathBuf::from("/src"),
             destination: PathBuf::from("/dst"),
             dry_run,
+            operation: pixmov_core::config::OperationMode::Copy,
         })
     }
 
@@ -1033,6 +1097,7 @@ mod tests {
             source: PathBuf::from("/Volumes/Src"),
             destination: PathBuf::from("/Volumes/Dst"),
             dry_run: false,
+            operation: pixmov_core::config::OperationMode::Copy,
         });
         app.apply_event(TuiEvent::Phase(RunPhase::Planning));
         app.apply_event(TuiEvent::SourceScanned {
@@ -1282,6 +1347,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn move_mode_header_stats_and_activity() {
+        let mut app = TuiApp::new(TuiConfig {
+            version: "0.1.0".into(),
+            source: PathBuf::from("/src"),
+            destination: PathBuf::from("/dst"),
+            dry_run: false,
+            operation: pixmov_core::config::OperationMode::Move,
+        });
+        app.apply_event(item(
+            "m.jpg",
+            ItemStatus::Moved {
+                target: PathBuf::from("moved.jpg"),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            10,
+        ));
+        let text = render_text(&mut app, 100, 35);
+        // Header shows MOVE, stats use move labels, activity labels MOVE.
+        assert_contains(&text, &["MOVE", "Moved", "-> moved.jpg"]);
+        assert!(
+            !text.contains("Copied"),
+            "no copy stats labels in move mode:\n{text}"
+        );
+        // Compact and tiny fallbacks include the mode in the title line.
+        let compact = render_text(&mut app, 60, 18);
+        assert!(
+            compact.contains("PIXMOV v0.1.0 MOVE"),
+            "compact title should include MOVE:\n{compact}"
+        );
+        let tiny = render_text(&mut app, 20, 6);
+        assert!(
+            tiny.contains("MOVE"),
+            "tiny title should include MOVE:\n{tiny}"
+        );
+
+        // The dry-run forecast shows DRY RUN with the move plan labels.
+        let mut dry = TuiApp::new(TuiConfig {
+            version: "0.1.0".into(),
+            source: PathBuf::from("/src"),
+            destination: PathBuf::from("/dst"),
+            dry_run: true,
+            operation: pixmov_core::config::OperationMode::Move,
+        });
+        dry.apply_event(item(
+            "p.jpg",
+            ItemStatus::WouldMove {
+                target: PathBuf::from("planned.jpg"),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            10,
+        ));
+        let dry_text = render_text(&mut dry, 100, 35);
+        assert_contains(&dry_text, &["DRY RUN", "Would move", "PLAN MOVE"]);
+        assert!(
+            !dry_text.contains("Would copy"),
+            "no copy plan label in move mode:\n{dry_text}"
+        );
+    }
+
     // -- completion summary box ---------------------------------------------
 
     /// Remove simple ANSI `ESC[...m` sequences for content and width checks.
@@ -1307,6 +1432,7 @@ mod tests {
         RunSummary {
             status,
             dry_run,
+            operation: pixmov_core::config::OperationMode::Copy,
             counters: RunCounters {
                 scanned: 7,
                 transferred: 3,
@@ -1399,6 +1525,31 @@ mod tests {
         let text = format_completion(&completion_summary(RunStatus::Completed, true));
         let plain = strip_ansi(&text);
         assert_contains(&plain, &["· dry run forecast", "Would transfer", "planned"]);
+        assert_uniform_box_width(&text);
+    }
+
+    #[test]
+    fn completion_box_move_mode() {
+        let mut summary = completion_summary(RunStatus::Completed, false);
+        summary.operation = pixmov_core::config::OperationMode::Move;
+        summary.counters.transferred = 0;
+        summary.counters.moved = 3;
+        summary.counters.would_move = 1;
+        // bytes_transferred stays 17000 from the shared fixture.
+        let text = format_completion(&summary);
+        let plain = strip_ansi(&text);
+        assert_contains(
+            &plain,
+            &["Scanned 7", "Moved 3", "Would move 1", "16.6 KB moved"],
+        );
+        assert!(
+            !plain.contains("Transferred 3"),
+            "no copy outcome label in move mode:\n{plain}"
+        );
+        assert!(
+            !plain.contains("copied"),
+            "no copied byte word in move mode:\n{plain}"
+        );
         assert_uniform_box_width(&text);
     }
 

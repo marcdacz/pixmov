@@ -32,11 +32,11 @@ def media_files(root: Path) -> list[Path]:
     return sorted(out)
 
 
-def run(binary: Path, src: Path, dest: Path, log: Path):
-    proc = subprocess.run(
-        [str(binary), str(src), str(dest), "--output", "json", "--log-file", str(log)],
-        text=True, capture_output=True,
-    )
+def run(binary: Path, src: Path, dest: Path, log: Path, mode: str | None = None):
+    cmd = [str(binary), str(src), str(dest), "--output", "json", "--log-file", str(log)]
+    if mode:
+        cmd += ["--mode", mode]
+    proc = subprocess.run(cmd, text=True, capture_output=True)
     if proc.returncode != 0:
         raise AssertionError(f"pixmov exit {proc.returncode}: {proc.stderr}")
     events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -82,12 +82,41 @@ def main():
         for name, ok in checks:
             lines.append(f"{'PASS' if ok else 'FAIL'}: {name}")
         lines.append("")
+
+        # Move mode: kept frame is removed from source, burst-skipped source
+        # remains; a second move run must not move/copy anything again.
+        move_src = root / "move-card"
+        move_dest = root / "MoveEvents"
+        move_src.mkdir()
+        for name in ("similar_a.jpg", "similar_b.jpg"):
+            shutil.copyfile(ROOT / "probe" / "burst" / name, move_src / name)
+        m1, _ = run(binary, move_src, move_dest, root / "move1.log", "move")
+        mfiles1 = [p.relative_to(move_dest) for p in media_files(move_dest)]
+        msrc1 = sorted(p.name for p in move_src.iterdir())
+        m2, _ = run(binary, move_src, move_dest, root / "move2.log", "move")
+        mfiles2 = [p.relative_to(move_dest) for p in media_files(move_dest)]
+        msrc2 = sorted(p.name for p in move_src.iterdir())
+        mc1, mc2 = m1["counters"], m2["counters"]
+        lines += [
+            f"move run1: scanned={mc1['scanned']} moved={mc1['moved']} bursts={mc1['bursts']} files={len(mfiles1)} source={msrc1}",
+            f"move run2: scanned={mc2['scanned']} moved={mc2['moved']} transfers={mc2['transferred']} bursts={mc2['bursts']} files={len(mfiles2)} source={msrc2}",
+        ]
+        move_checks = [
+            ("move run1 moved > 0", mc1["moved"] > 0),
+            ("move run1 kept source removed, skipped source retained", msrc1 == ["similar_b.jpg"]),
+            ("move run2 moved/transferred == 0", mc2["moved"] == 0 and mc2["transferred"] == 0),
+            ("move run2 source unchanged", msrc2 == msrc1),
+            ("move destination media unchanged", mfiles1 == mfiles2),
+        ]
+        for name, ok in move_checks:
+            lines.append(f"{'PASS' if ok else 'FAIL'}: {name}")
+        lines.append("")
         text = "\n".join(lines)
         print(text)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(text + "\n")
-        if not all(ok for _, ok in checks):
+        if not all(ok for _, ok in checks + move_checks):
             sys.exit(1)
 
 

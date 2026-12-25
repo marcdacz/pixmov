@@ -130,16 +130,17 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 291 tests total):
+Commands: `cargo test --workspace` (all pass, 341 tests total):
 
-- `pixmov-core` unit tests: 231
-- `pixmov-cli` unit tests: 40 (CLI/output modes, JSON sink, TUI model/render/runtime)
+- `pixmov-core` unit tests: 263
+- `pixmov-cli` unit tests: 50 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
-  fixtures + bundled smart models): 20
-  - `bestshot.rs` 3, `burst_detection.rs` 3, `cli_contract.rs` 3,
-    `cli_interrupt.rs` 1, `cli_lock_recovery.rs` 2, `default_mtime.rs` 1,
-    `real_formats.rs` 1, `real_timezone.rs` 1, `section8_failure.rs` 1,
-    `section8_flow.rs` 1, `section8_levels.rs` 3
+  fixtures + bundled smart models): 28
+  - `bestshot.rs` 3, `burst_detection.rs` 3, `clean_duplicates.rs` 3,
+    `cli_contract.rs` 3, `cli_interrupt.rs` 1, `cli_lock_recovery.rs` 2,
+    `default_mtime.rs` 1, `move_mode.rs` 5, `real_formats.rs` 1,
+    `real_timezone.rs` 1, `section8_failure.rs` 1, `section8_flow.rs` 1,
+    `section8_levels.rs` 3
 
 Owner follow-up (revisions `e079479`, `f2faf03`, `98f9e3e`): undated files (for
 example screenshots) are no longer skipped by default. `missing_date = "mtime"`
@@ -269,10 +270,17 @@ Implemented:
   faces (640×640 letterbox, BGR 0..255, NMS); Face Mesh runs on a rotated
   1.5× square crop to produce EAR eye openness, MAR/mouth-width expression
   geometry, roll/yaw orientation, visibility confidence, crop Laplacian
-  sharpness and exposure. Primary faces filter tiny background faces; `group`
-  uses 50% average + 35% worst primary face + 15% technical score, single-face
-  uses 85% face + 15% technical. No confident face or analysis error falls back
-  to basic with an explicit reason.
+  sharpness and per-face landmark-bounded exposure. Primary faces filter tiny
+  background faces; `group` uses 50% average + 35% worst primary face + 15%
+  technical score, single-face uses 85% face + 15% technical. **v2 follow-up**
+  (real 3-face group UAT): face weights are 20% sharpness, 25% eyes, 20% mouth,
+  10% visibility, 10% per-face exposure, 15% orientation; multi-face frames
+  apply `-8 × (away primary faces / primary faces)` group-gaze penalty; plain/log
+  line appends selected-frame `faces=[...]` and JSON ranked entries include a
+  `faces` array of per-face breakdowns. Replay on the UAT group now selects the
+  all-facing-camera frame 75.95 over 72.43 (previously 76.1 vs 77.9).
+  No confident face or analysis error falls back to basic with an explicit
+  reason.
 - **Engine/CLI/reporting:** selection happens during burst group marking before
   copy; lower-ranked frames stay `[burst]`/`[similar]` (never duplicates). New
   additive `EventSink::on_best_shot` emits a `BEST-SHOT` plain line (suppressed
@@ -284,7 +292,7 @@ Implemented:
   `crates/pixmov-core/models/`; `THIRD_PARTY_NOTICES.md` records sources,
   hashes and licenses. Build-time `ort-sys` downloads the pinned ONNX Runtime
   static library; runtime analysis makes zero network calls (telemetry off).
-- **Tests:** 9 `bestshot` unit tests, 7 `smartshot` tests (including embedded
+- **Tests:** 9 `bestshot` unit tests, 10 `smartshot` tests (including embedded
   model load/blank fallback, real public-domain portrait face detection, and
   the NASA group photo multiple-face path), engine default-basic vs off and
   smart fallback tests, CLI unit tests for flags/config/reporting, and 3
@@ -315,6 +323,94 @@ Implemented:
   `THIRD_PARTY_NOTICES.md`; public-domain sample photographs are attribution-
   tracked in `probe/bestshot/samples/SOURCES.md`.
 
+## Move mode extension (2026-12-25)
+
+Owner-approved contract: `--mode copy|move` / config `mode` (default `copy`);
+distinct `MOVE`/`PLAN MOVE` reporting and `moved`/`would_move` counters; delete
+each source only after verified publish and destination directory sync; leave
+all skipped/failed sources and directories untouched; source delete failure or
+source-changed-before-delete reports `Moved` + a run error and exits 1; dry run
+reports `WouldMove` and deletes nothing; TUI header/stats/completion show move
+mode.
+
+Implemented:
+
+- **Core (`engine.rs`, `config.rs`, `report.rs`):** `OperationMode`
+  Copy/Move configuration and CLI plumbing; `ItemStatus::Moved`/`WouldMove`
+  with `MOVE`/`PLAN MOVE` lines, JSON statuses `move`/`would_move`, and
+  transfer-level filtering; `moved`/`would_move` counters with arithmetic and
+  shared bytes (`bytes_transferred`/`bytes_planned`); `RunSummary.operation`
+  and a move-only `<Moved: N  Would move: N>` summary line while copy output is
+  byte-identical to previous releases.
+- **Safe move path:** after the existing staged copy, digest verification,
+  no-clobber publish and destination directory sync, `verify_and_remove_source`
+  rechecks the source signature, removes only the exact source file, and syncs
+  the source parent directory. Failure codes: `SOURCE_DELETE_FAILED`,
+  `SOURCE_CHANGED_BEFORE_DELETE`, `SOURCE_SYNC_FAILED`; the verified
+  destination copy is kept and source remains when deletion is refused/changed.
+  Move never uses rename and never removes directories.
+- **Skipped items:** duplicates, bursts/similars, unsupported, missing-date,
+  special and failed items retain source files and existing logs. Move composes
+  with best-shot so only the kept transferred frame is moved.
+- **Reporting/TUI:** JSON start/summary `operation` plus moved/would_move
+  counters; plain summary move line; TUI header `COPY`/`MOVE`, stats card
+  `Moved`/`Would move` (and `Bytes moved`), activity `MOVE`/`PLAN MOVE`, and
+  completion grid moved/would-move counts.
+- **Tests (adds 25 tests):** 6 engine move tests (success, dry-run,
+  duplicate/burst skip retention, delete failure exit 1 with run error, changed
+  source helper), report/config/CLI/JSON/TUI unit tests for statuses, counters,
+  operation, headers/stats/completion, and 5 compiled-binary integration tests
+  in `tests/move_mode.rs` (real move, dry-run spellings, JSON contract, config +
+  invalid mode, read-only parent delete failure). Integration test read-only
+  failure restores permissions before cleanup. Evidence: `gates.txt`,
+  `coverage-gate.txt`, `coverage-summary.txt`, `tui-smoke.txt`,
+  `idempotency-smoke.txt`, and the plain dry-run/real demo output/screenshot
+  `move-demo.txt`/`move-demo.png` showing `PLAN MOVE`/`MOVE`, burst-skipped
+  source retained, moved source removed and move summary counters.
+
+## Clean-source-duplicates follow-up (2026-12-25)
+
+Owner-requested opt-in flag `--clean-source-duplicates` (config
+`clean_source_duplicates = false`) for the case where sources were copied in a
+previous run and a subsequent move run skips them as duplicates (normal skipped
+duplicates remain in source by contract).
+
+- **Core:** duplicate source cleanup uses fresh duplicate revalidation at
+  execution time (including duplicates originally found in photo planning via
+  fresh signature + `check_duplicate`), then `verify_and_remove_source`
+  (signature recheck, exact source unlink, source parent sync). Only verified
+  duplicates are removed; burst/similar/unsupported/missing-date/special/failed
+  sources stay untouched. Delete/revalidation failures keep source, emit normal
+  `Duplicate` plus `RUN ERROR [SOURCE_DELETE_FAILED]` /
+  `[SOURCE_CHANGED_BEFORE_DELETE]` / `[SOURCE_SYNC_FAILED]`, exit 1.
+- **Reporting:** `DuplicateRemoved` / `WouldRemoveDuplicate` statuses with
+  `REMOVE-DUPLICATE` / `PLAN REMOVE-DUPLICATE` lines, JSON `duplicate_removed` /
+  `would_remove_duplicate`, TUI `REMOVE-DUP` / `PLAN REM-DUP` (Duplicate
+  category), counters `duplicates_removed` / `would_remove_duplicate` as
+  subcounters of `duplicates`; plain summary adds
+  `Duplicates removed: N  Would remove: M` only when nonzero. Dry-run reports
+  `WouldRemoveDuplicate` and deletes nothing.
+- **Tests:** 5 engine tests (within-run cleanup, keep-bursts/process_media path,
+  dry-run, burst-skip retention, unix delete-failure), config/CLI/JSON/TUI unit
+  tests, and 3 compiled-binary integration tests in `tests/clean_duplicates.rs`
+  (same-run duplicate cleanup, rerun after copy with `--mode move
+  --clean-source-duplicates`, dry-run planning). Evidence: `gates.txt`,
+  `coverage-summary.txt`, `tui-smoke.txt`, `idempotency-smoke.txt`.
+
+## AVI format support follow-up (2026-12-25)
+
+Added `.avi` as a supported video extension: classification, `AVI` file-type
+validation, ExifTool `-RIFF:DateCreated` extraction, and video date precedence
+fallback after QuickTime fields. RIFF dates use provenance
+`riff-datecreated` (including unzoned AVI dates; no host-timezone conversion).
+`probe/generate_fixtures.py` now creates `probe/fixtures/video_riff.avi`
+(ffmpeg AVI with metadata date `2012-09-09T07:36:11`); `real_formats.rs`
+imports it as `2012/09/2012-09-09 07.36.11.avi [riff-datecreated]` and verifies
+byte-exact copies, 20 scanned/19 imported/1 missing-date, and rerun duplicate
+counts. Unit tests cover classification, validation, JSON mapping,
+`-RIFF:DateCreated` request, RIFF fallback/placeholder handling and engine
+`raw_for` AVI wiring. README/`--help` media lists updated.
+
 ## Unit-only coverage breakdown
 
 Command: `cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lib
@@ -323,42 +419,42 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 
 | File | Lines covered / total | Line % | Region % | Function % |
 | --- | ---: | ---: | ---: | ---: |
-| pixmov-cli/src/json.rs | 418 / 432 | 96.76% | 93.37% | 92.31% |
-| pixmov-cli/src/main.rs | 1426 / 1489 | 95.77% | 93.96% | 89.29% |
-| pixmov-cli/src/tui/model.rs | 684 / 721 | 94.87% | 95.02% | 96.00% |
-| pixmov-cli/src/tui/render.rs | 1036 / 1087 | 95.31% | 95.04% | 100.00% |
-| pixmov-cli/src/tui/run.rs | 264 / 430 | 61.40% | 64.67% | 45.00% |
+| pixmov-cli/src/json.rs | 591 / 605 | 97.69% | 95.16% | 93.55% |
+| pixmov-cli/src/main.rs | 1619 / 1682 | 96.25% | 94.68% | 90.16% |
+| pixmov-cli/src/tui/model.rs | 807 / 843 | 95.73% | 95.80% | 96.30% |
+| pixmov-cli/src/tui/render.rs | 1150 / 1201 | 95.75% | 95.43% | 100.00% |
+| pixmov-cli/src/tui/run.rs | 268 / 435 | 61.61% | 64.89% | 45.00% |
 | pixmov-core/src/bestshot.rs | 343 / 351 | 97.72% | 98.60% | 100.00% |
 | pixmov-core/src/burst.rs | 340 / 350 | 97.14% | 98.06% | 100.00% |
-| pixmov-core/src/config.rs | 853 / 854 | 99.88% | 99.91% | 100.00% |
+| pixmov-core/src/config.rs | 1039 / 1040 | 99.90% | 99.92% | 100.00% |
 | pixmov-core/src/duplicate.rs | 574 / 619 | 92.73% | 90.39% | 83.87% |
-| pixmov-core/src/engine.rs | 3147 / 3727 | 84.44% | 88.37% | 90.83% |
+| pixmov-core/src/engine.rs | 3689 / 4337 | 85.06% | 88.97% | 90.84% |
 | pixmov-core/src/index.rs | 2050 / 2092 | 97.99% | 91.31% | 97.12% |
 | pixmov-core/src/lib.rs | 7 / 7 | 100.00% | 100.00% | 100.00% |
-| pixmov-core/src/metadata.rs | 934 / 974 | 95.89% | 95.87% | 91.95% |
-| pixmov-core/src/report.rs | 630 / 630 | 100.00% | 100.00% | 100.00% |
+| pixmov-core/src/metadata.rs | 1004 / 1044 | 96.17% | 96.23% | 92.22% |
+| pixmov-core/src/report.rs | 898 / 898 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/scan.rs | 248 / 253 | 98.02% | 97.44% | 91.30% |
-| pixmov-core/src/smartshot.rs | 525 / 615 | 85.37% | 90.36% | 64.29% |
+| pixmov-core/src/smartshot.rs | 724 / 827 | 87.55% | 91.07% | 69.66% |
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
-| **Core crate total** | **10442 / 11295** | **92.45%** | **92.71%** | **92.19%** |
-| **CLI crate total** | **3828 / 4159** | **92.04%** | **91.33%** | **86.32%** |
-| **Workspace total** | **14270 / 15454** | **92.34%** | **92.35%** | **90.90%** |
+| **Core crate total** | **11707 / 12641** | **92.61%** | **92.94%** | **92.29%** |
+| **CLI crate total** | **4435 / 4766** | **93.05%** | **92.41%** | **87.25%** |
+| **Workspace total** | **16142 / 17407** | **92.73%** | **92.80%** | **91.20%** |
 
-Presentation extension coverage note: `tui/run.rs` is 61.40% because the real
+Presentation extension coverage note: `tui/run.rs` is 61.43% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (92.04%) and the workspace gate (92.34%).
-`smartshot.rs` is 85.37% lines; remaining uncovered lines are defensive ONNX
+per-crate line threshold (93.05%) and the workspace gate (92.73%).
+`smartshot.rs` is 87.55% lines; remaining uncovered lines are defensive ONNX
 load/error branches and geometry fallback paths, while real portrait/group
 inference paths are covered by the public-domain sample tests.
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
-lowest at 84.44%; its remaining uncovered lines are defensive error/race arcs
+lowest at 85.06%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other core modules are 85–100%
-line-covered; workspace aggregate exceeds the 90% gate by 2.34 points. Full
+line-covered; workspace aggregate exceeds the 90% gate by 2.73 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)

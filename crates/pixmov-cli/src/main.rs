@@ -13,6 +13,7 @@ use clap::Parser;
 use pixmov_core::bestshot::{BestShotMode, BestShotProfile};
 use pixmov_core::config::{
     load_config_file, resolve_settings, ConfigFile, ConfigOverrides, LogLevel, MissingDatePolicy,
+    OperationMode,
 };
 use pixmov_core::engine::RunOptions;
 use pixmov_core::template::NameTemplate;
@@ -47,8 +48,14 @@ CONFIGURATION
                    time), \"mtime-utc\" (UTC), or \"skip\" (omit files without
                    a capture date).
     log_level      Report filter: \"info\" (default), \"skipped\", \"error\" or \"issues\".
+    mode           Operation mode: \"copy\" (default) or \"move\". \"--mode move\"
+                   (config key mode = \"move\") removes source files only after
+                   a verified copy in DESTINATION; skipped items remain.
     skip_bursts    Skip burst frames (boolean, default true). Set false, or
                    pass --keep-bursts, to import every burst frame.
+    clean_source_duplicates  Remove source files whose content matches an
+                            existing destination file (boolean, default
+                            false); see CLEAN SOURCE DUPLICATES.
     burst_window_seconds  Burst candidate capture-time window in seconds
                           (number, default 2).
     burst_threshold       Maximum perceptual-hash Hamming distance for burst
@@ -68,7 +75,12 @@ CONFIGURATION
     # UTC; \"skip\" disables the fallback.
     missing_date = \"mtime\"
     log_level = \"info\"
+    # Default is \"copy\"; \"move\" removes sources after verified copies.
+    mode = \"copy\"
     skip_bursts = true
+    # Default is false; true removes sources verified as duplicates of
+    # destination files (see CLEAN SOURCE DUPLICATES).
+    clean_source_duplicates = false
     burst_window_seconds = 2
     burst_threshold = 12
     # Default is \"basic\"; \"smart\" uses the bundled local face model.
@@ -103,8 +115,9 @@ NAMING
 MEDIA FORMATS
 
   Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng
-  Videos: .mov .mp4 .m4v
-  Capture dates come from EXIF (photos) or QuickTime keys (videos); other files are unsupported.
+  Videos: .mov .mp4 .m4v .avi
+  Capture dates come from EXIF (photos) or QuickTime keys (videos; AVI falls
+  back to RIFF DateCreated); other files are unsupported.
 
 DUPLICATE DETECTION
 
@@ -114,6 +127,16 @@ DUPLICATE DETECTION
   overwritten. \"--verify-duplicates\" byte-compares matching candidates
   before skipping. \"--rebuild-index\" discards cached fingerprints and
   rebuilds from destination contents (in memory with \"--dry-run\").
+
+CLEAN SOURCE DUPLICATES
+
+  By default, a source file detected as a duplicate of an existing
+  destination file is skipped and left in the source. With
+  --clean-source-duplicates (config key clean_source_duplicates = true), a
+  source file is removed only after a destination file is verified to match
+  it. Only verified duplicate sources are ever removed; burst, similar,
+  unsupported, missing-date, and error sources are never touched. In a dry
+  run, duplicate sources are reported without being deleted.
 
 BURSTS
 
@@ -204,6 +227,8 @@ EXAMPLES
     pixmov ./camera-card /Volumes/Photos/Events --quiet
   Import using a configuration file:
     pixmov ./camera-card /Volumes/Photos/Events --config ./pixmov.conf
+  Move files, removing sources only after verified copies:
+    pixmov ./camera-card /Volumes/Photos/Events --mode move
   Stream machine-readable NDJSON events on stdout:
     pixmov ./camera-card ./Events --output json
   Two-level naming, e.g. \"2012/09_Sep/2012-09-09 07.36.11.jpg\":
@@ -268,6 +293,11 @@ struct Cli {
         help = "Byte-compare matching digest candidates before skipping"
     )]
     verify_duplicates: bool,
+    #[arg(
+        long = "clean-source-duplicates",
+        help = "Delete duplicate source files after verifying they match an existing destination file (default: keep skipped duplicates in source)"
+    )]
+    clean_source_duplicates: bool,
     #[arg(
         long = "rebuild-index",
         help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)"
@@ -339,6 +369,12 @@ struct Cli {
     )]
     missing_date: Option<String>,
     #[arg(
+        long = "mode",
+        value_name = "copy|move",
+        help = "Operation mode: copy (default) or move source files after verified copies"
+    )]
+    mode: Option<String>,
+    #[arg(
         long = "output",
         value_name = "MODE",
         help = "Output mode: tui (default, interactive dashboard when stdout is a terminal), plain, or json (NDJSON stream)"
@@ -404,6 +440,13 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         ),
         None => None,
     };
+    let mode = match &cli.mode {
+        Some(value) => Some(
+            OperationMode::parse(value)
+                .map_err(|e| CliFailure::new("INVALID_MODE", e.to_string(), 2))?,
+        ),
+        None => None,
+    };
     let burst_window = match &cli.burst_window {
         Some(value) => {
             let seconds = value.trim().parse::<f64>().ok();
@@ -459,10 +502,16 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         file_format: cli.file_format.clone(),
         missing_date,
         log_level,
+        mode,
         skip_bursts: if cli.skip_bursts {
             Some(true)
         } else if cli.keep_bursts {
             Some(false)
+        } else {
+            None
+        },
+        clean_source_duplicates: if cli.clean_source_duplicates {
+            Some(true)
         } else {
             None
         },
@@ -481,10 +530,12 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         dry_run: cli.dry_run,
         verify_duplicates: cli.verify_duplicates,
         skip_bursts: settings.skip_bursts,
+        clean_source_duplicates: settings.clean_source_duplicates,
         rebuild_index: cli.rebuild_index,
         log_file: cli.log_file.clone(),
         log_level: settings.log_level,
         missing_date: settings.missing_date,
+        mode: settings.mode,
         template,
         burst_window_seconds: settings.burst_window_seconds,
         burst_threshold: settings.burst_threshold,
@@ -638,6 +689,7 @@ fn dispatch(
             let mut sink = JsonSink::new(out, log_file, prepared.log_level);
             if let Err(e) = sink.write_start(
                 prepared.dry_run,
+                prepared.mode,
                 &prepared.source_root,
                 &prepared.destination_root,
                 start_time,
@@ -839,12 +891,14 @@ mod tests_help_options {
             "--log-file",
             "--log-level",
             "--verify-duplicates",
+            "--clean-source-duplicates",
             "--rebuild-index",
             "--config",
             "--template",
             "--folder-format",
             "--file-format",
             "--missing-date",
+            "--mode",
             "--output",
             "OUTPUT MODES",
             "--output json",
@@ -856,7 +910,10 @@ mod tests_help_options {
             "pixmov.conf",
             "missing_date",
             "log_level",
+            "mode",
             "skip_bursts",
+            "clean_source_duplicates",
+            "CLEAN SOURCE DUPLICATES",
             "burst_window_seconds",
             "burst_threshold",
             "Bursts",
@@ -905,6 +962,7 @@ mod tests_help_options {
         );
         assert_eq!(options.missing_date, MissingDatePolicy::Mtime);
         assert_eq!(options.log_level, LogLevel::Info);
+        assert_eq!(options.mode, OperationMode::Copy);
         assert!(options.skip_bursts);
         assert_eq!(options.burst_window_seconds, 2.0);
         assert_eq!(options.burst_threshold, 12);
@@ -1035,6 +1093,94 @@ mod tests_help_options {
         assert_eq!(failure.exit_code, 2);
     }
     #[test]
+    fn resolve_options_mode_config_and_cli() {
+        // Default mode is copy.
+        let options = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        assert_eq!(options.mode, OperationMode::Copy);
+        // --mode parses case-insensitively and trims whitespace.
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--mode", "move"]))
+            .expect("--mode move");
+        assert_eq!(options.mode, OperationMode::Move);
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--mode", " COPY "]))
+            .expect("--mode copy");
+        assert_eq!(options.mode, OperationMode::Copy);
+        // Config-file mode feeds the resolved settings; CLI overrides it.
+        let dir = tempdir().unwrap();
+        let conf = dir.path().join("mode.conf");
+        std::fs::write(&conf, "mode = \"move\"\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg]))
+            .expect("config mode");
+        assert_eq!(options.mode, OperationMode::Move);
+        let options = resolve_options(&cli(&[
+            "pixmov", "src", "dst", "--config", conf_arg, "--mode", "copy",
+        ]))
+        .expect("CLI overrides config mode");
+        assert_eq!(options.mode, OperationMode::Copy);
+        // An invalid config mode fails with exit code 2.
+        let bad = dir.path().join("bad-mode.conf");
+        std::fs::write(&bad, "mode = \"nope\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("invalid config mode");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+    }
+    #[test]
+    fn resolve_options_clean_source_duplicates() {
+        // Default is false: skipped duplicates stay in the source.
+        let options = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        assert!(!options.clean_source_duplicates);
+        // The CLI flag enables cleanup.
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--clean-source-duplicates"]))
+            .expect("--clean-source-duplicates");
+        assert!(options.clean_source_duplicates);
+        // The config-file key feeds the resolved settings.
+        let dir = tempdir().unwrap();
+        let conf = dir.path().join("clean.conf");
+        std::fs::write(&conf, "clean_source_duplicates = true\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg]))
+            .expect("config clean_source_duplicates");
+        assert!(options.clean_source_duplicates);
+        // An explicit false in the config keeps the default.
+        let conf = dir.path().join("clean-false.conf");
+        std::fs::write(&conf, "clean_source_duplicates = false\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let options = resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg]))
+            .expect("config clean_source_duplicates false");
+        assert!(!options.clean_source_duplicates);
+        // The CLI override beats the config value.
+        let options = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_arg,
+            "--clean-source-duplicates",
+        ]))
+        .expect("CLI overrides config clean_source_duplicates");
+        assert!(options.clean_source_duplicates);
+        // A non-boolean config value fails with exit code 2.
+        let bad = dir.path().join("bad-clean.conf");
+        std::fs::write(&bad, "clean_source_duplicates = \"yes\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("non-boolean clean_source_duplicates");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+    }
+    #[test]
     fn resolve_options_config_and_errors() {
         let dir = tempdir().unwrap();
         let conf = dir.path().join("pixmov.conf");
@@ -1085,6 +1231,7 @@ mod tests_help_options {
                 &["pixmov", "src", "dst", "--log-level", "loud"],
                 "INVALID_LOG_LEVEL",
             ),
+            (&["pixmov", "src", "dst", "--mode", "nope"], "INVALID_MODE"),
             (
                 &["pixmov", "src", "dst", "--config", "missing.conf"],
                 "CONFIG_ERROR",
@@ -1424,6 +1571,7 @@ mod tests_flow {
         RunSummary {
             status: RunStatus::Completed,
             dry_run: false,
+            operation: OperationMode::Copy,
             counters: RunCounters::default(),
             diagnostics: IndexDiagnostics::default(),
             timings: Timings::default(),
@@ -1498,6 +1646,116 @@ mod tests_flow {
         assert!(err_text.contains("ERROR") && err_text.contains("RUN ERROR"));
     }
 
+    #[test]
+    fn cli_sink_move_lines() {
+        // Move-mode items print like other transfer items and reach the log
+        // file at the transfer log level.
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("report.log");
+        let file = fs::File::create(&log).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: Some(file),
+                out: &mut out,
+                err: &mut err,
+            };
+            sink.on_item(&ItemRecord {
+                source: "a.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::Moved {
+                    target: "x.jpg".into(),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+            })
+            .unwrap();
+            sink.on_item(&ItemRecord {
+                source: "b.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::WouldMove {
+                    target: "y.jpg".into(),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+            })
+            .unwrap();
+        }
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(out_text.contains("MOVE a.jpg -> x.jpg [exif-original]"));
+        assert!(out_text.contains("PLAN MOVE b.jpg -> y.jpg [exif-original]"));
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert_eq!(log_text.trim(), out_text.trim());
+    }
+
+    #[test]
+    fn cli_sink_duplicate_removal_lines() {
+        // Duplicate-removal lines print like other item lines and are logged
+        // at the default info level; they are skip-class records, so the
+        // skipped log level still logs them (hidden only by --quiet).
+        let dir = tempdir().unwrap();
+        let info_log = dir.path().join("info.log");
+        let skipped_log = dir.path().join("skipped.log");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: Some(fs::File::create(&info_log).unwrap()),
+                out: &mut out,
+                err: &mut err,
+            };
+            sink.on_item(&ItemRecord {
+                source: "a.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::DuplicateRemoved {
+                    existing: "x.jpg".into(),
+                },
+            })
+            .unwrap();
+            sink.on_item(&ItemRecord {
+                source: "b.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::WouldRemoveDuplicate {
+                    existing: "y.jpg".into(),
+                },
+            })
+            .unwrap();
+        }
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(out_text.contains("REMOVE-DUPLICATE a.jpg -> x.jpg"));
+        assert!(out_text.contains("PLAN REMOVE-DUPLICATE b.jpg -> y.jpg"));
+        assert!(err.is_empty());
+        let info_text = fs::read_to_string(&info_log).unwrap();
+        assert_eq!(info_text.trim(), out_text.trim());
+        // Skipped log level: the lines still reach the log file even with
+        // --quiet hiding them from the terminal.
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: false,
+                log_level: LogLevel::Skipped,
+                log_file: Some(fs::File::create(&skipped_log).unwrap()),
+                out: &mut out2,
+                err: &mut err2,
+            };
+            sink.on_item(&ItemRecord {
+                source: "a.jpg".into(),
+                size_bytes: 3,
+                status: ItemStatus::DuplicateRemoved {
+                    existing: "x.jpg".into(),
+                },
+            })
+            .unwrap();
+        }
+        assert!(String::from_utf8(out2).unwrap().is_empty());
+        let skipped_text = fs::read_to_string(&skipped_log).unwrap();
+        assert!(skipped_text.contains("REMOVE-DUPLICATE a.jpg -> x.jpg"));
+    }
+
     fn best_shot_sample() -> BestShotRecord {
         BestShotRecord {
             mode: "basic".into(),
@@ -1511,12 +1769,14 @@ mod tests_flow {
                     score: 92.34,
                     confidence: 0.95,
                     reasons: vec!["good technical quality".into()],
+                    face_details: vec!["face 1: score=90.0 smiling".into()],
                 },
                 BestShotFrameRecord {
                     source: "card/a.jpg".into(),
                     score: 81.2,
                     confidence: 0.8,
                     reasons: vec!["soft focus".into()],
+                    face_details: vec![],
                 },
             ],
         }
@@ -1549,6 +1809,8 @@ mod tests_flow {
         assert!(out_text.contains("score=92.3 confidence=0.95"));
         assert!(out_text.contains("ranking=[card/b.jpg=92.3, card/a.jpg=81.2]"));
         assert!(out_text.contains("reasons=[good technical quality]"));
+        // The selected frame's face details append a trailing faces segment.
+        assert!(out_text.contains("faces=[face 1: score=90.0 smiling]"));
         let log_text = fs::read_to_string(&log).unwrap();
         assert_eq!(log_text.trim(), out_text.trim());
         // --quiet hides the line from the console, but the info-level log
@@ -2070,6 +2332,7 @@ mod tests_flow_more {
             let summary = RunSummary {
                 status: RunStatus::Completed,
                 dry_run: false,
+                operation: OperationMode::Copy,
                 counters: RunCounters::default(),
                 diagnostics: IndexDiagnostics::default(),
                 timings: Timings::default(),

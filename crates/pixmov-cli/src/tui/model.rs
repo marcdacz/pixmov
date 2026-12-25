@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
+use pixmov_core::config::OperationMode;
 use pixmov_core::report::{
     escape_path, escape_text, BestShotRecord, IndexDiagnostics, ItemRecord, ItemStatus,
     RunCounters, RunErrorRecord, RunPhase, RunStatus, RunSummary,
@@ -148,6 +149,8 @@ pub struct TuiConfig {
     pub destination: PathBuf,
     /// Whether the run is a dry run.
     pub dry_run: bool,
+    /// Whether verified files are copied (kept) or moved (sources removed).
+    pub operation: OperationMode,
 }
 
 /// An event folded into the TUI state by the event pump.
@@ -397,8 +400,28 @@ impl TuiApp {
                         ActivityCategory::Copied,
                         format!("-> {} [{}]", escape_path(target), provenance),
                     ),
+                    ItemStatus::Moved { target, provenance } => (
+                        "MOVE",
+                        ActivityCategory::Copied,
+                        format!("-> {} [{}]", escape_path(target), provenance),
+                    ),
+                    ItemStatus::WouldMove { target, provenance } => (
+                        "PLAN MOVE",
+                        ActivityCategory::Copied,
+                        format!("-> {} [{}]", escape_path(target), provenance),
+                    ),
                     ItemStatus::Duplicate { existing } => (
                         "DUPLICATE",
+                        ActivityCategory::Duplicate,
+                        format!("-> {}", escape_path(existing)),
+                    ),
+                    ItemStatus::DuplicateRemoved { existing } => (
+                        "REMOVE-DUP",
+                        ActivityCategory::Duplicate,
+                        format!("-> {}", escape_path(existing)),
+                    ),
+                    ItemStatus::WouldRemoveDuplicate { existing } => (
+                        "PLAN REM-DUP",
                         ActivityCategory::Duplicate,
                         format!("-> {}", escape_path(existing)),
                     ),
@@ -806,6 +829,7 @@ mod tests {
             source: PathBuf::from("/src"),
             destination: PathBuf::from("/dst"),
             dry_run: false,
+            operation: OperationMode::Copy,
         })
     }
     fn item(src: &str, status: ItemStatus, size: u64) -> TuiEvent {
@@ -828,12 +852,14 @@ mod tests {
                     score: 92.34,
                     confidence: 0.95,
                     reasons: vec!["good technical quality".into()],
+                    face_details: vec![],
                 },
                 BestShotFrameRecord {
                     source: PathBuf::from("card/a.jpg"),
                     score: 81.2,
                     confidence: 0.8,
                     reasons: vec!["soft focus".into()],
+                    face_details: vec![],
                 },
             ],
         })
@@ -842,6 +868,7 @@ mod tests {
         RunSummary {
             status,
             dry_run: false,
+            operation: OperationMode::Copy,
             counters: RunCounters::default(),
             diagnostics: IndexDiagnostics::default(),
             timings: Timings::default(),
@@ -983,6 +1010,119 @@ mod tests {
             (app.status, app.phase, app.counters.failed),
             (TuiStatus::PartialError, RunPhase::Finishing, 1)
         );
+    }
+    #[test]
+    fn move_events_labels_counters_and_filter() {
+        let mut app = app();
+        let t0 = app.started_at;
+        let exif = DateProvenance::ExifOriginal;
+        app.apply_event_at(
+            item(
+                "a.jpg",
+                ItemStatus::Moved {
+                    target: PathBuf::from("x.jpg"),
+                    provenance: exif,
+                },
+                100,
+            ),
+            t0,
+        );
+        app.apply_event_at(
+            item(
+                "b.jpg",
+                ItemStatus::WouldMove {
+                    target: PathBuf::from("y.jpg"),
+                    provenance: exif,
+                },
+                30,
+            ),
+            t0,
+        );
+        // Labels and categories match the copy equivalents.
+        let entries: Vec<_> = app.activity.iter().map(|e| (e.label, e.category)).collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("MOVE", ActivityCategory::Copied),
+                ("PLAN MOVE", ActivityCategory::Copied),
+            ]
+        );
+        assert_eq!(app.activity[0].info, "-> x.jpg [exif-original]");
+        assert_eq!(app.activity[1].info, "-> y.jpg [exif-original]");
+        // Counters and byte accounting follow the move counters.
+        let c = &app.counters;
+        assert_eq!((c.scanned, c.moved, c.would_move), (2, 1, 1));
+        assert_eq!((app.current_files, app.current_bytes), (2, 130));
+        // Both entries are visible under the Copied filter.
+        app.toggle_filter();
+        assert_eq!(app.filter, ActivityFilter::Copied);
+        assert_eq!(app.visible_activity().len(), 2);
+    }
+    #[test]
+    fn duplicate_removal_labels_counters_and_filter() {
+        let mut app = app();
+        let t0 = app.started_at;
+        app.apply_event_at(
+            item(
+                "a.jpg",
+                ItemStatus::DuplicateRemoved {
+                    existing: PathBuf::from("x.jpg"),
+                },
+                20,
+            ),
+            t0,
+        );
+        app.apply_event_at(
+            item(
+                "b.jpg",
+                ItemStatus::WouldRemoveDuplicate {
+                    existing: PathBuf::from("y.jpg"),
+                },
+                30,
+            ),
+            t0,
+        );
+        // Labels distinguish removed from planned removals; both are
+        // duplicate-class entries pointing at the kept destination file.
+        let entries: Vec<_> = app.activity.iter().map(|e| (e.label, e.category)).collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("REMOVE-DUP", ActivityCategory::Duplicate),
+                ("PLAN REM-DUP", ActivityCategory::Duplicate),
+            ]
+        );
+        assert_eq!(app.activity[0].info, "-> x.jpg");
+        assert_eq!(app.activity[1].info, "-> y.jpg");
+        // Counters: both are duplicates, with removal tracked separately.
+        let c = &app.counters;
+        assert_eq!(
+            (
+                c.scanned,
+                c.duplicates,
+                c.duplicates_removed,
+                c.would_remove_duplicate
+            ),
+            (2, 2, 1, 1)
+        );
+        assert!(c.arithmetic_valid());
+        // Removed duplicate sources count toward skipped payload bytes.
+        assert_eq!(app.skipped_bytes, 50);
+        // Visible under the Duplicates filter...
+        app.toggle_filter();
+        app.toggle_filter();
+        assert_eq!(app.filter, ActivityFilter::Duplicates);
+        assert_eq!(app.visible_activity().len(), 2);
+        // ...and under the Skipped filter.
+        let mut saw_skipped = false;
+        for _ in 0..5 {
+            app.toggle_filter();
+            if app.filter == ActivityFilter::Skipped {
+                saw_skipped = true;
+                assert_eq!(app.visible_activity().len(), 2);
+            }
+        }
+        assert!(saw_skipped);
     }
     #[test]
     fn throughput_scroll_keys_and_capacity() {
