@@ -1,6 +1,6 @@
 # Duplicate detection, collisions and the SQLite cache
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 A duplicate is a regular supported media file with identical content, regardless
 of its name, folder or metadata-derived target. Identity is based on bytes, not
@@ -66,4 +66,4 @@ copy verification bytes, and timings for index refresh, duplicate detection,
 metadata extraction and transfer.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

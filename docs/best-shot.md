@@ -1,6 +1,6 @@
 # Best-shot selection
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 For every [burst or similar group](burst-detection.md), the best-shot selector chooses
 which frame is kept. It is **on by default in `basic` mode**, deterministic, and does not
@@ -63,5 +63,5 @@ Primary faces are filtered so tiny background faces do not dominate.
   `crates/pixmov-core/models/`.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 

@@ -1,6 +1,6 @@
 # Troubleshooting
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Setup and paths
 
@@ -60,4 +60,4 @@
   them similar rather than burst. Use `--keep-bursts` to import all frames.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

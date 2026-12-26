@@ -1,6 +1,6 @@
 # Tests, coverage and validation
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Full checks
 
@@ -56,4 +56,4 @@ sample tests also read the public-domain/CC0 photographs under
 All scripts except `run_eval.sh` default to stdout output.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

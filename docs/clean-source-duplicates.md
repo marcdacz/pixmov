@@ -1,6 +1,6 @@
 # Cleaning duplicate source files
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 `--clean-source-duplicates` (or `clean_source_duplicates = true`) explicitly opts into removing source files that were verified as duplicates of existing destination files. Default behavior keeps duplicate sources in place, even in move mode.
 
@@ -41,4 +41,4 @@
 publication and locking guarantees behind these steps.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

@@ -1,6 +1,6 @@
 # Configuration
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 Create an optional `pixmov.conf` with `key = "value"` entries and `#` comments.
 Any path passed to `--config` is accepted; the conventional name is
@@ -46,4 +46,4 @@ clean_source_duplicates = false   # remove verified duplicate sources (opt-in)
   media or log file is created.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

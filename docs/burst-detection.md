@@ -1,6 +1,6 @@
 # Burst and similar-photo detection
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 Burst frames usually share a capture time but are distinct photos (different
 bytes). With `skip_bursts = true` (the default), Pixmov groups photos and keeps
@@ -62,5 +62,5 @@ Make/Model/Serial) and the original inferred cluster anchor's dHash
   idempotent.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 

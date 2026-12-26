@@ -1,6 +1,6 @@
 # Reporting and log levels
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Plain output
 
@@ -91,4 +91,4 @@ level.
   report is not a completed log.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

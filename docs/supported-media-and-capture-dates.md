@@ -1,6 +1,6 @@
 # Supported media and capture dates
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Supported formats
 
@@ -57,4 +57,4 @@ No current timestamp or filename-derived time is substituted. The default
 - [Best-shot selection](best-shot.md)
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

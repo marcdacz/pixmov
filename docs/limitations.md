@@ -1,6 +1,6 @@
 # Scope and limitations
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Deletion and destinations
 
@@ -35,4 +35,4 @@
   standalone tool.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

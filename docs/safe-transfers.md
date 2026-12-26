@@ -1,6 +1,6 @@
 # Safe transfers and locking
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Locking
 
@@ -45,4 +45,4 @@ directories are outside the copy contract. Pixmov does not transcode media or
 rewrite metadata.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

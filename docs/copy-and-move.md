@@ -1,6 +1,6 @@
 # Copy and move modes
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ## Copy (default)
 
@@ -55,4 +55,4 @@ Copy-mode summary output is unchanged.
 For opt-in removal of duplicate sources, see [Cleaning duplicate source files](clean-source-duplicates.md).
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

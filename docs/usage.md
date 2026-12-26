@@ -1,6 +1,6 @@
 # Usage
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 ```text
 pixmov <SOURCE> <DESTINATION> [OPTIONS]
@@ -116,4 +116,4 @@ syntax or log levels fail with exit status `2` before any media writes.
 | `130` | Interrupted by Ctrl+C. Stops before the next item, discards any uncommitted staged copy, and emits a partial summary when possible. |
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

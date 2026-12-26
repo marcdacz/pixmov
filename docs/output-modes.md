@@ -1,6 +1,6 @@
 # Output modes and interactive dashboard
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 `--output` selects presentation without changing processing, deduplication or
 report-file semantics.
@@ -97,4 +97,4 @@ form as reports. The final `summary` includes complete counters, index
 diagnostics and timing durations in seconds. Exit codes are unchanged.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)

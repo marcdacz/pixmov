@@ -1,6 +1,6 @@
 # Naming templates
 
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
 
 Templates are relative to `DESTINATION`. Braces mark tokens; literal text,
 spaces and separators are preserved.
@@ -54,4 +54,4 @@ Result: `/Events/2012/09_Sep/2012-09-09 07.36.11.jpg`.
   No current timestamp is substituted.
 
 ---
-[Documentation index](README.md) · [Pixmov](../README.md)
+[Documentation](../README.md#documentation) · [Pixmov](../README.md)
