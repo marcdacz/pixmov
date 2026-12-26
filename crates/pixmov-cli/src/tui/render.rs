@@ -486,10 +486,10 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
 fn activity_lines(app: &TuiApp, rows: usize, start: usize) -> Vec<Line<'static>> {
     let visible = app.visible_activity();
     if visible.is_empty() {
-        let placeholder = if app.activity.is_empty() && app.errors.is_empty() {
-            "No activity yet"
-        } else {
+        let placeholder = if app.has_any_activity() {
             "No activity matches this filter"
+        } else {
+            "No activity yet"
         };
         return vec![Line::from(Span::styled(
             placeholder,
@@ -1339,12 +1339,12 @@ mod tests {
         for _ in 0..ACTIVITY_CAPACITY + 5 {
             app.apply_event(skip.clone());
         }
-        // The error is gone from the activity log but retained in errors.
+        // The error is gone from the activity log but retained in its lane.
         assert!(app
             .activity
             .iter()
             .all(|e| e.category != ActivityCategory::Error));
-        assert_eq!(app.errors.len(), 1);
+        assert!(app.has_any_activity());
         // Cycle the filter to ERRORS the way the user does (each toggle also
         // snaps the viewport to the tail), then render.
         for _ in 0..6 {
@@ -1364,6 +1364,61 @@ mod tests {
         assert!(
             !text.contains("No activity matches this filter"),
             "retained error should render (errors-only):\n{text}"
+        );
+    }
+
+    #[test]
+    fn duplicate_filter_renders_retained_entry_after_eviction() {
+        let mut app = new_app(false);
+        // Log one duplicate first, then enough copies to evict it from the
+        // bounded activity log while the Duplicates lane keeps it.
+        app.apply_event(item(
+            "dup.jpg",
+            ItemStatus::Duplicate {
+                existing: PathBuf::from("old.jpg"),
+            },
+            0,
+        ));
+        let copy = item(
+            "c.jpg",
+            ItemStatus::Transferred {
+                target: PathBuf::from("kept.jpg"),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            0,
+        );
+        for _ in 0..ACTIVITY_CAPACITY + 5 {
+            app.apply_event(copy.clone());
+        }
+        // The duplicate is gone from the activity log but still retained.
+        assert!(app
+            .activity
+            .iter()
+            .all(|e| e.category != ActivityCategory::Duplicate));
+        assert!(app.has_any_activity());
+        // Cycle the filter to DUPLICATES the way the user does (two toggles
+        // from ALL; each toggle snaps the viewport to the tail), then render.
+        for _ in 0..2 {
+            app.toggle_filter();
+        }
+        assert_eq!(app.filter, ActivityFilter::Duplicates);
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(&text, &["dup.jpg", "DUPLICATE"]);
+        assert!(
+            !text.contains("No activity matches this filter"),
+            "retained duplicate should render:\n{text}"
+        );
+        // The SKIPPED filter shows it too (three more toggles from
+        // DUPLICATES land on SKIPPED).
+        for _ in 0..3 {
+            app.toggle_filter();
+        }
+        assert_eq!(app.filter, ActivityFilter::Skipped);
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(&text, &["dup.jpg"]);
+        assert!(
+            !text.contains("No activity matches this filter"),
+            "retained duplicate should render (Skipped):\n{text}"
         );
     }
 

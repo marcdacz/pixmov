@@ -19,8 +19,8 @@ use pixmov_core::report::{
 /// Maximum number of activity entries retained before the oldest is dropped.
 pub const ACTIVITY_CAPACITY: usize = 2000;
 
-/// Maximum number of error entries retained before the oldest is dropped.
-pub const ERROR_CAPACITY: usize = 2000;
+/// Maximum retained entries per filter lane before the oldest is dropped.
+pub const FILTER_CAPACITY: usize = 2000;
 
 /// Number of one-second throughput buckets retained.
 pub const THROUGHPUT_BUCKETS: usize = 60;
@@ -107,7 +107,31 @@ impl ActivityFilter {
             ActivityFilter::Errors => category == ActivityCategory::Error,
         }
     }
+
+    /// Lane index for this filter (All has no lane).
+    fn lane(self) -> usize {
+        match self {
+            ActivityFilter::Copied => 0,
+            ActivityFilter::Duplicates => 1,
+            ActivityFilter::Bursts => 2,
+            ActivityFilter::Similars => 3,
+            ActivityFilter::Skipped => 4,
+            ActivityFilter::Errors => 5,
+            // All never indexes a lane; any index keeps the match exhaustive.
+            ActivityFilter::All => 0,
+        }
+    }
 }
+
+/// Every filter that owns a retention lane, in lane-index order.
+const FILTER_LANES: [ActivityFilter; 6] = [
+    ActivityFilter::Copied,
+    ActivityFilter::Duplicates,
+    ActivityFilter::Bursts,
+    ActivityFilter::Similars,
+    ActivityFilter::Skipped,
+    ActivityFilter::Errors,
+];
 
 /// One line of the scrolling activity log.
 #[derive(Debug, Clone)]
@@ -251,9 +275,10 @@ pub struct TuiApp {
     pub diagnostics: IndexDiagnostics,
     /// Scrolling activity log, oldest first.
     pub activity: VecDeque<ActivityEntry>,
-    /// Retained error entries, oldest first; bounded independently of
-    /// activity so errors cannot be evicted by normal activity.
-    pub errors: VecDeque<ActivityEntry>,
+    /// Bounded retained activity per filter lane (indexed by
+    /// `ActivityFilter::lane`), oldest first; entries cannot be evicted from
+    /// a lane by activity in other categories.
+    retained: [VecDeque<ActivityEntry>; 6],
     /// Number of events dropped by a full channel.
     pub dropped_events: u64,
     /// Active activity-log filter.
@@ -306,7 +331,7 @@ impl TuiApp {
             skipped_bytes: 0,
             diagnostics: IndexDiagnostics::default(),
             activity: VecDeque::new(),
-            errors: VecDeque::new(),
+            retained: std::array::from_fn(|_| VecDeque::new()),
             dropped_events: 0,
             filter: ActivityFilter::All,
             errors_only: false,
@@ -530,13 +555,16 @@ impl TuiApp {
         }
     }
 
-    /// Append `entry` to the activity log, mirroring error entries into the
-    /// independent error retention buffer, then trim both to their capacities.
+    /// Append `entry` to the activity log and to every filter lane whose
+    /// filter matches its category, then trim each buffer to its capacity.
     fn push_activity(&mut self, entry: ActivityEntry) {
-        if entry.category == ActivityCategory::Error {
-            self.errors.push_back(entry.clone());
-            if self.errors.len() > ERROR_CAPACITY {
-                self.errors.pop_front();
+        for lane_filter in FILTER_LANES {
+            if lane_filter.matches(entry.category) {
+                let lane = &mut self.retained[lane_filter.lane()];
+                lane.push_back(entry.clone());
+                if lane.len() > FILTER_CAPACITY {
+                    lane.pop_front();
+                }
             }
         }
         self.activity.push_back(entry);
@@ -583,16 +611,24 @@ impl TuiApp {
     }
 
     /// The activity entries passing the current filter, oldest first.
-    /// Errors-only views read the dedicated error buffer so retained errors
-    /// survive activity-capacity eviction.
+    /// Each filter reads its own bounded lane, so retained entries survive
+    /// activity-capacity eviction; the All view reads the scrolling log.
     pub fn visible_activity(&self) -> Vec<&ActivityEntry> {
-        if self.errors_only || self.filter == ActivityFilter::Errors {
-            return self.errors.iter().collect();
+        if self.errors_only {
+            return self.retained[ActivityFilter::Errors.lane()]
+                .iter()
+                .collect();
         }
-        self.activity
-            .iter()
-            .filter(|entry| self.filter.matches(entry.category))
-            .collect()
+        match self.filter {
+            ActivityFilter::All => self.activity.iter().collect(),
+            other => self.retained[other.lane()].iter().collect(),
+        }
+    }
+
+    /// Whether any activity exists at all: in the scrolling log or in any
+    /// retained lane.
+    pub fn has_any_activity(&self) -> bool {
+        !self.activity.is_empty() || self.retained.iter().any(|lane| !lane.is_empty())
     }
 
     /// Number of activity entries passing the current filter.
@@ -1362,13 +1398,11 @@ mod tests {
             }),
             t0,
         );
-        // Both errors are retained in the dedicated buffer, oldest first.
-        assert_eq!(app.errors.len(), 2);
-        assert!(app
-            .errors
-            .iter()
-            .all(|e| e.category == ActivityCategory::Error));
-        let retained: Vec<&str> = app.errors.iter().map(|e| e.path.as_str()).collect();
+        // Both errors are retained in the dedicated lane, oldest first.
+        let lane = &app.retained[ActivityFilter::Errors.lane()];
+        assert_eq!(lane.len(), 2);
+        assert!(lane.iter().all(|e| e.category == ActivityCategory::Error));
+        let retained: Vec<&str> = lane.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(retained, vec!["E1", "E2"]);
         // The ERRORS filter returns both retained errors without the
         // errors-only toggle, while the recent error is still in activity.
@@ -1411,7 +1445,7 @@ mod tests {
     fn error_retention_is_bounded() {
         let mut app = app();
         let t0 = app.started_at;
-        for i in 0..ERROR_CAPACITY + 5 {
+        for i in 0..FILTER_CAPACITY + 5 {
             app.apply_event_at(
                 TuiEvent::RunError(RunErrorRecord {
                     code: format!("C{i}"),
@@ -1420,12 +1454,251 @@ mod tests {
                 t0,
             );
         }
-        assert_eq!(app.errors.len(), ERROR_CAPACITY);
+        let lane = &app.retained[ActivityFilter::Errors.lane()];
+        assert_eq!(lane.len(), FILTER_CAPACITY);
         // The five oldest errors were evicted; the retained window slid.
-        assert_eq!(app.errors.front().unwrap().path, "C5");
+        assert_eq!(lane.front().unwrap().path, "C5");
         assert_eq!(
-            app.errors.back().unwrap().path,
-            format!("C{}", ERROR_CAPACITY + 4)
+            lane.back().unwrap().path,
+            format!("C{}", FILTER_CAPACITY + 4)
         );
+    }
+    /// An event whose category matches `lane`'s filter class, with a unique
+    /// path `f{i}`.
+    fn lane_event(lane: ActivityFilter, i: usize) -> TuiEvent {
+        match lane {
+            ActivityFilter::Copied => item(
+                &format!("f{i}"),
+                ItemStatus::Transferred {
+                    target: PathBuf::from("kept.jpg"),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+                0,
+            ),
+            ActivityFilter::Duplicates => item(
+                &format!("f{i}"),
+                ItemStatus::Duplicate {
+                    existing: PathBuf::from("old.jpg"),
+                },
+                0,
+            ),
+            ActivityFilter::Bursts => item(
+                &format!("f{i}"),
+                ItemStatus::Burst {
+                    kept: PathBuf::from("kept.jpg"),
+                },
+                0,
+            ),
+            ActivityFilter::Similars => item(
+                &format!("f{i}"),
+                ItemStatus::Similar {
+                    kept: PathBuf::from("kept.jpg"),
+                },
+                0,
+            ),
+            ActivityFilter::Skipped => item(&format!("f{i}"), ItemStatus::Unsupported, 0),
+            ActivityFilter::Errors => TuiEvent::RunError(RunErrorRecord {
+                code: format!("f{i}"),
+                message: format!("error {i}"),
+            }),
+            ActivityFilter::All => unreachable!("All has no lane"),
+        }
+    }
+    #[test]
+    fn all_filters_retain_history_after_eviction() {
+        let mut retained_app = app();
+        let t0 = retained_app.started_at;
+        let exif = DateProvenance::ExifOriginal;
+        // A diverse batch: one entry per category class.
+        retained_app.apply_event_at(
+            item(
+                "a.jpg",
+                ItemStatus::Transferred {
+                    target: PathBuf::from("kept.jpg"),
+                    provenance: exif,
+                },
+                10,
+            ),
+            t0,
+        );
+        retained_app.apply_event_at(
+            item(
+                "dup.jpg",
+                ItemStatus::Duplicate {
+                    existing: PathBuf::from("old.jpg"),
+                },
+                5,
+            ),
+            t0,
+        );
+        retained_app.apply_event_at(
+            item(
+                "burst.jpg",
+                ItemStatus::Burst {
+                    kept: PathBuf::from("kept.jpg"),
+                },
+                6,
+            ),
+            t0,
+        );
+        retained_app.apply_event_at(
+            item(
+                "sim.jpg",
+                ItemStatus::Similar {
+                    kept: PathBuf::from("kept.jpg"),
+                },
+                7,
+            ),
+            t0,
+        );
+        retained_app.apply_event_at(item("uns.jpg", ItemStatus::Unsupported, 8), t0);
+        retained_app.apply_event_at(
+            item(
+                "fail.jpg",
+                ItemStatus::Failed {
+                    code: "E".into(),
+                    message: "bad".into(),
+                },
+                0,
+            ),
+            t0,
+        );
+        retained_app.apply_event_at(
+            TuiEvent::RunError(RunErrorRecord {
+                code: "R".into(),
+                message: "run".into(),
+            }),
+            t0,
+        );
+        // Flood with copies so every diverse entry is evicted from the
+        // scrolling activity log. The flood category must not match the
+        // Skipped or Errors lanes' categories: a flood of those classes
+        // would exceed the lane's own capacity and evict the diverse
+        // entries the assertions below require. A Copied flood only
+        // touches the Copied lane, which demonstrates bounded retention.
+        for i in 0..ACTIVITY_CAPACITY + 5 {
+            retained_app.apply_event_at(
+                item(
+                    &format!("flood{i}.jpg"),
+                    ItemStatus::Transferred {
+                        target: PathBuf::from("kept.jpg"),
+                        provenance: exif,
+                    },
+                    0,
+                ),
+                t0,
+            );
+        }
+        assert_eq!(retained_app.activity.len(), ACTIVITY_CAPACITY);
+        for gone in [
+            "a.jpg",
+            "dup.jpg",
+            "burst.jpg",
+            "sim.jpg",
+            "uns.jpg",
+            "fail.jpg",
+            "R",
+        ] {
+            assert!(
+                !retained_app.activity.iter().any(|e| e.path == gone),
+                "{gone} should be evicted from activity"
+            );
+        }
+        // Every lane keeps its own history, oldest first.
+        let paths = |app: &TuiApp| -> Vec<String> {
+            app.visible_activity()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect()
+        };
+        retained_app.filter = ActivityFilter::Copied;
+        let visible = paths(&retained_app);
+        // The Copied lane is bounded: the early copy was evicted by the
+        // flood and the retained window holds the newest copies.
+        assert_eq!(visible.len(), FILTER_CAPACITY);
+        assert_eq!(visible.first().unwrap(), "flood5.jpg");
+        assert_eq!(
+            visible.last().unwrap(),
+            &format!("flood{}.jpg", ACTIVITY_CAPACITY + 4)
+        );
+        retained_app.filter = ActivityFilter::Duplicates;
+        assert_eq!(paths(&retained_app), vec!["dup.jpg"]);
+        retained_app.filter = ActivityFilter::Bursts;
+        assert_eq!(paths(&retained_app), vec!["burst.jpg"]);
+        retained_app.filter = ActivityFilter::Similars;
+        assert_eq!(paths(&retained_app), vec!["sim.jpg"]);
+        retained_app.filter = ActivityFilter::Skipped;
+        assert_eq!(
+            paths(&retained_app),
+            vec!["dup.jpg", "burst.jpg", "sim.jpg", "uns.jpg"]
+        );
+        retained_app.filter = ActivityFilter::Errors;
+        assert_eq!(paths(&retained_app), vec!["fail.jpg", "R"]);
+        // Reverse direction: a Skipped flood leaves the early Copied lane
+        // intact while the All view shows only the recent activity window.
+        let mut app2 = app();
+        let t0 = app2.started_at;
+        app2.apply_event_at(
+            item(
+                "early0.jpg",
+                ItemStatus::Transferred {
+                    target: PathBuf::from("kept.jpg"),
+                    provenance: exif,
+                },
+                10,
+            ),
+            t0,
+        );
+        app2.apply_event_at(
+            item(
+                "early1.jpg",
+                ItemStatus::Transferred {
+                    target: PathBuf::from("kept.jpg"),
+                    provenance: exif,
+                },
+                10,
+            ),
+            t0,
+        );
+        let skip = item("f.jpg", ItemStatus::Unsupported, 0);
+        for _ in 0..ACTIVITY_CAPACITY + 5 {
+            app2.apply_event_at(skip.clone(), t0);
+        }
+        app2.filter = ActivityFilter::Copied;
+        assert_eq!(paths(&app2), vec!["early0.jpg", "early1.jpg"]);
+        app2.filter = ActivityFilter::All;
+        assert_eq!(app2.visible_activity().len(), ACTIVITY_CAPACITY);
+        assert!(app2
+            .visible_activity()
+            .iter()
+            .all(|e| e.category == ActivityCategory::Skipped));
+    }
+    #[test]
+    fn filter_lanes_are_bounded() {
+        for lane_filter in FILTER_LANES {
+            let mut app = app();
+            let t0 = app.started_at;
+            for i in 0..FILTER_CAPACITY + 5 {
+                app.apply_event_at(lane_event(lane_filter, i), t0);
+            }
+            app.filter = lane_filter;
+            let visible = app.visible_activity();
+            assert_eq!(
+                visible.len(),
+                FILTER_CAPACITY,
+                "lane for {lane_filter:?} should be bounded"
+            );
+            // The five oldest entries were evicted; the newest are retained.
+            assert_eq!(
+                visible.first().unwrap().path,
+                "f5",
+                "lane for {lane_filter:?} should evict its oldest entries"
+            );
+            assert_eq!(
+                visible.last().unwrap().path,
+                format!("f{}", FILTER_CAPACITY + 4),
+                "lane for {lane_filter:?} should retain its newest entries"
+            );
+        }
     }
 }
