@@ -114,10 +114,12 @@ NAMING
 
 MEDIA FORMATS
 
-  Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng
-  Videos: .mov .mp4 .m4v .avi
-  Capture dates come from EXIF (photos) or QuickTime keys (videos; AVI falls
-  back to RIFF DateCreated); other files are unsupported.
+  Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng .gif
+  Videos: .mov .mp4 .m4v .avi .3gp .3g2 .mpg .mpeg .wmv .flv .mkv
+  Capture dates come from EXIF/XMP (photos; GIF when present) or QuickTime
+  keys (videos; AVI falls back to RIFF DateCreated, WMV to ASF CreationDate,
+  and MKV to Matroska Info DateTimeOriginal). MPEG/FLV carry no embedded
+  date and use the missing_date fallback; other files are unsupported.
 
 DUPLICATE DETECTION
 
@@ -928,6 +930,12 @@ mod tests_help_options {
             "issues",
             "pixmov ./camera-card",
             "EXIT STATUS",
+            "MEDIA FORMATS",
+            ".gif",
+            ".3gp",
+            ".mkv",
+            "ASF CreationDate",
+            "missing_date fallback",
         ] {
             assert!(out.contains(needle), "help output missing {needle:?}");
         }

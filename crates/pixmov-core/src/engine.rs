@@ -3026,7 +3026,10 @@ mod tests_support {
     }
 
     /// Extension-derived file type; `date` fills the EXIF and QuickTime date
-    /// fields, or the AVI RIFF `DateCreated` field for AVI files.
+    /// fields, the AVI RIFF `DateCreated` field for AVI files, the ASF
+    /// `CreationDate` field for WMV files, the Matroska `DateTimeOriginal`
+    /// field for MKV files, or the QuickTime `CreateDate` atom for 3GP/3G2
+    /// files.
     pub fn raw_for(path: &Path, date: Option<&str>) -> RawMetadata {
         let file_type = match lowercase_extension(path).as_deref() {
             Some("jpg") | Some("jpeg") => "JPEG",
@@ -3035,10 +3038,17 @@ mod tests_support {
             Some("heif") => "HEIF",
             Some("tif") | Some("tiff") => "TIFF",
             Some("dng") => "DNG",
+            Some("gif") => "GIF",
             Some("mov") => "MOV",
             Some("mp4") => "MP4",
             Some("m4v") => "M4V",
             Some("avi") => "AVI",
+            Some("3gp") => "3GP",
+            Some("3g2") => "3G2",
+            Some("mpg") | Some("mpeg") => "MPEG",
+            Some("wmv") => "WMV",
+            Some("flv") => "FLV",
+            Some("mkv") => "MKV",
             _ => "JPEG",
         };
         let mut raw = RawMetadata {
@@ -3046,11 +3056,15 @@ mod tests_support {
             ..RawMetadata::default()
         };
         if let Some(date) = date {
-            if file_type == "AVI" {
-                raw.riff_date_created = Some(date.to_string());
-            } else {
-                raw.exif_datetime_original = Some(date.to_string());
-                raw.quicktime_keys_creation_date = Some(date.to_string());
+            match file_type {
+                "AVI" => raw.riff_date_created = Some(date.to_string()),
+                "WMV" => raw.asf_creation_date = Some(date.to_string()),
+                "MKV" => raw.matroska_datetime_original = Some(date.to_string()),
+                "3GP" | "3G2" => raw.quicktime_create_date = Some(date.to_string()),
+                _ => {
+                    raw.exif_datetime_original = Some(date.to_string());
+                    raw.quicktime_keys_creation_date = Some(date.to_string());
+                }
             }
         }
         raw
@@ -3073,6 +3087,46 @@ mod tests_support {
         assert_eq!(
             got.provenance,
             crate::metadata::DateProvenance::RiffDateCreated
+        );
+        assert_eq!(got.offset, None);
+    }
+
+    /// WMV and MKV fixture dates must reach `select_capture_date` as the ASF
+    /// and Matroska candidates, not the QuickTime or RIFF fields.
+    #[test]
+    fn raw_for_wmv_mkv_dates_select_expected_provenance() {
+        let raw = raw_for(Path::new("clip.wmv"), Some("2012:09:09 07:36:11"));
+        assert_eq!(raw.file_type.as_deref(), Some("WMV"));
+        assert!(raw.quicktime_keys_creation_date.is_none());
+        assert!(raw.riff_date_created.is_none());
+        let got = crate::metadata::select_capture_date(
+            crate::metadata::MediaKind::Video,
+            &raw,
+            MissingDatePolicy::Skip,
+            None,
+        )
+        .expect("asf date");
+        assert_eq!(
+            got.provenance,
+            crate::metadata::DateProvenance::AsfCreationDate
+        );
+        assert_eq!(got.offset, None);
+
+        let raw = raw_for(Path::new("clip.mkv"), Some("2012:09:09 07:36:11"));
+        assert_eq!(raw.file_type.as_deref(), Some("MKV"));
+        assert!(raw.quicktime_keys_creation_date.is_none());
+        assert!(raw.riff_date_created.is_none());
+        assert!(raw.asf_creation_date.is_none());
+        let got = crate::metadata::select_capture_date(
+            crate::metadata::MediaKind::Video,
+            &raw,
+            MissingDatePolicy::Skip,
+            None,
+        )
+        .expect("matroska date");
+        assert_eq!(
+            got.provenance,
+            crate::metadata::DateProvenance::MatroskaDateTimeOriginal
         );
         assert_eq!(got.offset, None);
     }

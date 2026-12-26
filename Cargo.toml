@@ -20,7 +20,7 @@ tempfile = "3"
 fs2 = "0.4"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "gif"] }
 ratatui = "0.30"
 crossterm = "0.29"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "api-31", "tls-native"] }

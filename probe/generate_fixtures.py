@@ -93,6 +93,13 @@ def avi_video(name, date):
     return out
 
 
+def legacy_video(name, args):
+    out = FIX / name
+    run("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", "testsrc=size=160x120:rate=10", "-t", "0.5", *args, out)
+    return out
+
+
 def main():
     if FIX.exists():
         shutil.rmtree(FIX)
@@ -175,6 +182,27 @@ def main():
 
     # AVI with RIFF INFO DateCreated (ExifTool reports 2012:09:09T07:36:11).
     avi_video("video_riff.avi", "2012-09-09T07:36:11")
+
+    # Legacy phone / older video containers.
+    legacy_video("video_3gp.3gp", ["-c:v", "mpeg4", "-q:v", "5",
+        "-metadata", "creation_time=2012-09-09T07:36:11Z"])
+    legacy_video("video_3g2.3g2", ["-c:v", "mpeg4", "-q:v", "5",
+        "-metadata", "creation_time=2012-09-09T07:36:11Z"])
+    legacy_video("video_wmv.wmv", ["-c:v", "wmv2", "-b:v", "500k", "-f", "asf",
+        "-metadata", "creation_time=2012-09-09T07:36:11Z"])
+    legacy_video("video_mkv.mkv", ["-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-metadata", "creation_time=2012-09-09T07:36:11Z"])
+    legacy_video("video_mpeg.mpg", ["-c:v", "mpeg2video", "-b:v", "500k",
+        "-metadata", "date=2012-09-09T07:36:11"])
+    legacy_video("video_mpeg.mpeg", ["-c:v", "mpeg2video", "-b:v", "500k",
+        "-metadata", "date=2012-09-09T07:36:11"])
+    legacy_video("video_flv.flv", ["-c:v", "flv", "-f", "flv",
+        "-metadata", "date=2012-09-09T07:36:11"])
+
+    # GIF photo (no embedded date; mtime fallback applies).
+    gif_base = base_image("photo_gif", "silver")
+    run("sips", "-s", "format", "gif", gif_base["png"],
+        "--out", FIX / "photo_gif.gif")
 
     # Remove temporary base files; only named fixtures remain.
     for p in list(FIX.iterdir()):

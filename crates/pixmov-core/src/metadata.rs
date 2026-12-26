@@ -21,10 +21,17 @@ pub enum MediaKind {
 
 /// Classify a file extension (without the dot) as a [`MediaKind`], matching
 /// ASCII case-insensitively. Returns `None` for unknown extensions.
+///
+/// Supported photos: jpg, jpeg, png, heic, heif, tif, tiff, dng, gif.
+/// Supported videos: mov, mp4, m4v, avi, 3gp, 3g2, mpg, mpeg, wmv, flv, mkv.
 pub fn classify_extension(ext: &str) -> Option<MediaKind> {
     match ext.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" | "png" | "heic" | "heif" | "tif" | "tiff" | "dng" => Some(MediaKind::Photo),
-        "mov" | "mp4" | "m4v" | "avi" => Some(MediaKind::Video),
+        "jpg" | "jpeg" | "png" | "heic" | "heif" | "tif" | "tiff" | "dng" | "gif" => {
+            Some(MediaKind::Photo)
+        }
+        "mov" | "mp4" | "m4v" | "avi" | "3gp" | "3g2" | "mpg" | "mpeg" | "wmv" | "flv" | "mkv" => {
+            Some(MediaKind::Video)
+        }
         _ => None,
     }
 }
@@ -58,6 +65,10 @@ pub enum DateProvenance {
     QuicktimeUnzoned,
     /// AVI/RIFF `RIFF:DateCreated`.
     RiffDateCreated,
+    /// ASF/WMV `ASF:CreationDate`.
+    AsfCreationDate,
+    /// Matroska/MKV `Info:DateTimeOriginal`.
+    MatroskaDateTimeOriginal,
     /// File modification time, interpreted as local wall time.
     MtimeLocal,
     /// File modification time, interpreted as UTC.
@@ -75,6 +86,8 @@ impl DateProvenance {
             Self::QuicktimeUserdata => "quicktime-userdata",
             Self::QuicktimeUnzoned => "quicktime-unzoned",
             Self::RiffDateCreated => "riff-datecreated",
+            Self::AsfCreationDate => "asf-creationdate",
+            Self::MatroskaDateTimeOriginal => "matroska-datetimeoriginal",
             Self::MtimeLocal => "mtime-local",
             Self::MtimeUtc => "mtime-utc",
         }
@@ -146,6 +159,10 @@ pub struct RawMetadata {
     pub quicktime_create_date: Option<String>,
     /// AVI/Riff `RIFF:DateCreated`.
     pub riff_date_created: Option<String>,
+    /// ASF/WMV `ASF:CreationDate`.
+    pub asf_creation_date: Option<String>,
+    /// Matroska/MKV `Info:DateTimeOriginal`.
+    pub matroska_datetime_original: Option<String>,
     /// Camera manufacturer (`IFD0:Make`), used for burst grouping.
     pub camera_make: Option<String>,
     /// Camera model (`IFD0:Model`), used for burst grouping.
@@ -370,10 +387,18 @@ pub fn parse_valid_date(
 /// hint), then XMP `DateTimeOriginal`, then EXIF `CreateDate`. Video
 /// precedence: QuickTime keys `CreationDate`, then userdata
 /// `DateTimeOriginal`, then `CreateDate`; a QuickTime date with no parsed
-/// offset is recorded as [`DateProvenance::QuicktimeUnzoned`], then AVI/RIFF
-/// `DateCreated` as [`DateProvenance::RiffDateCreated`]. Invalid or
-/// placeholder fields fall through to the next candidate. When no date is
-/// usable, `Skip` yields `None`, `Mtime` falls back to the file
+/// offset is recorded as [`DateProvenance::QuicktimeUnzoned`], then
+/// AVI/RIFF `DateCreated` as [`DateProvenance::RiffDateCreated`], then
+/// ASF/WMV `CreationDate` as [`DateProvenance::AsfCreationDate`], then
+/// Matroska/MKV `DateTimeOriginal` as
+/// [`DateProvenance::MatroskaDateTimeOriginal`]. The ASF and Matroska
+/// provenance stays fixed even when the value carries an embedded offset,
+/// which is preserved when parsed; they never report
+/// [`DateProvenance::QuicktimeUnzoned`]. Formats without an embedded date
+/// (for example MPG/MPEG or FLV) fall through to the mtime policy, and GIF
+/// photos follow the photo precedence (EXIF/XMP when present, else mtime).
+/// Invalid or placeholder fields fall through to the next candidate. When no
+/// date is usable, `Skip` yields `None`, `Mtime` falls back to the file
 /// modification time as local wall time
 /// ([`DateProvenance::MtimeLocal`]), and `MtimeUtc` falls back to the
 /// modification time as UTC ([`DateProvenance::MtimeUtc`]).
@@ -433,10 +458,22 @@ pub fn select_capture_date(
                 Some((datetime, offset, provenance))
             })
             .next();
-            quicktime.or_else(|| {
-                let (datetime, offset) = parse_valid_date(raw.riff_date_created.as_deref()?, None)?;
-                Some((datetime, offset, DateProvenance::RiffDateCreated))
-            })
+            quicktime
+                .or_else(|| {
+                    let (datetime, offset) =
+                        parse_valid_date(raw.riff_date_created.as_deref()?, None)?;
+                    Some((datetime, offset, DateProvenance::RiffDateCreated))
+                })
+                .or_else(|| {
+                    let (datetime, offset) =
+                        parse_valid_date(raw.asf_creation_date.as_deref()?, None)?;
+                    Some((datetime, offset, DateProvenance::AsfCreationDate))
+                })
+                .or_else(|| {
+                    let (datetime, offset) =
+                        parse_valid_date(raw.matroska_datetime_original.as_deref()?, None)?;
+                    Some((datetime, offset, DateProvenance::MatroskaDateTimeOriginal))
+                })
         }
     };
 
@@ -498,6 +535,8 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
         quicktime_userdata_datetime_original: field("UserData:DateTimeOriginal"),
         quicktime_create_date: field("QuickTime:CreateDate"),
         riff_date_created: field("RIFF:DateCreated"),
+        asf_creation_date: field("ASF:CreationDate"),
+        matroska_datetime_original: field("Info:DateTimeOriginal"),
         camera_make: field("IFD0:Make"),
         camera_model: field("IFD0:Model"),
         subsec_time_original: field("ExifIFD:SubSecTimeOriginal"),
@@ -524,10 +563,17 @@ pub fn validate_media_format(
         Some("heif") => "HEIF",
         Some("tif") | Some("tiff") => "TIFF",
         Some("dng") => "DNG",
+        Some("gif") => "GIF",
         Some("mov") => "MOV",
         Some("mp4") => "MP4",
         Some("m4v") => "M4V",
         Some("avi") => "AVI",
+        Some("3gp") => "3GP",
+        Some("3g2") => "3G2",
+        Some("mpg") | Some("mpeg") => "MPEG",
+        Some("wmv") => "WMV",
+        Some("flv") => "FLV",
+        Some("mkv") => "MKV",
         _ => {
             return Err(MetadataError::InvalidMedia {
                 path: path.display().to_string(),
@@ -623,6 +669,8 @@ impl MetadataProvider for ExifToolProvider {
             .arg("-UserData:DateTimeOriginal")
             .arg("-QuickTime:CreateDate")
             .arg("-RIFF:DateCreated")
+            .arg("-ASF:CreationDate")
+            .arg("-Info:DateTimeOriginal")
             .arg("-Make")
             .arg("-Model")
             .arg("-SubSecTimeOriginal")
@@ -688,14 +736,19 @@ mod tests_classify {
 
     #[test]
     fn classify_extension_allowlisted_and_unknown() {
-        for ext in ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng"] {
+        for ext in [
+            "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng", "gif",
+        ] {
             assert_eq!(classify_extension(ext), Some(MediaKind::Photo), "ext {ext}");
         }
-        for ext in ["mov", "mp4", "m4v", "avi"] {
+        for ext in [
+            "mov", "mp4", "m4v", "avi", "3gp", "3g2", "mpg", "mpeg", "wmv", "flv", "mkv",
+        ] {
             assert_eq!(classify_extension(ext), Some(MediaKind::Video), "ext {ext}");
         }
         assert_eq!(classify_extension("JPG"), Some(MediaKind::Photo));
-        for ext in ["gif", "", "txt"] {
+        assert_eq!(classify_extension("MKV"), Some(MediaKind::Video));
+        for ext in ["", "txt", "webp"] {
             assert_eq!(classify_extension(ext), None, "ext {ext:?}");
         }
     }
@@ -705,6 +758,9 @@ mod tests_classify {
         assert_eq!(classify_path(Path::new("a/B.JPG")), Some(MediaKind::Photo));
         assert_eq!(classify_path(Path::new("x.MP4")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("y.AVI")), Some(MediaKind::Video));
+        assert_eq!(classify_path(Path::new("z.GIF")), Some(MediaKind::Photo));
+        assert_eq!(classify_path(Path::new("v.WMV")), Some(MediaKind::Video));
+        assert_eq!(classify_path(Path::new("w.MKV")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("noext")), None);
         assert_eq!(classify_path(Path::new("a.b.c")), None);
     }
@@ -728,6 +784,11 @@ mod tests_classify {
             (DateProvenance::QuicktimeUserdata, "quicktime-userdata"),
             (DateProvenance::QuicktimeUnzoned, "quicktime-unzoned"),
             (DateProvenance::RiffDateCreated, "riff-datecreated"),
+            (DateProvenance::AsfCreationDate, "asf-creationdate"),
+            (
+                DateProvenance::MatroskaDateTimeOriginal,
+                "matroska-datetimeoriginal",
+            ),
             (DateProvenance::MtimeLocal, "mtime-local"),
             (DateProvenance::MtimeUtc, "mtime-utc"),
         ];
@@ -1113,6 +1174,203 @@ mod tests_select {
             None
         );
     }
+
+    fn asf(value: Option<&str>) -> RawMetadata {
+        RawMetadata {
+            asf_creation_date: value.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn video_asf_creation_date_fallback() {
+        // An ASF-only date selects AsfCreationDate with no offset.
+        let got = select(MediaKind::Video, &asf(Some("2012:09:09 07:36:11"))).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, got.offset),
+            (
+                DateProvenance::AsfCreationDate,
+                dt(2012, 9, 9, 7, 36, 11),
+                None
+            )
+        );
+        // An embedded offset (including Zulu) is preserved while the
+        // provenance stays AsfCreationDate, never QuicktimeUnzoned.
+        let got = select(MediaKind::Video, &asf(Some("2012:09:09 07:36:11+08:00"))).unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::AsfCreationDate, Some(28800))
+        );
+        let got = select(MediaKind::Video, &asf(Some("2012:09:09 07:36:11Z"))).unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::AsfCreationDate, Some(0))
+        );
+        // QuickTime and RIFF candidates win over ASF.
+        let raw = RawMetadata {
+            riff_date_created: Some("2013:04:05 06:07:08+09:00".to_string()),
+            asf_creation_date: Some("2012:09:09 07:36:11".to_string()),
+            ..Default::default()
+        };
+        let got = select(MediaKind::Video, &raw).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::RiffDateCreated,
+                dt(2013, 4, 5, 6, 7, 8),
+                Some(32400)
+            )
+        );
+        // Invalid and placeholder ASF dates are rejected like any other
+        // candidate and fall through to the mtime policy or Skip.
+        assert_eq!(
+            select(MediaKind::Video, &asf(Some("0000:00:00 00:00:00"))),
+            None
+        );
+        assert_eq!(select(MediaKind::Video, &asf(Some("garbage"))), None);
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let got = select_capture_date(
+            MediaKind::Video,
+            &asf(Some("1970:01:01 00:00:00")),
+            MissingDatePolicy::MtimeUtc,
+            Some(t),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0))
+        );
+    }
+
+    fn mkv(value: Option<&str>) -> RawMetadata {
+        RawMetadata {
+            matroska_datetime_original: value.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn video_matroska_datetime_original_fallback() {
+        // A Matroska-only date selects MatroskaDateTimeOriginal with no
+        // offset, even though the value carries no zone information.
+        let got = select(MediaKind::Video, &mkv(Some("2012:09:09 07:36:11"))).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, got.offset),
+            (
+                DateProvenance::MatroskaDateTimeOriginal,
+                dt(2012, 9, 9, 7, 36, 11),
+                None
+            )
+        );
+        // An embedded offset (including Zulu) is preserved while the
+        // provenance stays MatroskaDateTimeOriginal, never QuicktimeUnzoned.
+        let got = select(MediaKind::Video, &mkv(Some("2012:09:09 07:36:11-05:00"))).unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::MatroskaDateTimeOriginal, Some(-18000))
+        );
+        let got = select(MediaKind::Video, &mkv(Some("2012:09:09 07:36:11Z"))).unwrap();
+        assert_eq!(
+            (got.provenance, off(got.offset)),
+            (DateProvenance::MatroskaDateTimeOriginal, Some(0))
+        );
+        // ASF wins over Matroska, which wins over nothing else.
+        let raw = RawMetadata {
+            asf_creation_date: Some("2013:04:05 06:07:08+09:00".to_string()),
+            matroska_datetime_original: Some("2012:09:09 07:36:11".to_string()),
+            ..Default::default()
+        };
+        let got = select(MediaKind::Video, &raw).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::AsfCreationDate,
+                dt(2013, 4, 5, 6, 7, 8),
+                Some(32400)
+            )
+        );
+        // Invalid and placeholder Matroska dates fall through to the mtime
+        // policy or Skip.
+        assert_eq!(
+            select(MediaKind::Video, &mkv(Some("0000:00:00 00:00:00"))),
+            None
+        );
+        assert_eq!(select(MediaKind::Video, &mkv(Some("garbage"))), None);
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let got = select_capture_date(
+            MediaKind::Video,
+            &mkv(Some("1970:01:01 00:00:00")),
+            MissingDatePolicy::Mtime,
+            Some(t),
+        )
+        .unwrap();
+        assert_eq!(got.provenance, DateProvenance::MtimeLocal);
+    }
+
+    #[test]
+    fn dateless_video_formats_use_missing_date_policy() {
+        // MPG/MPEG/FLV carry no embedded capture date fields, so selection
+        // falls through to the configured policy.
+        for empty in [
+            RawMetadata::default(),
+            RawMetadata {
+                file_type: Some("MPEG".to_string()),
+                ..Default::default()
+            },
+            RawMetadata {
+                file_type: Some("FLV".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                select_capture_date(MediaKind::Video, &empty, MissingDatePolicy::Skip, None),
+                None
+            );
+            let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+            let got = select_capture_date(
+                MediaKind::Video,
+                &empty,
+                MissingDatePolicy::MtimeUtc,
+                Some(t),
+            )
+            .unwrap();
+            assert_eq!(
+                (got.provenance, got.datetime, off(got.offset)),
+                (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0))
+            );
+        }
+        // A GIF is a photo: EXIF/XMP when present, else the mtime policy.
+        let gif = RawMetadata {
+            file_type: Some("GIF".to_string()),
+            xmp_datetime_original: Some("2013:04:05 06:07:08+09:00".to_string()),
+            ..Default::default()
+        };
+        let got = select(MediaKind::Photo, &gif).unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (
+                DateProvenance::XmpOriginal,
+                dt(2013, 4, 5, 6, 7, 8),
+                Some(32400)
+            )
+        );
+        let bare = RawMetadata {
+            file_type: Some("GIF".to_string()),
+            ..Default::default()
+        };
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let got = select_capture_date(
+            MediaKind::Photo,
+            &bare,
+            MissingDatePolicy::MtimeUtc,
+            Some(t),
+        )
+        .unwrap();
+        assert_eq!(
+            (got.provenance, got.datetime, off(got.offset)),
+            (DateProvenance::MtimeUtc, dt(1970, 1, 1, 0, 0, 1), Some(0))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1129,6 +1387,8 @@ mod tests_json {
         "UserData:DateTimeOriginal": "2012:09:09 07:36:11+08:00",
         "QuickTime:CreateDate": "2011:01:02 03:04:05",
         "RIFF:DateCreated": "2012:09:09T07:36:11",
+        "ASF:CreationDate": "2012:09:09 07:36:11+08:00",
+        "Info:DateTimeOriginal": "2013:04:05T06:07:08Z",
         "IFD0:Make": "Samsung",
         "IFD0:Model": "GT-N7105",
         "ExifIFD:SubSecTimeOriginal": "123456",
@@ -1170,6 +1430,14 @@ mod tests_json {
         assert_eq!(
             raw.riff_date_created.as_deref(),
             Some("2012:09:09T07:36:11")
+        );
+        assert_eq!(
+            raw.asf_creation_date.as_deref(),
+            Some("2012:09:09 07:36:11+08:00")
+        );
+        assert_eq!(
+            raw.matroska_datetime_original.as_deref(),
+            Some("2013:04:05T06:07:08Z")
         );
         assert_eq!(raw.camera_make.as_deref(), Some("Samsung"));
         assert_eq!(raw.camera_model.as_deref(), Some("GT-N7105"));
@@ -1255,10 +1523,18 @@ mod tests_json {
             ("a.tif", "TIFF"),
             ("a.tiff", "TIFF"),
             ("a.dng", "DNG"),
+            ("a.gif", "GIF"),
             ("a.mov", "MOV"),
             ("a.mp4", "MP4"),
             ("a.m4v", "M4V"),
             ("a.avi", "AVI"),
+            ("a.3gp", "3GP"),
+            ("a.3g2", "3G2"),
+            ("a.mpg", "MPEG"),
+            ("a.mpeg", "MPEG"),
+            ("a.wmv", "WMV"),
+            ("a.flv", "FLV"),
+            ("a.mkv", "MKV"),
         ] {
             assert!(
                 validate_media_format(Path::new(name), &raw_with(Some(ft))).is_ok(),
@@ -1277,11 +1553,21 @@ mod tests_json {
             Err(MetadataError::InvalidMedia { detected, .. }) => assert_eq!(detected, "MP4"),
             other => panic!("expected InvalidMedia with MP4, got {other:?}"),
         }
+        match validate_media_format(Path::new("a.mkv"), &raw_with(Some("MATROSKA"))) {
+            Err(MetadataError::InvalidMedia { detected, .. }) => {
+                assert_eq!(detected, "MATROSKA")
+            }
+            other => panic!("expected InvalidMedia with MATROSKA, got {other:?}"),
+        }
+        match validate_media_format(Path::new("a.wmv"), &raw_with(Some("ASF"))) {
+            Err(MetadataError::InvalidMedia { detected, .. }) => assert_eq!(detected, "ASF"),
+            other => panic!("expected InvalidMedia with ASF, got {other:?}"),
+        }
         assert!(matches!(
             validate_media_format(Path::new("a.jpg"), &raw_with(None)),
             Err(MetadataError::MalformedOutput(_))
         ));
-        for p in ["noext", "a.txt", "a.gif"] {
+        for p in ["noext", "a.txt", "a.webp"] {
             assert!(
                 matches!(
                     validate_media_format(Path::new(p), &raw_with(Some("JPEG"))),
@@ -1354,6 +1640,8 @@ mod tests_provider {
         assert!(cap.contains(file.to_str().unwrap()), "capture: {cap}");
         assert!(cap.contains("-QuickTime:CreateDate"), "capture: {cap}");
         assert!(cap.contains("-RIFF:DateCreated"), "capture: {cap}");
+        assert!(cap.contains("-ASF:CreationDate"), "capture: {cap}");
+        assert!(cap.contains("-Info:DateTimeOriginal"), "capture: {cap}");
         assert!(cap.contains("-Make"), "capture: {cap}");
         assert!(cap.contains("-Model"), "capture: {cap}");
         assert!(cap.contains("-SubSecTimeOriginal"), "capture: {cap}");

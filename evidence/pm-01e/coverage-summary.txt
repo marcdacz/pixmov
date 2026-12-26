@@ -1,7 +1,7 @@
 Filename                         Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 pixmov-cli/src/json.rs               847                41    95.16%          31                 2    93.55%         605                14    97.69%           0                 0         -
-pixmov-cli/src/main.rs              1973               105    94.68%          61                 6    90.16%        1682                63    96.25%           0                 0         -
+pixmov-cli/src/main.rs              1979               105    94.69%          61                 6    90.16%        1688                63    96.27%           0                 0         -
 pixmov-cli/src/tui/model.rs          904                38    95.80%          54                 2    96.30%         843                36    95.73%           0                 0         -
 pixmov-cli/src/tui/render.rs        1358                62    95.43%          65                 0   100.00%        1201                51    95.75%           0                 0         -
 pixmov-cli/src/tui/run.rs            507               178    64.89%          40                22    45.00%         435               167    61.61%           0                 0         -
@@ -9,14 +9,14 @@ pixmov-core/src/bestshot.rs          572                 8    98.60%          34
 pixmov-core/src/burst.rs             515                10    98.06%          42                 0   100.00%         350                10    97.14%           0                 0         -
 pixmov-core/src/config.rs           1298                 1    99.92%          84                 0   100.00%        1040                 1    99.90%           0                 0         -
 pixmov-core/src/duplicate.rs         874                84    90.39%          31                 5    83.87%         619                45    92.73%           0                 0         -
-pixmov-core/src/engine.rs           5339               589    88.97%         251                23    90.84%        4337               648    85.06%           0                 0         -
+pixmov-core/src/engine.rs           5391               595    88.96%         252                23    90.87%        4380               654    85.07%           0                 0         -
 pixmov-core/src/index.rs            2417               210    91.31%         139                 4    97.12%        2092                42    97.99%           0                 0         -
 pixmov-core/src/lib.rs                11                 0   100.00%           2                 0   100.00%           7                 0   100.00%           0                 0         -
-pixmov-core/src/metadata.rs         1219                46    96.23%          90                 7    92.22%        1044                40    96.17%           0                 0         -
+pixmov-core/src/metadata.rs         1506                48    96.81%          97                 7    92.78%        1257                42    96.66%           0                 0         -
 pixmov-core/src/report.rs            770                 0   100.00%          49                 0   100.00%         898                 0   100.00%           0                 0         -
 pixmov-core/src/scan.rs              312                 8    97.44%          23                 2    91.30%         253                 5    98.02%           0                 0         -
 pixmov-core/src/smartshot.rs        1277               114    91.07%          89                27    69.66%         827               103    87.55%           0                 0         -
 pixmov-core/src/template.rs          450                 7    98.44%          33                 0   100.00%         294                 7    97.62%           0                 0         -
 pixmov-core/src/transfer.rs          683                34    95.02%          41                 2    95.12%         529                25    95.27%           0                 0         -
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-TOTAL                              21326              1535    92.80%        1159               102    91.20%       17407              1265    92.73%           0                 0         -
+TOTAL                              21671              1543    92.88%        1167               102    91.26%       17669              1273    92.80%           0                 0         -
