@@ -130,10 +130,10 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 346 tests total):
+Commands: `cargo test --workspace` (all pass, 348 tests total):
 
 - `pixmov-core` unit tests: 267
-- `pixmov-cli` unit tests: 50 (CLI/output modes, JSON sink, TUI model/render/runtime)
+- `pixmov-cli` unit tests: 52 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures + bundled smart models): 29
   - `bestshot.rs` 3, `burst_detection.rs` 3, `clean_duplicates.rs` 3,
@@ -436,6 +436,17 @@ Added support for legacy phone/older video containers and GIF photos:
   validation, ExifTool JSON mapping/args, ASF/Matroska/RIFF precedence and
   placeholder fallback; help/README updated.
 
+## TUI throughput chart width follow-up (2026-12-26)
+
+The TUI throughput sparkline previously passed 60 bucket values directly to
+Ratatui's `Sparkline`, which renders one bar per column, so on terminals wider
+than 60 columns the 60-second series stopped mid-chart while `Now` remained at
+the far right. `TuiApp::chart_values_for_width(width)` now resamples the 60
+buckets to the actual chart width (repeating/interpolating on wide terminals,
+max-aggregating adjacent buckets on narrow terminals; oldest left, newest
+right). Added model tests and a 100×35 render test asserting bar glyphs reach
+both edges of the chart.
+
 ## Unit-only coverage breakdown
 
 Command: `cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lib
@@ -446,8 +457,8 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | --- | ---: | ---: | ---: | ---: |
 | pixmov-cli/src/json.rs | 591 / 605 | 97.69% | 95.16% | 93.55% |
 | pixmov-cli/src/main.rs | 1625 / 1688 | 96.27% | 94.69% | 90.16% |
-| pixmov-cli/src/tui/model.rs | 807 / 843 | 95.73% | 95.80% | 96.30% |
-| pixmov-cli/src/tui/render.rs | 1150 / 1201 | 95.75% | 95.43% | 100.00% |
+| pixmov-cli/src/tui/model.rs | 848 / 884 | 95.93% | 96.08% | 96.61% |
+| pixmov-cli/src/tui/render.rs | 1170 / 1221 | 95.82% | 95.54% | 100.00% |
 | pixmov-cli/src/tui/run.rs | 268 / 435 | 61.61% | 64.89% | 45.00% |
 | pixmov-core/src/bestshot.rs | 343 / 351 | 97.72% | 98.60% | 100.00% |
 | pixmov-core/src/burst.rs | 340 / 350 | 97.14% | 98.06% | 100.00% |
@@ -463,13 +474,13 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
 | **Core crate total** | **11955 / 12897** | **92.70%** | **93.04%** | **92.36%** |
-| **CLI crate total** | **4441 / 4772** | **93.06%** | **92.42%** | **87.25%** |
-| **Workspace total** | **16396 / 17669** | **92.80%** | **92.88%** | **91.26%** |
+| **CLI crate total** | **4502 / 4833** | **93.15%** | **92.55%** | **87.60%** |
+| **Workspace total** | **16457 / 17730** | **92.82%** | **92.91%** | **91.31%** |
 
 Presentation extension coverage note: `tui/run.rs` is 61.43% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (93.06%) and the workspace gate (92.80%).
+per-crate line threshold (93.15%) and the workspace gate (92.82%).
 `smartshot.rs` is 87.55% lines; remaining uncovered lines are defensive ONNX
 load/error branches and geometry fallback paths, while real portrait/group
 inference paths are covered by the public-domain sample tests.
@@ -479,7 +490,7 @@ lowest at 85.07%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other core modules are 85–100%
-line-covered; workspace aggregate exceeds the 90% gate by 2.80 points. Full
+line-covered; workspace aggregate exceeds the 90% gate by 2.82 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)
