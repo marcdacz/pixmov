@@ -6,9 +6,9 @@ Import photos and videos from your camera card into folders by capture date. Pix
 
 ## Quick start
 
-> Homebrew release coming soon. Until then, [build from source](docs/build-and-install.md).
-
 ```sh
+brew tap marcdacz/tap
+brew trust marcdacz/tap   # Homebrew 7+ only, once per machine
 brew install pixmov
 ```
 
@@ -33,3 +33,8 @@ Add `--dry-run` to preview the import first.
 - [Configuration](docs/configuration.md) — Save your import defaults.
 - [Troubleshooting](docs/troubleshooting.md) — Resolve import errors.
 - [All documentation](docs/README.md) — Browse the full topic index.
+
+## License
+
+Pixmov is [MIT licensed](LICENSE). Bundled third-party components and sample
+images are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -2,7 +2,16 @@
 
 [Documentation index](README.md) · [Pixmov](../README.md)
 
-No Homebrew formula is published yet. Build from source below.
+## Homebrew
+
+```sh
+brew tap marcdacz/tap
+brew trust marcdacz/tap   # Homebrew 7+ only, once per machine
+brew install pixmov
+```
+
+The formula installs ExifTool as a dependency. Homebrew 7+ requires trusting
+third-party taps once before their formulae can be loaded.
 
 ## Requirements
 
