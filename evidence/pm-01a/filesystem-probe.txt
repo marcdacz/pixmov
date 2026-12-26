@@ -1,9 +1,0 @@
-hard-link publish created target, stage removed: True True
-target bytes: b'payload-1'
-no-clobber hard link refused existing target: errno 17 EEXIST
-existing target bytes after refused publish: b'payload-1'
-case variant resolves to existing target: True
-case variant link refused (case-insensitive): EEXIST
-cancelled stage removed: True
-directory fsync: supported
-os.replace would overwrite; pixmov uses link() for no-clobber publication

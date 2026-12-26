@@ -20,11 +20,11 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-/// Path of a file inside the repository's burst probe fixture tree.
+/// Path of a file inside the repository's burst fixture tree.
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .join("probe/burst")
+        .join("fixtures/bursts")
         .join(name)
 }
 

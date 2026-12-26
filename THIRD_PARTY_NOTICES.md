@@ -38,8 +38,8 @@ Full license texts are shipped in `crates/pixmov-core/models/`.
 - **Purpose:** 468 dense face landmarks for eye openness, mouth/expression
   geometry, head orientation and facial sharpness scoring.
 
-## Sample photographs (probe artifacts)
+## Sample photographs (test fixtures)
 
-`probe/bestshot/samples/` contains public-domain / CC0 photographs used only for
-local validation and screenshots; see `probe/bestshot/samples/SOURCES.md` for
+`fixtures/bestshot/` contains public-domain / CC0 photographs used only for
+local validation and screenshots; see `fixtures/bestshot/SOURCES.md` for
 attribution and licenses. They are not bundled into the Pixmov binary.

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../probe/fixtures")
+        .join("../../fixtures/formats")
         .join(rel)
 }
 

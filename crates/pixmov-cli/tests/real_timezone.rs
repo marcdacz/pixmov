@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Path of a file inside the repository's probe fixtures tree.
+/// Path of a file inside the repository's format fixture tree.
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .join("probe/fixtures")
+        .join("fixtures/formats")
         .join(rel)
 }
 

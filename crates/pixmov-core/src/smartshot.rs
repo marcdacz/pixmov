@@ -902,10 +902,10 @@ mod tests {
     }
 
     /// Load one of the public-domain / CC0 validation samples (see
-    /// `probe/bestshot/samples/SOURCES.md`).
+    /// `fixtures/bestshot/SOURCES.md`).
     fn sample_image(name: &str) -> DynamicImage {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../probe/bestshot/samples")
+            .join("../../fixtures/bestshot")
             .join(name);
         image::open(&path)
             .unwrap_or_else(|e| panic!("failed to open sample {}: {e}", path.display()))

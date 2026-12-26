@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-/// Path of a file inside the repository's probe tree.
+/// Path of a file inside the repository's worked-import fixture tree.
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../probe")
+        .join("../../fixtures")
         .join(rel)
 }
 
@@ -48,7 +48,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
     // A textured PNG without capture metadata, pinned to 2014-05-13 16:53:20
     // UTC, which is 2014-05-14 02:53:20 in Australia/Melbourne (AEST, +10).
     let unknown = source.join("unknown.png");
-    std::fs::copy(fixture("section8/card/unknown.png"), &unknown).unwrap();
+    std::fs::copy(fixture("worked_import/card/unknown.png"), &unknown).unwrap();
     let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
     File::options()
         .write(true)
