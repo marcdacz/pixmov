@@ -27,8 +27,10 @@ fn copy_fixture(name: &str, card: &Path) {
     std::fs::copy(fixture(name), card.join(name)).unwrap();
 }
 
-/// The 20 fixture files copied onto the card (photo_missing.jpg has no date).
-const FIXTURES: [&str; 20] = [
+/// The 28 fixture files copied onto the card. Five have no embedded capture
+/// date (photo_missing.jpg, video_mpeg.mpg, video_mpeg.mpeg, video_flv.flv,
+/// photo_gif.gif) and are skipped by the `--missing-date skip` policy.
+const FIXTURES: [&str; 28] = [
     "photo_exif.jpg",
     "photo_exif.jpeg",
     "photo_exif.png",
@@ -43,17 +45,25 @@ const FIXTURES: [&str; 20] = [
     "photo_malformed.jpg",
     "photo_leap.jpg",
     "photo_zero.jpg",
+    "photo_gif.gif",
     "video_keys.mov",
     "video_keys.mp4",
     "video_riff.avi",
     "video_userdata.m4v",
     "video_unzoned.mov",
+    "video_3gp.3gp",
+    "video_3g2.3g2",
+    "video_wmv.wmv",
+    "video_mkv.mkv",
+    "video_mpeg.mpg",
+    "video_mpeg.mpeg",
+    "video_flv.flv",
     "photo_missing.jpg",
 ];
 
 /// Item lines expected on stdout of the first run (scan order is ascending
 /// by native path bytes, so collision suffixes are deterministic).
-const ITEMS: [&str; 20] = [
+const ITEMS: [&str; 28] = [
     "COPY photo_exif.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]",
     "COPY photo_exif.jpeg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpeg [exif-original]",
     "COPY photo_exif.png -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.png [exif-original]",
@@ -73,12 +83,20 @@ const ITEMS: [&str; 20] = [
     "COPY video_riff.avi -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.avi [riff-datecreated]",
     "COPY video_userdata.m4v -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.m4v [quicktime-userdata]",
     "COPY video_unzoned.mov -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.mov [quicktime-unzoned]",
+    "COPY video_3gp.3gp -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.3gp [quicktime-unzoned]",
+    "COPY video_3g2.3g2 -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.3g2 [quicktime-unzoned]",
+    "COPY video_wmv.wmv -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.wmv [asf-creationdate]",
+    "COPY video_mkv.mkv -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mkv [matroska-datetimeoriginal]",
     "SKIP photo_missing.jpg [missing-date]",
+    "SKIP video_mpeg.mpg [missing-date]",
+    "SKIP video_mpeg.mpeg [missing-date]",
+    "SKIP video_flv.flv [missing-date]",
+    "SKIP photo_gif.gif [missing-date]",
 ];
 
 /// Each imported file's destination-relative target mapped to its fixture.
 fn targets() -> BTreeMap<&'static str, &'static str> {
-    const PAIRS: [(&str, &str); 19] = [
+    const PAIRS: [(&str, &str); 23] = [
         (
             "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg",
             "photo_exif.jpg",
@@ -134,6 +152,22 @@ fn targets() -> BTreeMap<&'static str, &'static str> {
         (
             "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.mov",
             "video_unzoned.mov",
+        ),
+        (
+            "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.3gp",
+            "video_3gp.3gp",
+        ),
+        (
+            "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.3g2",
+            "video_3g2.3g2",
+        ),
+        (
+            "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.wmv",
+            "video_wmv.wmv",
+        ),
+        (
+            "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mkv",
+            "video_mkv.mkv",
         ),
         (
             "2013/04_Apr/2013-04-05/2013-04-05 06.07.08.jpg",
@@ -203,16 +237,25 @@ fn all_real_formats_dates_and_collisions() {
     for needle in ITEMS {
         assert!(stdout.contains(needle), "run 1 stdout missing {needle:?}");
     }
-    // Transferred bytes must equal the sum of the 19 imported fixture sizes.
+    // Transferred bytes must equal the sum of the 23 imported fixture sizes;
+    // the five fixtures without an embedded capture date are skipped by the
+    // run and contribute no bytes.
+    const UNDATED: [&str; 5] = [
+        "photo_missing.jpg",
+        "video_mpeg.mpg",
+        "video_mpeg.mpeg",
+        "video_flv.flv",
+        "photo_gif.gif",
+    ];
     let mut bytes = 0u64;
     for name in FIXTURES {
-        if name != "photo_missing.jpg" {
+        if !UNDATED.contains(&name) {
             bytes += std::fs::metadata(fixture(name)).unwrap().len();
         }
     }
     for needle in [
-        "Scanned: 20  Transferred: 19  Would transfer: 0",
-        "Missing date: 1",
+        "Scanned: 28  Transferred: 23  Would transfer: 0",
+        "Duplicates: 0  Unsupported: 0  Missing date: 5",
         "Failed: 0  Run errors: 0",
         &format!("Bytes transferred: {bytes}  Bytes planned: 0"),
     ] {
@@ -220,7 +263,8 @@ fn all_real_formats_dates_and_collisions() {
     }
 
     // 2. Every target exists byte-for-byte (covers the spot checks: the .heif
-    // copy, the __2.mov collision copy, and the 2011 __3.jpg copy).
+    // copy, the __2.mov collision copy, the 2011 __3.jpg copy, and the legacy
+    // 3gp/3g2/wmv/mkv copies).
     for (target, name) in targets() {
         let copied = std::fs::read(dest.join(target))
             .unwrap_or_else(|e| panic!("missing target {target}: {e}"));
@@ -259,8 +303,8 @@ fn all_real_formats_dates_and_collisions() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     for needle in [
-        "Scanned: 20  Transferred: 0  Would transfer: 0",
-        "Duplicates: 19  Unsupported: 0  Missing date: 1",
+        "Scanned: 28  Transferred: 0  Would transfer: 0",
+        "Duplicates: 23  Unsupported: 0  Missing date: 5",
         "Failed: 0  Run errors: 0",
     ] {
         assert!(stdout.contains(needle), "run 2 stdout missing {needle:?}");

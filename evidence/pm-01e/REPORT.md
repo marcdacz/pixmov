@@ -130,17 +130,17 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 341 tests total):
+Commands: `cargo test --workspace` (all pass, 346 tests total):
 
-- `pixmov-core` unit tests: 263
+- `pixmov-core` unit tests: 267
 - `pixmov-cli` unit tests: 50 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
-  fixtures + bundled smart models): 28
+  fixtures + bundled smart models): 29
   - `bestshot.rs` 3, `burst_detection.rs` 3, `clean_duplicates.rs` 3,
     `cli_contract.rs` 3, `cli_interrupt.rs` 1, `cli_lock_recovery.rs` 2,
-    `default_mtime.rs` 1, `move_mode.rs` 5, `real_formats.rs` 1,
-    `real_timezone.rs` 1, `section8_failure.rs` 1, `section8_flow.rs` 1,
-    `section8_levels.rs` 3
+    `default_mtime.rs` 1, `legacy_formats.rs` 1, `move_mode.rs` 5,
+    `real_formats.rs` 1, `real_timezone.rs` 1, `section8_failure.rs` 1,
+    `section8_flow.rs` 1, `section8_levels.rs` 3
 
 Owner follow-up (revisions `e079479`, `f2faf03`, `98f9e3e`): undated files (for
 example screenshots) are no longer skipped by default. `missing_date = "mtime"`
@@ -411,6 +411,31 @@ counts. Unit tests cover classification, validation, JSON mapping,
 `-RIFF:DateCreated` request, RIFF fallback/placeholder handling and engine
 `raw_for` AVI wiring. README/`--help` media lists updated.
 
+## Legacy formats and GIF follow-up (2026-12-26)
+
+Added support for legacy phone/older video containers and GIF photos:
+
+- **Photos:** added `gif` (image crate `gif` feature enabled for visual
+  features/best-shot decoding; ExifTool FileType GIF validation; no embedded
+  date falls back to `missing_date` policy).
+- **Videos:** added `3gp`, `3g2`, `mpg`, `mpeg`, `wmv`, `flv`, `mkv` with
+  ExifTool FileType validation (`3GP`, `3G2`, `MPEG`, `WMV`, `FLV`, `MKV`).
+- **Dates:** 3GP/3G2 use existing QuickTime `CreateDate` (`quicktime-unzoned`);
+  AVI RIFF `DateCreated` (`riff-datecreated`); WMV `ASF:CreationDate`
+  (`asf-creationdate`); MKV `Info:DateTimeOriginal`
+  (`matroska-datetimeoriginal`). MPEG-PS/MPEG and FLV have no embedded date in
+  ExifTool probes and use the configured `missing_date` fallback; GIF photos
+  likewise use mtime fallback when no EXIF/XMP date exists.
+- **Fixtures/tests:** `generate_fixtures.py`/`probe/fixtures` add
+  `photo_gif.gif`, `video_3gp.3gp`, `video_3g2.3g2`, `video_mpeg.mpg/.mpeg`,
+  `video_wmv.wmv`, `video_flv.flv`, `video_mkv.mkv`. Real-format test now
+  covers 28 scanned/23 transferred (5 missing-date skips) and rerun duplicate
+  counts; new `legacy_formats.rs` pins mtimes and verifies MPEG/FLV/GIF copy
+  via `mtime-utc` (and documents that the identical `.mpg`/`.mpeg` fixtures
+  trigger duplicate detection in one run). Unit tests cover classification,
+  validation, ExifTool JSON mapping/args, ASF/Matroska/RIFF precedence and
+  placeholder fallback; help/README updated.
+
 ## Unit-only coverage breakdown
 
 Command: `cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lib
@@ -420,7 +445,7 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | File | Lines covered / total | Line % | Region % | Function % |
 | --- | ---: | ---: | ---: | ---: |
 | pixmov-cli/src/json.rs | 591 / 605 | 97.69% | 95.16% | 93.55% |
-| pixmov-cli/src/main.rs | 1619 / 1682 | 96.25% | 94.68% | 90.16% |
+| pixmov-cli/src/main.rs | 1625 / 1688 | 96.27% | 94.69% | 90.16% |
 | pixmov-cli/src/tui/model.rs | 807 / 843 | 95.73% | 95.80% | 96.30% |
 | pixmov-cli/src/tui/render.rs | 1150 / 1201 | 95.75% | 95.43% | 100.00% |
 | pixmov-cli/src/tui/run.rs | 268 / 435 | 61.61% | 64.89% | 45.00% |
@@ -428,33 +453,33 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/burst.rs | 340 / 350 | 97.14% | 98.06% | 100.00% |
 | pixmov-core/src/config.rs | 1039 / 1040 | 99.90% | 99.92% | 100.00% |
 | pixmov-core/src/duplicate.rs | 574 / 619 | 92.73% | 90.39% | 83.87% |
-| pixmov-core/src/engine.rs | 3689 / 4337 | 85.06% | 88.97% | 90.84% |
+| pixmov-core/src/engine.rs | 3726 / 4380 | 85.07% | 88.96% | 90.87% |
 | pixmov-core/src/index.rs | 2050 / 2092 | 97.99% | 91.31% | 97.12% |
 | pixmov-core/src/lib.rs | 7 / 7 | 100.00% | 100.00% | 100.00% |
-| pixmov-core/src/metadata.rs | 1004 / 1044 | 96.17% | 96.23% | 92.22% |
+| pixmov-core/src/metadata.rs | 1215 / 1257 | 96.66% | 96.81% | 92.78% |
 | pixmov-core/src/report.rs | 898 / 898 | 100.00% | 100.00% | 100.00% |
 | pixmov-core/src/scan.rs | 248 / 253 | 98.02% | 97.44% | 91.30% |
 | pixmov-core/src/smartshot.rs | 724 / 827 | 87.55% | 91.07% | 69.66% |
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
-| **Core crate total** | **11707 / 12641** | **92.61%** | **92.94%** | **92.29%** |
-| **CLI crate total** | **4435 / 4766** | **93.05%** | **92.41%** | **87.25%** |
-| **Workspace total** | **16142 / 17407** | **92.73%** | **92.80%** | **91.20%** |
+| **Core crate total** | **11955 / 12897** | **92.70%** | **93.04%** | **92.36%** |
+| **CLI crate total** | **4441 / 4772** | **93.06%** | **92.42%** | **87.25%** |
+| **Workspace total** | **16396 / 17669** | **92.80%** | **92.88%** | **91.26%** |
 
 Presentation extension coverage note: `tui/run.rs` is 61.43% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (93.05%) and the workspace gate (92.73%).
+per-crate line threshold (93.06%) and the workspace gate (92.80%).
 `smartshot.rs` is 87.55% lines; remaining uncovered lines are defensive ONNX
 load/error branches and geometry fallback paths, while real portrait/group
 inference paths are covered by the public-domain sample tests.
 
 No production file is excluded. Uncovered-line review: `engine.rs` is the
-lowest at 85.06%; its remaining uncovered lines are defensive error/race arcs
+lowest at 85.07%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other core modules are 85–100%
-line-covered; workspace aggregate exceeds the 90% gate by 2.73 points. Full
+line-covered; workspace aggregate exceeds the 90% gate by 2.80 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)

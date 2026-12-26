@@ -1,4 +1,4 @@
-=== release binary: /Users/marcdacz/src/worktrees/pixmov-move/target/release/pixmov --version
+=== release binary: /Users/marcdacz/src/worktrees/pixmov-formats/target/release/pixmov --version
 pixmov 0.1.0
 exit=0
 
@@ -33,7 +33,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 1.762s
+Elapsed: 0.494s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -42,19 +42,19 @@ Source payload bytes read for preflight hashing: 11000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
-Elapsed (index refresh): 0.008s
-Elapsed (duplicate detection): 0.002s
-Elapsed (metadata extraction): 1.714s
-Elapsed (transfer): 0.029s
+Elapsed (index refresh): 0.002s
+Elapsed (duplicate detection): 0.001s
+Elapsed (metadata extraction): 0.461s
+Elapsed (transfer): 0.028s
 exit=0
 
 === generated log ./run1.log
 Pixmov report
 real
 Log level: info
-Start: 2026-12-25T05:44:12Z
-Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-kCx8Sb/card
-Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-kCx8Sb/Events
+Start: 2026-12-26T01:22:15Z
+Source: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-AVIAcK/card
+Destination: /private/var/folders/ps/dtb0chj54zgb9kd188dxny680000gn/T/pixmov-smoke-AVIAcK/Events
 BEST-SHOT mode=basic profile=auto model=basic-technical-v1 selected=a/IMG_0001.JPG target=2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg score=19.6 confidence=0.41 ranking=[a/IMG_0001.JPG=19.6, b/IMG_0001-copy.jpg=19.6] reasons=[soft focus; shadows crushed; possible motion blur; top-ranked of 2 frame(s) in group]
 COPY a/IMG_0001.JPG -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]
 SKIP b/IMG_0001-copy.jpg [duplicate] -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
@@ -63,7 +63,7 @@ COPY b/clip.MOV -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-key
 SKIP b/old.mp4 [duplicate] -> misc/archived.mp4
 SKIP notes.txt [unsupported]
 SKIP unknown.png [missing-date]
-End: 2026-12-25T05:44:14Z
+End: 2026-12-26T01:22:16Z
 Status: completed
 Scanned: 7  Transferred: 3  Would transfer: 0
 Duplicates: 2  Unsupported: 1  Missing date: 1  Special: 0
@@ -71,7 +71,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 17000  Bytes planned: 0
-Elapsed: 1.762s
+Elapsed: 0.494s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -80,10 +80,10 @@ Source payload bytes read for preflight hashing: 11000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
-Elapsed (index refresh): 0.008s
-Elapsed (duplicate detection): 0.002s
-Elapsed (metadata extraction): 1.714s
-Elapsed (transfer): 0.029s
+Elapsed (index refresh): 0.002s
+Elapsed (duplicate detection): 0.001s
+Elapsed (metadata extraction): 0.461s
+Elapsed (transfer): 0.028s
 
 === after real run tree
 Events
@@ -124,7 +124,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 0
-Elapsed: 0.165s
+Elapsed: 0.045s
 Index diagnostics
 Destination media paths inspected: 4
 Cached digests reused during refresh: 4
@@ -133,9 +133,9 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 0
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.002s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 0.162s
+Elapsed (index refresh): 0.001s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 0.044s
 Elapsed (transfer): 0.000s
 exit=0
 
@@ -155,7 +155,7 @@ Bursts: 0
 Similar: 0
 Failed: 0  Run errors: 0
 Bytes transferred: 0  Bytes planned: 17000
-Elapsed: 1.674s
+Elapsed: 0.464s
 Index diagnostics
 Destination media paths inspected: 1
 Cached digests reused during refresh: 0
@@ -164,9 +164,9 @@ Source payload bytes read for preflight hashing: 28000
 Destination payload bytes read for duplicate hashing: 8000
 Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
-Elapsed (index refresh): 0.001s
-Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 1.671s
+Elapsed (index refresh): 0.000s
+Elapsed (duplicate detection): 0.000s
+Elapsed (metadata extraction): 0.463s
 Elapsed (transfer): 0.000s
 exit=0
 

@@ -208,8 +208,8 @@ Rules and validation:
 
 Extensions are matched case-insensitively on the final extension:
 
-- **Photos:** `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`
-- **Videos:** `mov`, `mp4`, `m4v`, `avi`
+- **Photos:** `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`, `gif`
+- **Videos:** `mov`, `mp4`, `m4v`, `avi`, `3gp`, `3g2`, `mpg`, `mpeg`, `wmv`, `flv`, `mkv`
 
 Other files (including XMP sidecars) are reported as unsupported. Live Photo
 pairs are treated as independent files. A file selected by extension that
@@ -220,8 +220,13 @@ Capture date precedence and reported provenance:
 | Media | First | Second | Third |
 | --- | --- | --- | --- |
 | Photo | EXIF `DateTimeOriginal` (+ `OffsetTimeOriginal`) → `exif-original` | XMP `DateTimeOriginal` → `xmp-original` | EXIF `CreateDate` → `exif-createdate` |
-| Video | QuickTime `Keys:CreationDate` → `quicktime-keys` | `UserData:DateTimeOriginal` → `quicktime-userdata` | Movie header `QuickTime:CreateDate` → `quicktime-unzoned` |
-| AVI fallback | `RIFF:DateCreated` → `riff-datecreated` | — | — |
+| Video | QuickTime `Keys:CreationDate` → `quicktime-keys` | `UserData:DateTimeOriginal` → `quicktime-userdata` | Movie header `QuickTime:CreateDate` → `quicktime-unzoned` (also used by 3GP/3G2) |
+| Video legacy fallbacks | AVI `RIFF:DateCreated` → `riff-datecreated` | WMV `ASF:CreationDate` → `asf-creationdate` | MKV `Info:DateTimeOriginal` → `matroska-datetimeoriginal` |
+
+MPEG-PS/MPEG (`.mpg`, `.mpeg`) and FLV files usually have no embedded capture
+date in ExifTool, so they use the configured `missing_date` policy (`mtime`
+local wall time by default). GIF photos use the same policy when they carry no
+EXIF/XMP date; `image` decoding for burst/best-shot analysis includes GIF.
 
 - Dates with an explicit offset keep the recorded local date/time when naming.
 - QuickTime dates without a zone are preserved as wall time and reported as

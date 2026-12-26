@@ -95,9 +95,12 @@ CLI version 0.1 should implement the documented options only. Source deletion, s
 
 The proposed media allowlist is intentionally bounded for the first spike and matched on the final extension, case-insensitively.
 
-- Photos: `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`.
-- Videos: `mov`, `mp4`, `m4v`, `avi` (AVI fallback `RIFF:DateCreated` →
-  `riff-datecreated`).
+- Photos: `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`, `gif`.
+- Videos: `mov`, `mp4`, `m4v`, `avi`, `3gp`, `3g2`, `mpg`, `mpeg`, `wmv`,
+  `flv`, `mkv` (AVI `RIFF:DateCreated` → `riff-datecreated`, WMV
+  `ASF:CreationDate` → `asf-creationdate`, MKV `Info:DateTimeOriginal` →
+  `matroska-datetimeoriginal`; 3GP/3G2 use QuickTime `CreateDate`; MPEG/FLV/GIF
+  without embedded dates use `missing_date` policy).
 
 The probe must cover each proposed extension. Additional camera RAW formats, MKV, AVI, GIF, WebP and other formats can be added after measured provider compatibility. XMP sidecars and other non-media files are counted as unsupported. Live Photo pairs are treated as individual photo and video files. A file selected by extension that the provider explicitly identifies as invalid is a media error.
 
