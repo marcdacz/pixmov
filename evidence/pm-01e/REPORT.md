@@ -130,10 +130,10 @@ Python 3.9.6. Full tool/version output is in `evidence/pm-01a/versions.txt`.
 
 ## Test summary
 
-Commands: `cargo test --workspace` (all pass, 348 tests total):
+Commands: `cargo test --workspace` (all pass, 351 tests total):
 
 - `pixmov-core` unit tests: 267
-- `pixmov-cli` unit tests: 52 (CLI/output modes, JSON sink, TUI model/render/runtime)
+- `pixmov-cli` unit tests: 55 (CLI/output modes, JSON sink, TUI model/render/runtime)
 - Integration tests against the compiled binary (real ExifTool + synthetic
   fixtures + bundled smart models): 29
   - `bestshot.rs` 3, `burst_detection.rs` 3, `clean_duplicates.rs` 3,
@@ -447,6 +447,17 @@ max-aggregating adjacent buckets on narrow terminals; oldest left, newest
 right). Added model tests and a 100×35 render test asserting bar glyphs reach
 both edges of the chart.
 
+## TUI error retention follow-up (2026-12-26)
+
+The TUI activity log is bounded to 2,000 entries, so errors logged earlier in a
+long run were evicted by later normal activity even though cumulative error
+counters remained nonzero; filtering to `ERRORS` or toggling errors-only then
+showed an empty list. Errors are now also retained in a dedicated bounded error
+buffer (`ERROR_CAPACITY = 2000`) that normal activity cannot evict, and both
+the `ERRORS` filter and errors-only view read that buffer. Added model tests for
+eviction survival and bounded retention plus a render test proving retained
+errors still display after more than 2,000 later activity entries.
+
 ## Unit-only coverage breakdown
 
 Command: `cargo llvm-cov clean --workspace && cargo llvm-cov --workspace --lib
@@ -457,8 +468,8 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | --- | ---: | ---: | ---: | ---: |
 | pixmov-cli/src/json.rs | 591 / 605 | 97.69% | 95.16% | 93.55% |
 | pixmov-cli/src/main.rs | 1625 / 1688 | 96.27% | 94.69% | 90.16% |
-| pixmov-cli/src/tui/model.rs | 848 / 884 | 95.93% | 96.08% | 96.61% |
-| pixmov-cli/src/tui/render.rs | 1170 / 1221 | 95.82% | 95.54% | 100.00% |
+| pixmov-cli/src/tui/model.rs | 926 / 958 | 96.66% | 96.98% | 97.22% |
+| pixmov-cli/src/tui/render.rs | 1197 / 1248 | 95.91% | 95.66% | 100.00% |
 | pixmov-cli/src/tui/run.rs | 268 / 435 | 61.61% | 64.89% | 45.00% |
 | pixmov-core/src/bestshot.rs | 343 / 351 | 97.72% | 98.60% | 100.00% |
 | pixmov-core/src/burst.rs | 340 / 350 | 97.14% | 98.06% | 100.00% |
@@ -474,13 +485,13 @@ summary `coverage-summary.txt`). Integration tests do not contribute.
 | pixmov-core/src/template.rs | 287 / 294 | 97.62% | 98.44% | 100.00% |
 | pixmov-core/src/transfer.rs | 504 / 529 | 95.27% | 95.02% | 95.12% |
 | **Core crate total** | **11955 / 12897** | **92.70%** | **93.04%** | **92.36%** |
-| **CLI crate total** | **4502 / 4833** | **93.15%** | **92.55%** | **87.60%** |
-| **Workspace total** | **16457 / 17730** | **92.82%** | **92.91%** | **91.31%** |
+| **CLI crate total** | **4607 / 4934** | **93.37%** | **92.82%** | **88.28%** |
+| **Workspace total** | **16562 / 17831** | **92.88%** | **92.98%** | **91.42%** |
 
 Presentation extension coverage note: `tui/run.rs` is 61.43% because the real
 alternate-screen/PTY event loop and terminal guard paths are exercised by the
 PTY smoke script rather than unit tests; the CLI crate still clears the 90%
-per-crate line threshold (93.15%) and the workspace gate (92.82%).
+per-crate line threshold (93.37%) and the workspace gate (92.88%).
 `smartshot.rs` is 87.55% lines; remaining uncovered lines are defensive ONNX
 load/error branches and geometry fallback paths, while real portrait/group
 inference paths are covered by the public-domain sample tests.
@@ -490,7 +501,7 @@ lowest at 85.07%; its remaining uncovered lines are defensive error/race arcs
 (setup failure combinations, sink failures after specific branches, rare
 publish-collision/candidate-change combinations, template/provider failure
 variants, planning failure fallbacks). Other core modules are 85–100%
-line-covered; workspace aggregate exceeds the 90% gate by 2.82 points. Full
+line-covered; workspace aggregate exceeds the 90% gate by 2.88 points. Full
 per-line data is in the HTML report.
 
 ## E3 benchmark summary (`benchmark.txt`)

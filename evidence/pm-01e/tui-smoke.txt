@@ -6,7 +6,7 @@ contains dashboard sections: brand=True progress=True stats=True activity=True
 contains completion summary: completed=True diagnostics=True
 ANSI escape sequences present in live draw: True
 --- scrollback tail (ANSI stripped) ---
-      0.0%  0 / 4                                                      ETA ~estimatingElapsed 0s████████████████████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        FinishingPhase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB11.9 KB13.7 files/s elapsed 0s ETA estimating14:50:39 BEST-SHOT   a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [basic auto score 19.6 confiden14:50:39PLAN        a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]14:50:39DUPLICATE   b/IMG_0001-copy.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg14:50:39PLAN        b/IMG_0002.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original]14:50:39PLAN        b/clip.MOV  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-keys]14:50:39DUPLICATE   b/old.mp4  -> misc/archived.mp414:50:39UNSUPPORTED notes.txt  [unsupported]14:50:39MISSING-DATEunknown.png  [missing-date] COMPLETED ╭────────────────────────────────────────────────────────────────────────╮
+ 0s████████████████████████████████████████████████████100.0%  4 / 4 ████████████████████████████████████████████████████0   Elapsed 0s        0        rocessing  42.9%  3 / 7                                                     216.8 KB2.9 KB7215:31:57 BEST-SHOT   a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [basic auto score 19.6 confiden15:31:57PLAN        a/IMG_0001.JPG  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]15:31:57DUPLICATE   b/IMG_0001-copy.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg15:31:57PLAN        b/IMG_0002.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg [exif-original] COMPLETED Finishing Phase: Finishing (indeterminate)   Elapsed 0s   Entries 7   Planning 4/4                                                               321116.6 KB11.9 KB14.9 files/s elapsed 0s ETA estimating15:31:57PLAN        b/clip.MOV  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov [quicktime-keys]15:31:57DUPLICATE   b/old.mp4  -> misc/archived.mp415:31:57UNSUPPORTED notes.txt  [unsupported]15:31:57MISSING-DATEunknown.png  [missing-date]╭────────────────────────────────────────────────────────────────────────╮
 │ ✔  Pixmov completed successfully · dry run forecast                    │
 │                                                                        │
 │ Scanned 7             Transferred 0         Would transfer 3           │
@@ -14,8 +14,8 @@ ANSI escape sequences present in live draw: True
 │ Unsupported 1         Missing date 1        Special 0                  │
 │ Failed 0              Run errors 0                                     │
 │                                                                        │
-│ Bytes: 16.6 KB planned · Elapsed: 0.5s                                 │
-│ Throughput: 14.7 files/s · 0.03 MB/s                                   │
+│ Bytes: 16.6 KB planned · Elapsed: 0.4s                                 │
+│ Throughput: 15.8 files/s · 0.04 MB/s                                   │
 │ Index diagnostics printed below                                        │
 ╰────────────────────────────────────────────────────────────────────────╯
 Index diagnostics
@@ -28,7 +28,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.000s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 0.474s
+Elapsed (metadata extraction): 0.441s
 Elapsed (transfer): 0.000s
 
 
@@ -44,7 +44,7 @@ completion summary in scrollback: completed=True Transferred=True
 │ Failed 0              Run errors 0                                     │
 │                                                                        │
 │ Bytes: 16.6 KB copied · Elapsed: 0.5s                                  │
-│ Throughput: 14.5 files/s · 0.03 MB/s                                   │
+│ Throughput: 14.8 files/s · 0.03 MB/s                                   │
 │ Index diagnostics printed below                                        │
 ╰────────────────────────────────────────────────────────────────────────╯
 Index diagnostics
@@ -57,7 +57,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 17000
 Elapsed (index refresh): 0.001s
 Elapsed (duplicate detection): 0.001s
-Elapsed (metadata extraction): 0.457s
+Elapsed (metadata extraction): 0.446s
 Elapsed (transfer): 0.024s
 
 
@@ -73,7 +73,7 @@ HOT   IMG_0000.jpg  -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [basic aut
 │ Unsupported 0         Missing date 0        Special 0                  │
 │ Failed 0              Run errors 0                                     │
 │                                                                        │
-│ Bytes: 0 B copied · Elapsed: 1.3s                                      │
+│ Bytes: 0 B copied · Elapsed: 1.1s                                      │
 │ Throughput: 0.0 files/s · 0.00 MB/s                                    │
 │ Index diagnostics printed below                                        │
 ╰────────────────────────────────────────────────────────────────────────╯
@@ -87,7 +87,7 @@ Strict comparison bytes read from destination: 0
 New copy verification bytes read: 0
 Elapsed (index refresh): 0.001s
 Elapsed (duplicate detection): 0.000s
-Elapsed (metadata extraction): 1.313s
+Elapsed (metadata extraction): 1.056s
 Elapsed (transfer): 0.000s
 
 

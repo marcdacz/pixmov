@@ -486,7 +486,7 @@ fn draw_activity(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
 fn activity_lines(app: &TuiApp, rows: usize, start: usize) -> Vec<Line<'static>> {
     let visible = app.visible_activity();
     if visible.is_empty() {
-        let placeholder = if app.activity.is_empty() {
+        let placeholder = if app.activity.is_empty() && app.errors.is_empty() {
             "No activity yet"
         } else {
             "No activity matches this filter"
@@ -1045,7 +1045,7 @@ pub fn format_completion(summary: &RunSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::model::{TuiConfig, TuiEvent};
+    use crate::tui::model::{ActivityFilter, TuiConfig, TuiEvent, ACTIVITY_CAPACITY};
     use pixmov_core::metadata::DateProvenance;
     use pixmov_core::report::{
         IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunPhase, Timings,
@@ -1323,6 +1323,47 @@ mod tests {
         assert!(
             !text.contains("No activity yet"),
             "placeholder should reflect the active filter:\n{text}"
+        );
+    }
+
+    #[test]
+    fn errors_filter_renders_retained_errors_after_eviction() {
+        let mut app = new_app(false);
+        // Log one error first, then enough normal activity to evict it from
+        // the bounded activity log while the dedicated error buffer keeps it.
+        app.apply_event(TuiEvent::RunError(RunErrorRecord {
+            code: "RENDER".into(),
+            message: "retained render error".into(),
+        }));
+        let skip = item("f.jpg", ItemStatus::Unsupported, 0);
+        for _ in 0..ACTIVITY_CAPACITY + 5 {
+            app.apply_event(skip.clone());
+        }
+        // The error is gone from the activity log but retained in errors.
+        assert!(app
+            .activity
+            .iter()
+            .all(|e| e.category != ActivityCategory::Error));
+        assert_eq!(app.errors.len(), 1);
+        // Cycle the filter to ERRORS the way the user does (each toggle also
+        // snaps the viewport to the tail), then render.
+        for _ in 0..6 {
+            app.toggle_filter();
+        }
+        assert_eq!(app.filter, ActivityFilter::Errors);
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(&text, &["retained render error"]);
+        assert!(
+            !text.contains("No activity matches this filter"),
+            "retained error should render:\n{text}"
+        );
+        // The errors-only view renders it too.
+        app.toggle_errors_only();
+        let text = render_text(&mut app, 100, 35);
+        assert_contains(&text, &["retained render error"]);
+        assert!(
+            !text.contains("No activity matches this filter"),
+            "retained error should render (errors-only):\n{text}"
         );
     }
 

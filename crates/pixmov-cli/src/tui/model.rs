@@ -19,6 +19,9 @@ use pixmov_core::report::{
 /// Maximum number of activity entries retained before the oldest is dropped.
 pub const ACTIVITY_CAPACITY: usize = 2000;
 
+/// Maximum number of error entries retained before the oldest is dropped.
+pub const ERROR_CAPACITY: usize = 2000;
+
 /// Number of one-second throughput buckets retained.
 pub const THROUGHPUT_BUCKETS: usize = 60;
 
@@ -248,6 +251,9 @@ pub struct TuiApp {
     pub diagnostics: IndexDiagnostics,
     /// Scrolling activity log, oldest first.
     pub activity: VecDeque<ActivityEntry>,
+    /// Retained error entries, oldest first; bounded independently of
+    /// activity so errors cannot be evicted by normal activity.
+    pub errors: VecDeque<ActivityEntry>,
     /// Number of events dropped by a full channel.
     pub dropped_events: u64,
     /// Active activity-log filter.
@@ -300,6 +306,7 @@ impl TuiApp {
             skipped_bytes: 0,
             diagnostics: IndexDiagnostics::default(),
             activity: VecDeque::new(),
+            errors: VecDeque::new(),
             dropped_events: 0,
             filter: ActivityFilter::All,
             errors_only: false,
@@ -456,7 +463,7 @@ impl TuiApp {
                         format!("[{}] {}", escape_text(code), escape_text(message)),
                     ),
                 };
-                self.activity.push_back(ActivityEntry {
+                self.push_activity(ActivityEntry {
                     at: Local::now(),
                     label,
                     category,
@@ -464,12 +471,6 @@ impl TuiApp {
                     info,
                     size_bytes: record.size_bytes,
                 });
-                if self.activity.len() > ACTIVITY_CAPACITY {
-                    self.activity.pop_front();
-                    if !self.follow && self.scroll_top > 0 {
-                        self.scroll_top -= 1;
-                    }
-                }
                 self.current_files += 1;
                 if matches!(
                     category,
@@ -493,7 +494,7 @@ impl TuiApp {
                     Some(frame) => (frame.score, frame.confidence),
                     None => (0.0, 0.0),
                 };
-                self.activity.push_back(ActivityEntry {
+                self.push_activity(ActivityEntry {
                     at: Local::now(),
                     label: "BEST-SHOT",
                     category: ActivityCategory::Copied,
@@ -508,16 +509,10 @@ impl TuiApp {
                     ),
                     size_bytes: 0,
                 });
-                if self.activity.len() > ACTIVITY_CAPACITY {
-                    self.activity.pop_front();
-                    if !self.follow && self.scroll_top > 0 {
-                        self.scroll_top -= 1;
-                    }
-                }
             }
             TuiEvent::RunError(record) => {
                 self.counters.record_run_error();
-                self.activity.push_back(ActivityEntry {
+                self.push_activity(ActivityEntry {
                     at: Local::now(),
                     label: "RUN ERROR",
                     category: ActivityCategory::Error,
@@ -525,12 +520,6 @@ impl TuiApp {
                     info: escape_text(&record.message),
                     size_bytes: 0,
                 });
-                if self.activity.len() > ACTIVITY_CAPACITY {
-                    self.activity.pop_front();
-                    if !self.follow && self.scroll_top > 0 {
-                        self.scroll_top -= 1;
-                    }
-                }
             }
             TuiEvent::Dropped(count) => {
                 self.dropped_events += count;
@@ -538,6 +527,24 @@ impl TuiApp {
         }
         if self.follow {
             self.scroll_top = self.max_scroll_top();
+        }
+    }
+
+    /// Append `entry` to the activity log, mirroring error entries into the
+    /// independent error retention buffer, then trim both to their capacities.
+    fn push_activity(&mut self, entry: ActivityEntry) {
+        if entry.category == ActivityCategory::Error {
+            self.errors.push_back(entry.clone());
+            if self.errors.len() > ERROR_CAPACITY {
+                self.errors.pop_front();
+            }
+        }
+        self.activity.push_back(entry);
+        if self.activity.len() > ACTIVITY_CAPACITY {
+            self.activity.pop_front();
+            if !self.follow && self.scroll_top > 0 {
+                self.scroll_top -= 1;
+            }
         }
     }
 
@@ -576,16 +583,15 @@ impl TuiApp {
     }
 
     /// The activity entries passing the current filter, oldest first.
+    /// Errors-only views read the dedicated error buffer so retained errors
+    /// survive activity-capacity eviction.
     pub fn visible_activity(&self) -> Vec<&ActivityEntry> {
+        if self.errors_only || self.filter == ActivityFilter::Errors {
+            return self.errors.iter().collect();
+        }
         self.activity
             .iter()
-            .filter(|entry| {
-                if self.errors_only {
-                    entry.category == ActivityCategory::Error
-                } else {
-                    self.filter.matches(entry.category)
-                }
-            })
+            .filter(|entry| self.filter.matches(entry.category))
             .collect()
     }
 
@@ -1329,5 +1335,97 @@ mod tests {
             app.apply_event_at(event.clone(), t0);
         }
         assert_eq!(app.activity.len(), ACTIVITY_CAPACITY);
+    }
+    #[test]
+    fn errors_survive_activity_capacity_eviction() {
+        let mut app = app();
+        let t0 = app.started_at;
+        // An early error is logged before the activity log fills up.
+        app.apply_event_at(
+            TuiEvent::RunError(RunErrorRecord {
+                code: "E1".into(),
+                message: "early error".into(),
+            }),
+            t0,
+        );
+        // Normal activity evicts the early error from the activity log.
+        let skip = item("f.jpg", ItemStatus::Unsupported, 0);
+        for _ in 0..ACTIVITY_CAPACITY + 5 {
+            app.apply_event_at(skip.clone(), t0);
+        }
+        assert!(!app.activity.iter().any(|e| e.path == "E1"));
+        // A later error is logged after the eviction.
+        app.apply_event_at(
+            TuiEvent::RunError(RunErrorRecord {
+                code: "E2".into(),
+                message: "late error".into(),
+            }),
+            t0,
+        );
+        // Both errors are retained in the dedicated buffer, oldest first.
+        assert_eq!(app.errors.len(), 2);
+        assert!(app
+            .errors
+            .iter()
+            .all(|e| e.category == ActivityCategory::Error));
+        let retained: Vec<&str> = app.errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(retained, vec!["E1", "E2"]);
+        // The ERRORS filter returns both retained errors without the
+        // errors-only toggle, while the recent error is still in activity.
+        app.filter = ActivityFilter::Errors;
+        assert!(!app.errors_only);
+        let visible: Vec<&str> = app
+            .visible_activity()
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(visible, vec!["E1", "E2"]);
+        assert!(app.activity.iter().any(|e| e.path == "E2"));
+        // The errors-only view returns both retained errors too.
+        app.errors_only = true;
+        let visible: Vec<&str> = app
+            .visible_activity()
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(visible, vec!["E1", "E2"]);
+        // Under the All filter only the recent error remains from activity.
+        app.errors_only = false;
+        app.filter = ActivityFilter::All;
+        let in_activity: Vec<&str> = app
+            .activity
+            .iter()
+            .filter(|e| e.category == ActivityCategory::Error)
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(in_activity, vec!["E2"]);
+        let visible: Vec<&str> = app
+            .visible_activity()
+            .iter()
+            .filter(|e| e.category == ActivityCategory::Error)
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(visible, vec!["E2"]);
+    }
+    #[test]
+    fn error_retention_is_bounded() {
+        let mut app = app();
+        let t0 = app.started_at;
+        for i in 0..ERROR_CAPACITY + 5 {
+            app.apply_event_at(
+                TuiEvent::RunError(RunErrorRecord {
+                    code: format!("C{i}"),
+                    message: format!("error {i}"),
+                }),
+                t0,
+            );
+        }
+        assert_eq!(app.errors.len(), ERROR_CAPACITY);
+        // The five oldest errors were evicted; the retained window slid.
+        assert_eq!(app.errors.front().unwrap().path, "C5");
+        assert_eq!(
+            app.errors.back().unwrap().path,
+            format!("C{}", ERROR_CAPACITY + 4)
+        );
     }
 }
