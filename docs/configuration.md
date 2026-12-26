@@ -2,22 +2,27 @@
 
 [Documentation index](README.md) · [Pixmov](../README.md)
 
-Create an optional `pixmov.conf` using simple TOML-compatible `key = "value"`
-entries and `#` comments:
+Create an optional `pixmov.conf` with `key = "value"` entries and `#` comments.
+Any path passed to `--config` is accepted; the conventional name is
+`pixmov.conf`.
+
+## Example
 
 ```toml
 # pixmov.conf
 template = "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}/{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}"
-missing_date = "mtime"   # default; use "skip" to omit undated files
+missing_date = "mtime"            # default; use "skip" to omit undated files
 log_level = "info"
 skip_bursts = true
 burst_window_seconds = 2
 burst_threshold = 12
-best_shot = "basic"        # off, basic, or smart
-best_shot_profile = "auto" # auto, portrait, or group
-mode = "copy"              # copy (default) or move
-clean_source_duplicates = false # remove verified duplicate sources (opt-in)
+best_shot = "basic"               # off, basic, or smart
+best_shot_profile = "auto"        # auto, portrait, or group
+mode = "copy"                     # copy (default) or move
+clean_source_duplicates = false   # remove verified duplicate sources (opt-in)
 ```
+
+## Keys
 
 | Key | Allowed values | Default |
 | --- | --- | --- |
@@ -32,10 +37,13 @@ clean_source_duplicates = false # remove verified duplicate sources (opt-in)
 | `mode` | `copy`, `move` | `copy` |
 | `clean_source_duplicates` | boolean `true` / `false` | `false` |
 
-Unknown keys, malformed syntax, wrong value types (except boolean
-`skip_bursts` and numeric burst keys) and invalid values fail before any media
-or log file is created. The conventional filename is
-`pixmov.conf`, but `--config` accepts any path regardless of extension.
+## Validation and precedence
+
+- Explicit CLI flags override the configuration file, which overrides built-in
+  defaults.
+- Unknown keys, malformed syntax, wrong value types (except boolean
+  `skip_bursts` and numeric burst keys), and invalid values fail before any
+  media or log file is created.
 
 ---
 [Documentation index](README.md) · [Pixmov](../README.md)

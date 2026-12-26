@@ -24,8 +24,10 @@ Add `--dry-run` to preview the import first.
 
 ## Documentation
 
-- [Burst detection](docs/supported-media-and-capture-dates.md#burst-and-similar-photo-detection) — Group similar frames or keep every shot.
-- [Best-shot selection](docs/supported-media-and-capture-dates.md#best-shot-selection) — Choose how Pixmov ranks photos in a burst.
+- [Burst detection](docs/burst-detection.md) — Group similar frames or keep every shot.
+- [Best-shot selection](docs/best-shot.md) — Choose how Pixmov ranks photos in a burst.
+- [Duplicate detection, collisions and the SQLite cache](docs/duplicate-detection.md) — How content matching, filename suffixes and the index work.
+- [Cleaning duplicate source files](docs/clean-source-duplicates.md) — Safely remove verified duplicate sources when you opt in.
 - [Live dashboard](docs/output-modes.md#interactive-tui) — Track progress and filter activity.
 - [Commands and options](docs/usage.md) — See examples and available flags.
 - [Configuration](docs/configuration.md) — Save your import defaults.

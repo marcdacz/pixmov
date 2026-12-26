@@ -2,8 +2,10 @@
 
 [Documentation index](README.md) · [Pixmov](../README.md)
 
-Templates are always relative to `DESTINATION`. Braces identify tokens; literal
-text, spaces and separators are preserved.
+Templates are relative to `DESTINATION`. Braces mark tokens; literal text,
+spaces and separators are preserved.
+
+## Tokens
 
 | Token | Value for a September 9, 2012 07:36:11 capture |
 | --- | --- |
@@ -16,33 +18,40 @@ text, spaces and separators are preserved.
 | `{ss}` | `11` |
 | `{ext}` | Lowercase original extension, e.g. `jpg` |
 
-The default template renders that capture as:
+## Examples
+
+Default template for a September 9, 2012 07:36:11 capture:
 
 ```text
 /Events/2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg
 ```
 
-A simple custom example:
-`--folder-format '{YYYY}/{MM}_{MMM}' --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}'`
-yields `/Events/2012/09_Sep/2012-09-09 07.36.11.jpg`.
+Custom folder and filename patterns:
 
-Rules and validation:
+```sh
+pixmov ./camera-card /Events \
+  --folder-format '{YYYY}/{MM}_{MMM}' \
+  --file-format '{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}'
+```
+
+Result: `/Events/2012/09_Sep/2012-09-09 07.36.11.jpg`.
+
+## Rules
 
 - The complete template (or config `template`) is split at its final `/` into
   folder and filename patterns; a template without `/` uses the destination
   root.
-- `--folder-format` and `--file-format` independently replace the corresponding
-  pattern; both are mutually exclusive with `--template`.
+- `--folder-format` and `--file-format` replace the corresponding pattern
+  independently; both are mutually exclusive with `--template`.
 - Folder patterns may contain `/` separators. Filename patterns must be a
-  single filename without separators and must end in `.{ext}`. No format
-  conversion occurs.
-- `--folder-format .` normalizes to the destination root.
-- Absolute paths, empty segments, `.`/`..` traversal segments, unknown tokens,
-  unbalanced braces, control characters, the reserved top-level `.pixmov`
-  directory and over-long components/paths are rejected or reported as item
-  errors for rendered targets.
-- Missing dates use the configured policy below; no current timestamp is ever
-  substituted.
+  single filename without separators and must end in `.{ext}`.
+- `--folder-format .` places files directly in the destination root.
+- Rejected: absolute paths, empty segments, `.`/`..` traversal segments, unknown
+  tokens, unbalanced braces, control characters, the reserved top-level
+  `.pixmov` directory, and over-long components/paths. Rendered targets with
+  invalid names are reported as item errors.
+- Missing dates follow the configured `missing_date` policy ([Missing dates](supported-media-and-capture-dates.md#missing-dates)).
+  No current timestamp is substituted.
 
 ---
 [Documentation index](README.md) · [Pixmov](../README.md)
