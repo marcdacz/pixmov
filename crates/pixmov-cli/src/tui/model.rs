@@ -640,6 +640,31 @@ impl TuiApp {
         values
     }
 
+    /// Per-column throughput values for a chart of `width` columns.
+    /// The 60 one-second buckets are resampled to the terminal chart width:
+    /// wider charts repeat/interpolate columns across the full timeline; narrower
+    /// charts aggregate adjacent buckets by max so peaks are preserved.
+    pub fn chart_values_for_width(&self, width: usize) -> Vec<u64> {
+        if width == 0 {
+            return Vec::new();
+        }
+        let base = self.chart_values();
+        let buckets = base.len();
+        if width <= buckets {
+            (0..width)
+                .map(|i| {
+                    let start = i * buckets / width;
+                    let end = (((i + 1) * buckets) / width).max(start + 1).min(buckets);
+                    base[start..end].iter().max().copied().unwrap_or(0)
+                })
+                .collect()
+        } else {
+            (0..width)
+                .map(|i| base[(i * buckets / width).min(buckets - 1)])
+                .collect()
+        }
+    }
+
     /// Current phase progress as `(done, total)`, when meaningful.
     pub fn progress(&self) -> Option<(u64, u64)> {
         match self.phase {
@@ -1219,6 +1244,45 @@ mod tests {
             app3.apply_event(skip.clone());
         }
         assert_eq!(app3.activity.len(), ACTIVITY_CAPACITY);
+    }
+    #[test]
+    fn chart_values_for_width_resamples_to_terminal_width() {
+        // Sparse runs stay zero-padded on the left and still reach the last
+        // bucket value in the final columns. (Built first: `app` below shadows
+        // the `app()` helper.)
+        let mut sparse = app();
+        for files in [5u64, 6, 7] {
+            sparse.buckets.push_back((files, 0));
+        }
+        let sparse_wide = sparse.chart_values_for_width(120);
+        assert_eq!(sparse_wide.len(), 120);
+        assert_eq!(sparse_wide[0], 0);
+        assert_eq!(sparse_wide[119], 7);
+        let mut app = app();
+        // Sixty distinct buckets, oldest first: files 1..=60.
+        for files in 1..=60u64 {
+            app.buckets.push_back((files, files * 10));
+        }
+        // Full-width charts match the raw per-second values exactly.
+        assert_eq!(
+            app.chart_values_for_width(THROUGHPUT_BUCKETS),
+            app.chart_values()
+        );
+        // Wider charts stretch the timeline: first column oldest, last newest,
+        // and values never decrease across the chart.
+        let wide = app.chart_values_for_width(120);
+        assert_eq!(wide.len(), 120);
+        assert_eq!((wide[0], wide[119]), (1, 60));
+        assert!(
+            wide.windows(2).all(|pair| pair[0] <= pair[1]),
+            "wide chart should be non-decreasing: {wide:?}"
+        );
+        // Narrower charts aggregate by max, preserving the newest peak.
+        let narrow = app.chart_values_for_width(30);
+        assert_eq!(narrow.len(), 30);
+        assert_eq!(narrow[29], 60);
+        // Degenerate width is empty.
+        assert!(app.chart_values_for_width(0).is_empty());
     }
     #[test]
     fn best_shot_event_folds_activity_without_counting_items() {

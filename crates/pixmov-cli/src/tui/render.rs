@@ -438,7 +438,7 @@ fn draw_throughput(frame: &mut Frame, area: Rect, app: &TuiApp) {
         rows[0],
     );
     let sparkline = Sparkline::default()
-        .data(app.chart_values())
+        .data(app.chart_values_for_width(rows[1].width as usize))
         .style(Style::default().fg(Color::Cyan));
     frame.render_widget(sparkline, rows[1]);
     let pad = (rows[2].width as usize).saturating_sub(10);
@@ -1404,6 +1404,39 @@ mod tests {
         assert!(
             !dry_text.contains("Would copy"),
             "no copy plan label in move mode:\n{dry_text}"
+        );
+    }
+
+    #[test]
+    fn throughput_sparkline_spans_full_chart_width() {
+        let mut app = new_app(false);
+        // Sixty nonzero buckets; the smallest still scales to a visible bar
+        // (value 4 of max 63 in a two-row area is one eighth high).
+        for files in 0..60u64 {
+            app.buckets.push_back((files + 4, 0));
+        }
+        let text = render_text(&mut app, 100, 35);
+        let lines: Vec<&str> = text.lines().collect();
+        // The axis row sits directly below the sparkline; find it by label.
+        let axis = lines
+            .iter()
+            .position(|line| line.contains("60s ago"))
+            .expect("throughput axis row");
+        let spark = lines[axis - 1];
+        // Strip the block side borders; both chart ends must hold bar glyphs,
+        // proving the chart spans the full inner width instead of stopping
+        // after 60 columns.
+        let inner = spark.trim_matches('│');
+        let bars = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let left = inner.chars().next().expect("sparkline row content");
+        let right = inner.chars().next_back().expect("sparkline row content");
+        assert!(
+            bars.contains(&left),
+            "leftmost chart column should hold a bar, got {left:?}:\n{text}"
+        );
+        assert!(
+            bars.contains(&right),
+            "rightmost chart column should hold a bar, got {right:?}:\n{text}"
         );
     }
 
