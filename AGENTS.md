@@ -58,10 +58,26 @@ exists on `main`.
 - `scripts/`: optional benchmarks, smoke checks and best-shot evaluation.
 - `THIRD_PARTY_NOTICES.md`: third-party component and sample-image notices.
 
-## Requirements
+## Platform status and requirements
 
-- macOS on Apple Silicon (validated on APFS, case-insensitive, macOS 27.3.1
-  arm64)
+Cross-platform support is a project goal. The currently validated environment
+is macOS on Apple Silicon with APFS (case-insensitive, macOS 27.3.1 arm64).
+That line describes current test coverage, not a permanent product restriction.
+
+Known portability gaps to address for other targets:
+
+- Core modules import Unix-specific APIs (`std::os::unix::ffi`, `MetadataExt`,
+  `PermissionsExt`, Unix symlink helpers). Windows builds are not currently
+  expected to compile until these are guarded or replaced.
+- Transfer locking, atomic no-clobber publication, symlink handling and
+  case-sensitivity probing use Unix semantics and need cross-platform review.
+- Checked-in fixtures keep tests independent of generators, but regenerating
+  fixtures uses macOS `sips` (alongside `ffmpeg` and `exiftool`).
+- Linux and Windows behavior, packaging and path handling have not been
+  validated yet.
+
+Build and runtime requirements for the validated environment:
+
 - Rust 2021 toolchain (developed with Rust 1.100.1)
 - ExifTool on `PATH` for real imports, dry runs and integration tests
   (`--help` and `--version` work without it)
