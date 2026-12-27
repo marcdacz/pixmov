@@ -22,8 +22,20 @@ pub enum MediaKind {
 /// Classify a file extension (without the dot) as a [`MediaKind`], matching
 /// ASCII case-insensitively. Returns `None` for unknown extensions.
 ///
-/// Supported photos: jpg, jpeg, png, heic, heif, tif, tiff, dng, gif, bmp.
+/// Supported photos: jpg, jpeg, png, heic, heif, tif, tiff, dng, gif, bmp,
+/// plus camera RAW formats (Nikon, Canon, Sony, Fujifilm, Olympus, Panasonic,
+/// Pentax, Samsung, Sigma, Hasselblad, Phase One, Minolta).
 /// Supported videos: mov, mp4, m4v, avi, 3gp, 3g2, mpg, mpeg, wmv, flv, mkv.
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "nef", "nrw", "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl", "pef",
+    "srw", "x3f", "3fr", "iiq", "mrw",
+];
+
+/// Whether `ext` (without a dot) is a supported camera RAW extension.
+pub fn is_raw_extension(ext: &str) -> bool {
+    RAW_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
 pub fn classify_extension(ext: &str) -> Option<MediaKind> {
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" | "png" | "heic" | "heif" | "tif" | "tiff" | "dng" | "gif" | "bmp" => {
@@ -32,6 +44,8 @@ pub fn classify_extension(ext: &str) -> Option<MediaKind> {
         "mov" | "mp4" | "m4v" | "avi" | "3gp" | "3g2" | "mpg" | "mpeg" | "wmv" | "flv" | "mkv" => {
             Some(MediaKind::Video)
         }
+        "nef" | "nrw" | "cr2" | "cr3" | "crw" | "arw" | "sr2" | "srf" | "raf" | "orf" | "rw2"
+        | "rwl" | "pef" | "srw" | "x3f" | "3fr" | "iiq" | "mrw" => Some(MediaKind::Photo),
         _ => None,
     }
 }
@@ -548,6 +562,32 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
     })
 }
 
+/// Whether an ExifTool `FileType` label is one of the supported camera RAW
+/// formats.
+pub fn is_raw_file_type(file_type: &str) -> bool {
+    matches!(
+        file_type.trim().to_ascii_uppercase().as_str(),
+        "NEF"
+            | "NRW"
+            | "CR2"
+            | "CR3"
+            | "CRW"
+            | "ARW"
+            | "SR2"
+            | "SRF"
+            | "RAF"
+            | "ORF"
+            | "RW2"
+            | "RWL"
+            | "PEF"
+            | "SRW"
+            | "X3F"
+            | "3FR"
+            | "IIQ"
+            | "MRW"
+    )
+}
+
 /// A media format detected from file content by ExifTool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaFormat {
@@ -571,6 +611,24 @@ pub fn detected_media_format(raw: &RawMetadata) -> Option<MediaFormat> {
         "HEIC" => (MediaKind::Photo, "heic"),
         "HEIF" => (MediaKind::Photo, "heif"),
         "DNG" => (MediaKind::Photo, "dng"),
+        "NEF" => (MediaKind::Photo, "nef"),
+        "NRW" => (MediaKind::Photo, "nrw"),
+        "CR2" => (MediaKind::Photo, "cr2"),
+        "CR3" => (MediaKind::Photo, "cr3"),
+        "CRW" => (MediaKind::Photo, "crw"),
+        "ARW" => (MediaKind::Photo, "arw"),
+        "SR2" => (MediaKind::Photo, "sr2"),
+        "SRF" => (MediaKind::Photo, "srf"),
+        "RAF" => (MediaKind::Photo, "raf"),
+        "ORF" => (MediaKind::Photo, "orf"),
+        "RW2" => (MediaKind::Photo, "rw2"),
+        "RWL" => (MediaKind::Photo, "rwl"),
+        "PEF" => (MediaKind::Photo, "pef"),
+        "SRW" => (MediaKind::Photo, "srw"),
+        "X3F" => (MediaKind::Photo, "x3f"),
+        "3FR" => (MediaKind::Photo, "3fr"),
+        "IIQ" => (MediaKind::Photo, "iiq"),
+        "MRW" => (MediaKind::Photo, "mrw"),
         "MOV" => (MediaKind::Video, "mov"),
         "MP4" => (MediaKind::Video, "mp4"),
         "M4V" => (MediaKind::Video, "m4v"),
@@ -690,6 +748,24 @@ pub fn validate_media_format(
         Some("heif") => "HEIF",
         Some("tif") | Some("tiff") => "TIFF",
         Some("dng") => "DNG",
+        Some("nef") => "NEF",
+        Some("nrw") => "NRW",
+        Some("cr2") => "CR2",
+        Some("cr3") => "CR3",
+        Some("crw") => "CRW",
+        Some("arw") => "ARW",
+        Some("sr2") => "SR2",
+        Some("srf") => "SRF",
+        Some("raf") => "RAF",
+        Some("orf") => "ORF",
+        Some("rw2") => "RW2",
+        Some("rwl") => "RWL",
+        Some("pef") => "PEF",
+        Some("srw") => "SRW",
+        Some("x3f") => "X3F",
+        Some("3fr") => "3FR",
+        Some("iiq") => "IIQ",
+        Some("mrw") => "MRW",
         Some("gif") => "GIF",
         Some("bmp") => "BMP",
         Some("mov") => "MOV",
@@ -839,8 +915,13 @@ impl MetadataProvider for ExifToolProvider {
         path: &Path,
         raw: &RawMetadata,
     ) -> Result<Option<crate::burst::VisualFeatures>, MetadataError> {
-        crate::burst::extract_visual_features(&self.binary, path, raw.orientation.as_deref())
-            .map_err(MetadataError::Unavailable)
+        crate::burst::extract_visual_features_with_type(
+            &self.binary,
+            path,
+            raw.orientation.as_deref(),
+            raw.file_type.as_deref(),
+        )
+        .map_err(MetadataError::Unavailable)
     }
 
     /// Load a decoded image for best-shot analysis by delegating to
@@ -850,10 +931,11 @@ impl MetadataProvider for ExifToolProvider {
         path: &Path,
         raw: &RawMetadata,
     ) -> Result<Option<image::DynamicImage>, MetadataError> {
-        Ok(crate::burst::extract_analysis_image(
+        Ok(crate::burst::extract_analysis_image_with_type(
             &self.binary,
             path,
             raw.orientation.as_deref(),
+            raw.file_type.as_deref(),
         ))
     }
 }
@@ -865,7 +947,9 @@ mod tests_classify {
     #[test]
     fn classify_extension_allowlisted_and_unknown() {
         for ext in [
-            "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng", "gif", "bmp",
+            "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng", "gif", "bmp", "nef", "nrw",
+            "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl", "pef", "srw",
+            "x3f", "3fr", "iiq", "mrw",
         ] {
             assert_eq!(classify_extension(ext), Some(MediaKind::Photo), "ext {ext}");
         }
@@ -875,6 +959,20 @@ mod tests_classify {
             assert_eq!(classify_extension(ext), Some(MediaKind::Video), "ext {ext}");
         }
         assert_eq!(classify_extension("JPG"), Some(MediaKind::Photo));
+        assert_eq!(classify_extension("NEF"), Some(MediaKind::Photo));
+        for ext in RAW_EXTENSIONS {
+            assert!(is_raw_extension(ext));
+        }
+        assert!(is_raw_extension("NEF"));
+        assert!(!is_raw_extension("jpg"));
+        for ft in [
+            "NEF", "NRW", "CR2", "CR3", "CRW", "ARW", "SR2", "SRF", "RAF", "ORF", "RW2", "RWL",
+            "PEF", "SRW", "X3F", "3FR", "IIQ", "MRW",
+        ] {
+            assert!(is_raw_file_type(ft), "filetype {ft}");
+        }
+        assert!(!is_raw_file_type("JPEG"));
+        assert!(!is_raw_file_type("DNG"));
         assert_eq!(classify_extension("MKV"), Some(MediaKind::Video));
         for ext in ["", "txt", "webp"] {
             assert_eq!(classify_extension(ext), None, "ext {ext:?}");
@@ -890,6 +988,9 @@ mod tests_classify {
         assert_eq!(classify_path(Path::new("z.BMP")), Some(MediaKind::Photo));
         assert_eq!(classify_path(Path::new("v.WMV")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("w.MKV")), Some(MediaKind::Video));
+        assert_eq!(classify_path(Path::new("r.NEF")), Some(MediaKind::Photo));
+        assert_eq!(classify_path(Path::new("r.cr3")), Some(MediaKind::Photo));
+        assert_eq!(classify_path(Path::new("r.arw")), Some(MediaKind::Photo));
         assert_eq!(classify_path(Path::new("noext")), None);
         assert_eq!(classify_path(Path::new("a.b.c")), None);
     }
@@ -1654,6 +1755,24 @@ mod tests_json {
             ("a.dng", "DNG"),
             ("a.gif", "GIF"),
             ("a.bmp", "BMP"),
+            ("a.nef", "NEF"),
+            ("a.nrw", "NRW"),
+            ("a.cr2", "CR2"),
+            ("a.cr3", "CR3"),
+            ("a.crw", "CRW"),
+            ("a.arw", "ARW"),
+            ("a.sr2", "SR2"),
+            ("a.srf", "SRF"),
+            ("a.raf", "RAF"),
+            ("a.orf", "ORF"),
+            ("a.rw2", "RW2"),
+            ("a.rwl", "RWL"),
+            ("a.pef", "PEF"),
+            ("a.srw", "SRW"),
+            ("a.x3f", "X3F"),
+            ("a.3fr", "3FR"),
+            ("a.iiq", "IIQ"),
+            ("a.mrw", "MRW"),
             ("a.mov", "MOV"),
             ("a.mp4", "MP4"),
             ("a.m4v", "M4V"),
@@ -1956,6 +2075,24 @@ mod tests_format_resolution {
             ("HEIC", MediaKind::Photo, "heic"),
             ("HEIF", MediaKind::Photo, "heif"),
             ("DNG", MediaKind::Photo, "dng"),
+            ("NEF", MediaKind::Photo, "nef"),
+            ("NRW", MediaKind::Photo, "nrw"),
+            ("CR2", MediaKind::Photo, "cr2"),
+            ("CR3", MediaKind::Photo, "cr3"),
+            ("CRW", MediaKind::Photo, "crw"),
+            ("ARW", MediaKind::Photo, "arw"),
+            ("SR2", MediaKind::Photo, "sr2"),
+            ("SRF", MediaKind::Photo, "srf"),
+            ("RAF", MediaKind::Photo, "raf"),
+            ("ORF", MediaKind::Photo, "orf"),
+            ("RW2", MediaKind::Photo, "rw2"),
+            ("RWL", MediaKind::Photo, "rwl"),
+            ("PEF", MediaKind::Photo, "pef"),
+            ("SRW", MediaKind::Photo, "srw"),
+            ("X3F", MediaKind::Photo, "x3f"),
+            ("3FR", MediaKind::Photo, "3fr"),
+            ("IIQ", MediaKind::Photo, "iiq"),
+            ("MRW", MediaKind::Photo, "mrw"),
             ("MOV", MediaKind::Video, "mov"),
             ("MP4", MediaKind::Video, "mp4"),
             ("M4V", MediaKind::Video, "m4v"),
@@ -2036,6 +2173,7 @@ mod tests_format_resolution {
             ("a.dat", "TIFF", MediaKind::Photo, "tif"),
             ("noext", "PNG", MediaKind::Photo, "png"),
             ("clip.tmp", "3GP", MediaKind::Video, "3gp"),
+            ("raw.bin", "NEF", MediaKind::Photo, "nef"),
         ] {
             let r = raw(file_type);
             assert_unsupported(

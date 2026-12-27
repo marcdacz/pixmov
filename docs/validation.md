@@ -30,7 +30,12 @@ The coverage gate requires `cargo-llvm-cov` and matching LLVM tools
   and require ExifTool plus the checked-in fixtures under `fixtures/formats/`,
   `fixtures/bursts/`, and `fixtures/worked_import/`. `reclassify.rs` covers
   mislabeled/unknown extensions, cross-kind formats, AppleDouble sidecars, and
-  `--no-reclassify` strict behavior.
+  `--no-reclassify` strict behavior. RAW support is covered by metadata and
+  preview-tag unit tests. `raw_formats.rs` validates a committed representative
+  subset of real CC0 samples (NEF, CR2, CR3, ARW, RAF) under
+  `fixtures/raw/subset/`, plus any additional CC0 samples present in the
+  git-ignored `fixtures/raw/` directory; fetch the full set with
+  `scripts/fetch_raw_samples.sh` (about 340 MB).
 
 ## Regenerating fixtures
 

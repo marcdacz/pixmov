@@ -30,10 +30,11 @@ For each group of two or more frames, the best-quality frame is kept and the
 others are skipped as `SKIP <source> [burst] -> <kept target>` and counted under
 `Bursts`. See [Best-shot selection](best-shot.md) for how the kept frame is chosen.
 
-- Visual features come from ExifTool previews/thumbnails when present, falling
-  back to the Rust `image` decoder for JPEG/PNG/TIFF/GIF/BMP. Photos without
-  decodeable pixels cannot participate in inferred grouping (explicit IDs still
-  work).
+- Visual features come from ExifTool previews/thumbnails when present
+  (including `JpgFromRaw`, `PreviewImage`, `JpgFromRaw2` and `ThumbnailImage`
+  for camera RAW formats), falling back to the Rust `image` decoder for
+  JPEG/PNG/TIFF/GIF/BMP. Photos without decodeable pixels cannot participate in
+  inferred grouping (explicit IDs still work).
 - If a photo has no reliable capture timestamp (`mtime` fallback), visually
   matching frames are classified as **similar**, not burst: reported as
   `SKIP <source> [similar] -> <kept target>` and counted under `Similar`.
