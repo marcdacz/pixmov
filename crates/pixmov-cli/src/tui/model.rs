@@ -556,23 +556,51 @@ impl TuiApp {
     }
 
     /// Append `entry` to the activity log and to every filter lane whose
-    /// filter matches its category, then trim each buffer to its capacity.
+    /// filter matches its category.
+    ///
+    /// While paused (`follow == false`), the currently displayed buffer is
+    /// allowed to grow without trimming so the visible rows stay anchored
+    /// while new events append below them. Resuming follow trims all buffers
+    /// back to capacity (see [`Self::trim_buffers`]).
     fn push_activity(&mut self, entry: ActivityEntry) {
+        let active_lane = if self.follow {
+            None
+        } else if self.errors_only {
+            Some(ActivityFilter::Errors.lane())
+        } else {
+            match self.filter {
+                ActivityFilter::All => None,
+                other => Some(other.lane()),
+            }
+        };
+        let preserve_activity =
+            !self.follow && !self.errors_only && self.filter == ActivityFilter::All;
         for lane_filter in FILTER_LANES {
             if lane_filter.matches(entry.category) {
-                let lane = &mut self.retained[lane_filter.lane()];
+                let lane_index = lane_filter.lane();
+                let lane = &mut self.retained[lane_index];
                 lane.push_back(entry.clone());
-                if lane.len() > FILTER_CAPACITY {
+                if lane.len() > FILTER_CAPACITY && active_lane != Some(lane_index) {
                     lane.pop_front();
                 }
             }
         }
         self.activity.push_back(entry);
-        if self.activity.len() > ACTIVITY_CAPACITY {
+        if self.activity.len() > ACTIVITY_CAPACITY && !preserve_activity {
             self.activity.pop_front();
-            if !self.follow && self.scroll_top > 0 {
-                self.scroll_top -= 1;
+        }
+    }
+
+    /// Trim every activity buffer back to its capacity, keeping the newest
+    /// entries. Called whenever follow mode is (re-)enabled.
+    fn trim_buffers(&mut self) {
+        for lane in &mut self.retained {
+            while lane.len() > FILTER_CAPACITY {
+                lane.pop_front();
             }
+        }
+        while self.activity.len() > ACTIVITY_CAPACITY {
+            self.activity.pop_front();
         }
     }
 
@@ -792,6 +820,8 @@ impl TuiApp {
         self.scroll_top = (self.scroll_top + lines).min(self.max_scroll_top());
         if self.scroll_top == self.max_scroll_top() {
             self.follow = true;
+            self.trim_buffers();
+            self.scroll_top = self.max_scroll_top();
         }
     }
 
@@ -804,6 +834,7 @@ impl TuiApp {
     /// Scroll to the tail of the activity log and follow it.
     pub fn scroll_end(&mut self) {
         self.follow = true;
+        self.trim_buffers();
         self.scroll_top = self.max_scroll_top();
     }
 
@@ -814,6 +845,7 @@ impl TuiApp {
             self.scroll_top = self.max_scroll_top();
         } else {
             self.follow = true;
+            self.trim_buffers();
             self.scroll_top = self.max_scroll_top();
         }
     }
@@ -822,6 +854,7 @@ impl TuiApp {
     pub fn toggle_filter(&mut self) {
         self.filter = self.filter.next();
         self.follow = true;
+        self.trim_buffers();
         self.scroll_top = self.max_scroll_top();
     }
 
@@ -829,6 +862,7 @@ impl TuiApp {
     pub fn toggle_errors_only(&mut self) {
         self.errors_only = !self.errors_only;
         self.follow = true;
+        self.trim_buffers();
         self.scroll_top = self.max_scroll_top();
     }
 
@@ -1700,5 +1734,86 @@ mod tests {
                 "lane for {lane_filter:?} should retain its newest entries"
             );
         }
+    }
+
+    #[test]
+    fn paused_filtered_view_stays_anchored_while_events_arrive() {
+        let mut app = app();
+        let t0 = app.started_at;
+        app.set_viewport_rows(3);
+        let copy = item(
+            "f.jpg",
+            ItemStatus::Transferred {
+                target: PathBuf::from("t.jpg"),
+                provenance: DateProvenance::ExifOriginal,
+            },
+            1,
+        );
+        let skip = item("skip.txt", ItemStatus::Unsupported, 0);
+        for i in 0..FILTER_CAPACITY + 5 {
+            let mut ev = copy.clone();
+            if let TuiEvent::Item(ref mut rec) = ev {
+                rec.source = PathBuf::from(format!("f{i}.jpg"));
+            }
+            app.apply_event_at(ev, t0);
+        }
+        app.toggle_filter();
+        assert_eq!(app.filter, ActivityFilter::Copied);
+        // Pause and scroll to the oldest row (the boundary that used to shift).
+        app.scroll_home();
+        assert!(!app.follow && app.scroll_top == 0);
+        let top_before = app.visible_activity()[0].path.clone();
+        let len_before = app.visible_activity().len();
+        // New matching events append without evicting the visible oldest rows.
+        for i in 0..10 {
+            let mut ev = copy.clone();
+            if let TuiEvent::Item(ref mut rec) = ev {
+                rec.source = PathBuf::from(format!("new{i}.jpg"));
+            }
+            app.apply_event_at(ev, t0);
+        }
+        assert_eq!(app.scroll_top, 0);
+        assert_eq!(app.visible_activity()[0].path, top_before);
+        assert_eq!(app.visible_activity().len(), len_before + 10);
+        // Non-matching events must not move the paused filtered view either.
+        app.scroll_down(5);
+        let top_mid = app.visible_activity()[app.scroll_top].path.clone();
+        for _ in 0..10 {
+            app.apply_event_at(skip.clone(), t0);
+        }
+        assert_eq!(app.visible_activity()[app.scroll_top].path, top_mid);
+        // Resuming follow trims the buffers back to capacity at the newest row.
+        app.scroll_end();
+        assert!(app.follow);
+        assert_eq!(app.visible_activity().len(), FILTER_CAPACITY);
+        assert_eq!(app.scroll_top, app.max_scroll_top());
+        assert_eq!(app.visible_activity().last().unwrap().path, "new9.jpg");
+    }
+
+    #[test]
+    fn paused_all_view_stays_anchored_and_trims_on_resume() {
+        let mut app = app();
+        let t0 = app.started_at;
+        app.set_viewport_rows(3);
+        let skip = item("skip.txt", ItemStatus::Unsupported, 0);
+        for i in 0..ACTIVITY_CAPACITY + 5 {
+            let mut ev = skip.clone();
+            if let TuiEvent::Item(ref mut rec) = ev {
+                rec.source = PathBuf::from(format!("s{i}.txt"));
+            }
+            app.apply_event_at(ev, t0);
+        }
+        app.scroll_up(5);
+        assert!(!app.follow);
+        let top = app.visible_activity()[app.scroll_top].path.clone();
+        for _ in 0..10 {
+            app.apply_event_at(skip.clone(), t0);
+        }
+        assert_eq!(app.visible_activity()[app.scroll_top].path, top);
+        assert_eq!(app.activity.len(), ACTIVITY_CAPACITY + 10);
+        app.scroll_end();
+        assert!(app.follow);
+        assert_eq!(app.activity.len(), ACTIVITY_CAPACITY);
+        assert_eq!(app.activity.back().unwrap().path, "skip.txt");
     }
 }

@@ -8,7 +8,7 @@ Extensions are matched case-insensitively on the final extension:
 
 | Type | Extensions |
 | --- | --- |
-| Photos | `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`, `gif` |
+| Photos | `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`, `gif`, `bmp` |
 | Videos | `mov`, `mp4`, `m4v`, `avi`, `3gp`, `3g2`, `mpg`, `mpeg`, `wmv`, `flv`, `mkv` |
 
 Other files (including XMP sidecars) are reported as unsupported. Live Photo
@@ -50,6 +50,31 @@ policy:
 
 No current timestamp or filename-derived time is substituted. The default
 `mtime` policy imports screenshots and other undated files.
+
+## Mislabeled media and format correction
+
+By default, `reclassify = true` (CLI `--reclassify`) uses ExifTool's detected
+media `FileType` to correct the destination extension and metadata kind:
+
+- **Mismatched supported extensions**: TIFF data named `.jpg` is copied as
+  `.tif`; PNG data named `.jpg` as `.png`; 3GP data named `.mov` as `.3gp`.
+- **Unknown or missing extensions**: `.bin` containing JPEG becomes `.jpg`;
+  `.dat` containing 3G2 becomes `.3g2`; extensionless PNG becomes `.png`.
+- **Matching aliases are preserved**: `.jpeg`, `.tiff`, and `.mpeg` keep their
+  source spelling.
+- **Metadata is still captured** from the source content; capture-date
+  selection uses the detected kind (photo or video), and the destination
+  template `{ext}` uses the corrected extension.
+- **Source files are never renamed or modified**: only the destination
+  filename extension changes.
+- **AppleDouble/MacOS sidecars** (detected as `MACOS`) are reported as
+  `SKIP [unsupported]`; `.thm` and non-media formats remain unsupported.
+  Obvious junk names (`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`,
+  `.localized`) are skipped without probing.
+- **Corrupt or empty files** still report `METADATA_FAILED`.
+- Use `--no-reclassify` (or `reclassify = false`) to require the source
+  extension to agree with the detected format; mismatches then report
+  `INVALID_MEDIA` and unknown extensions remain unsupported.
 
 ## Bursts and best-shot
 

@@ -27,10 +27,11 @@ fn copy_fixture(name: &str, card: &Path) {
     std::fs::copy(fixture(name), card.join(name)).unwrap();
 }
 
-/// The 28 fixture files copied onto the card. Five have no embedded capture
+/// The 29 fixture files copied onto the card. Six have no embedded capture
 /// date (photo_missing.jpg, video_mpeg.mpg, video_mpeg.mpeg, video_flv.flv,
-/// photo_gif.gif) and are skipped by the `--missing-date skip` policy.
-const FIXTURES: [&str; 28] = [
+/// photo_gif.gif, photo_bmp.bmp) and are skipped by the `--missing-date skip`
+/// policy.
+const FIXTURES: [&str; 29] = [
     "photo_exif.jpg",
     "photo_exif.jpeg",
     "photo_exif.png",
@@ -59,11 +60,12 @@ const FIXTURES: [&str; 28] = [
     "video_mpeg.mpeg",
     "video_flv.flv",
     "photo_missing.jpg",
+    "photo_bmp.bmp",
 ];
 
 /// Item lines expected on stdout of the first run (scan order is ascending
 /// by native path bytes, so collision suffixes are deterministic).
-const ITEMS: [&str; 28] = [
+const ITEMS: [&str; 29] = [
     "COPY photo_exif.jpg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg [exif-original]",
     "COPY photo_exif.jpeg -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpeg [exif-original]",
     "COPY photo_exif.png -> 2012/09_Sep/2012-09-09/2012-09-09 07.36.11.png [exif-original]",
@@ -92,6 +94,7 @@ const ITEMS: [&str; 28] = [
     "SKIP video_mpeg.mpeg [missing-date]",
     "SKIP video_flv.flv [missing-date]",
     "SKIP photo_gif.gif [missing-date]",
+    "SKIP photo_bmp.bmp [missing-date]",
 ];
 
 /// Each imported file's destination-relative target mapped to its fixture.
@@ -238,14 +241,15 @@ fn all_real_formats_dates_and_collisions() {
         assert!(stdout.contains(needle), "run 1 stdout missing {needle:?}");
     }
     // Transferred bytes must equal the sum of the 23 imported fixture sizes;
-    // the five fixtures without an embedded capture date are skipped by the
+    // the six fixtures without an embedded capture date are skipped by the
     // run and contribute no bytes.
-    const UNDATED: [&str; 5] = [
+    const UNDATED: [&str; 6] = [
         "photo_missing.jpg",
         "video_mpeg.mpg",
         "video_mpeg.mpeg",
         "video_flv.flv",
         "photo_gif.gif",
+        "photo_bmp.bmp",
     ];
     let mut bytes = 0u64;
     for name in FIXTURES {
@@ -254,8 +258,8 @@ fn all_real_formats_dates_and_collisions() {
         }
     }
     for needle in [
-        "Scanned: 28  Transferred: 23  Would transfer: 0",
-        "Duplicates: 0  Unsupported: 0  Missing date: 5",
+        "Scanned: 29  Transferred: 23  Would transfer: 0",
+        "Duplicates: 0  Unsupported: 0  Missing date: 6",
         "Failed: 0  Run errors: 0",
         &format!("Bytes transferred: {bytes}  Bytes planned: 0"),
     ] {
@@ -303,8 +307,8 @@ fn all_real_formats_dates_and_collisions() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     for needle in [
-        "Scanned: 28  Transferred: 0  Would transfer: 0",
-        "Duplicates: 23  Unsupported: 0  Missing date: 5",
+        "Scanned: 29  Transferred: 0  Would transfer: 0",
+        "Duplicates: 23  Unsupported: 0  Missing date: 6",
         "Failed: 0  Run errors: 0",
     ] {
         assert!(stdout.contains(needle), "run 2 stdout missing {needle:?}");

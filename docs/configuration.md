@@ -20,6 +20,7 @@ best_shot = "basic"               # off, basic, or smart
 best_shot_profile = "auto"        # auto, portrait, or group
 mode = "copy"                     # copy (default) or move
 clean_source_duplicates = false   # remove verified duplicate sources (opt-in)
+reclassify = true                 # correct destination extension from detected format
 ```
 
 ## Keys
@@ -36,6 +37,7 @@ clean_source_duplicates = false   # remove verified duplicate sources (opt-in)
 | `best_shot_profile` | `auto`, `portrait`, `group` | `auto` |
 | `mode` | `copy`, `move` | `copy` |
 | `clean_source_duplicates` | boolean `true` / `false` | `false` |
+| `reclassify` | boolean `true` / `false` | `true` (detect actual format and correct destination extension) |
 
 ## Validation and precedence
 

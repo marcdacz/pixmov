@@ -204,6 +204,11 @@ def main():
     run("sips", "-s", "format", "gif", gif_base["png"],
         "--out", FIX / "photo_gif.gif")
 
+    # BMP photo (no embedded date; mtime fallback applies).
+    bmp_base = base_image("photo_bmp", "silver")
+    run("sips", "-s", "format", "bmp", bmp_base["png"],
+        "--out", FIX / "photo_bmp.bmp")
+
     # Remove temporary base files; only named fixtures remain.
     for p in list(FIX.iterdir()):
         if p.name.startswith("_"):

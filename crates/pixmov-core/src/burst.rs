@@ -192,11 +192,20 @@ pub fn features_from_bytes(bytes: &[u8], orientation: Option<&str>) -> Option<Vi
         .map(|img| features_from_image(&img, orientation))
 }
 
+/// Decode the image at `path` by detecting its format from content rather
+/// than trusting the filename extension, so mislabeled images still decode.
+fn open_image_by_content(path: &Path) -> Option<DynamicImage> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()
+}
+
 /// Compute visual features by opening and decoding the image at `path`.
 pub fn features_from_path(path: &Path, orientation: Option<&str>) -> Option<VisualFeatures> {
-    image::open(path)
-        .ok()
-        .map(|img| features_from_image(&img, orientation))
+    open_image_by_content(path).map(|img| features_from_image(&img, orientation))
 }
 
 /// Decode an image from raw encoded bytes, honoring EXIF orientation.
@@ -211,9 +220,7 @@ pub fn analysis_image_from_bytes(bytes: &[u8], orientation: Option<&str>) -> Opt
 
 /// Decode the image at `path`, honoring EXIF orientation.
 pub fn analysis_image_from_path(path: &Path, orientation: Option<&str>) -> Option<DynamicImage> {
-    image::open(path)
-        .ok()
-        .map(|img| apply_orientation(img, orientation))
+    open_image_by_content(path).map(|img| apply_orientation(img, orientation))
 }
 
 /// Load a decoded image for best-shot analysis, preferring direct decoding of
@@ -507,5 +514,34 @@ mod tests {
             None
         );
         assert_eq!(extract_analysis_image(&bad, &junk_path, None), None);
+    }
+
+    #[test]
+    fn decodes_mislabeled_and_bmp_images_by_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgb = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 5) as u8, 120])
+        });
+        let image = DynamicImage::ImageRgb8(rgb);
+
+        // PNG bytes saved with a .jpg extension must still decode by content.
+        let png_path = dir.path().join("source.png");
+        let mislabeled = dir.path().join("mislabeled.jpg");
+        image.save(&png_path).unwrap();
+        std::fs::copy(&png_path, &mislabeled).unwrap();
+        assert!(features_from_path(&mislabeled, None).is_some());
+        assert_eq!(
+            analysis_image_from_path(&mislabeled, None).map(|img| (img.width(), img.height())),
+            Some((64, 48))
+        );
+
+        // BMP decoding is enabled for burst/best-shot analysis.
+        let bmp_path = dir.path().join("photo.bmp");
+        image.save(&bmp_path).unwrap();
+        assert!(features_from_path(&bmp_path, None).is_some());
+        assert_eq!(
+            analysis_image_from_path(&bmp_path, None).map(|img| (img.width(), img.height())),
+            Some((64, 48))
+        );
     }
 }

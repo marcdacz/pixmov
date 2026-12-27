@@ -38,7 +38,8 @@ pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
    relative-path order; skip unsupported files and special entries.
 4. Check content duplicates (size, then full BLAKE3-256) before date extraction.
    Duplicate sources are skipped and report the existing destination path.
-5. Read capture metadata, apply the naming template, resolve collisions, copy
+5. Resolve the actual media format/extension when reclassification is enabled,
+   read capture metadata, apply the naming template, resolve collisions, copy
    each unique file to a temporary file in its target folder, verify the staged
    bytes, preserve source mtime, and publish with an atomic no-replace hard link.
 6. Update the index immediately after publication and finish with a summary,
@@ -83,6 +84,8 @@ pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
 | `--rebuild-index` | Clear cached fingerprints and rebuild from destination contents. With `--dry-run`, rebuild only in memory. |
 | `--mode <copy\|move>` | Operation mode (default `copy`). `move` removes a source only after its destination copy is verified and published; skipped and failed items remain in the source. |
 | `--clean-source-duplicates` | Opt-in: after revalidating a verified destination duplicate at execution time, remove the duplicate source. Burst/similar/unsupported/missing-date/error sources are never removed; dry runs report `PLAN REMOVE-DUPLICATE` without deleting. Default off. |
+| `--reclassify` | Detect actual media format from content and correct the destination extension/metadata kind (default; overrides `reclassify = false`). |
+| `--no-reclassify` | Require source extensions to match the detected media format (strict mode). |
 
 ### Output and logging
 

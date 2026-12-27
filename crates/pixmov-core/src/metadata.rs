@@ -22,11 +22,11 @@ pub enum MediaKind {
 /// Classify a file extension (without the dot) as a [`MediaKind`], matching
 /// ASCII case-insensitively. Returns `None` for unknown extensions.
 ///
-/// Supported photos: jpg, jpeg, png, heic, heif, tif, tiff, dng, gif.
+/// Supported photos: jpg, jpeg, png, heic, heif, tif, tiff, dng, gif, bmp.
 /// Supported videos: mov, mp4, m4v, avi, 3gp, 3g2, mpg, mpeg, wmv, flv, mkv.
 pub fn classify_extension(ext: &str) -> Option<MediaKind> {
     match ext.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" | "png" | "heic" | "heif" | "tif" | "tiff" | "dng" | "gif" => {
+        "jpg" | "jpeg" | "png" | "heic" | "heif" | "tif" | "tiff" | "dng" | "gif" | "bmp" => {
             Some(MediaKind::Photo)
         }
         "mov" | "mp4" | "m4v" | "avi" | "3gp" | "3g2" | "mpg" | "mpeg" | "wmv" | "flv" | "mkv" => {
@@ -548,6 +548,133 @@ pub fn parse_exiftool_json(stdout: &str) -> Result<RawMetadata, MetadataError> {
     })
 }
 
+/// A media format detected from file content by ExifTool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaFormat {
+    /// Whether the detected format is a photo or video.
+    pub kind: MediaKind,
+    /// Canonical destination extension (without a dot).
+    pub extension: &'static str,
+}
+
+/// Map an ExifTool `File:FileType` label to a supported media format.
+///
+/// Unknown labels (for example `MACOS`, `THM`, `TXT`) return `None`.
+pub fn detected_media_format(raw: &RawMetadata) -> Option<MediaFormat> {
+    let file_type = raw.file_type.as_deref()?.trim();
+    let (kind, extension) = match file_type {
+        "JPEG" => (MediaKind::Photo, "jpg"),
+        "PNG" => (MediaKind::Photo, "png"),
+        "TIFF" => (MediaKind::Photo, "tif"),
+        "GIF" => (MediaKind::Photo, "gif"),
+        "BMP" => (MediaKind::Photo, "bmp"),
+        "HEIC" => (MediaKind::Photo, "heic"),
+        "HEIF" => (MediaKind::Photo, "heif"),
+        "DNG" => (MediaKind::Photo, "dng"),
+        "MOV" => (MediaKind::Video, "mov"),
+        "MP4" => (MediaKind::Video, "mp4"),
+        "M4V" => (MediaKind::Video, "m4v"),
+        "AVI" => (MediaKind::Video, "avi"),
+        "3GP" => (MediaKind::Video, "3gp"),
+        "3G2" => (MediaKind::Video, "3g2"),
+        "MPEG" => (MediaKind::Video, "mpg"),
+        "WMV" => (MediaKind::Video, "wmv"),
+        "FLV" => (MediaKind::Video, "flv"),
+        "MKV" => (MediaKind::Video, "mkv"),
+        _ => return None,
+    };
+    Some(MediaFormat { kind, extension })
+}
+
+/// Result of resolving a source file's media kind and destination extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatResolution {
+    /// The file is supported media; use `kind` for metadata/date selection
+    /// and `extension` for the destination template.
+    Media {
+        /// Detected (or extension-derived) media kind.
+        kind: MediaKind,
+        /// Extension to use for the destination filename.
+        extension: String,
+    },
+    /// The file is not a supported media format.
+    Unsupported,
+}
+
+/// Resolve a source file's media kind and destination extension.
+///
+/// With `reclassify` disabled this is the original strict check: supported
+/// extensions must agree with ExifTool's `File:FileType`, and unsupported or
+/// missing extensions yield [`FormatResolution::Unsupported`].
+///
+/// With `reclassify` enabled:
+/// - mismatched or unknown/missing extensions are corrected from detected
+///   media `FileType` labels;
+/// - matching aliases (`.jpeg`, `.tiff`, `.mpeg`) keep their source spelling;
+/// - AppleDouble/MacOS sidecars (`FileType: MACOS`) are reported unsupported;
+/// - other unmapped detections on a supported extension remain invalid media;
+/// - unmapped detections on an unsupported extension are unsupported.
+pub fn resolve_media_format(
+    path: &Path,
+    raw: &RawMetadata,
+    reclassify: bool,
+) -> Result<FormatResolution, MetadataError> {
+    let source_ext = lowercase_extension(path);
+    let extension_kind = source_ext.as_deref().and_then(classify_extension);
+
+    if !reclassify {
+        let (Some(extension), Some(kind)) = (source_ext, extension_kind) else {
+            return Ok(FormatResolution::Unsupported);
+        };
+        validate_media_format(path, raw)?;
+        return Ok(FormatResolution::Media { kind, extension });
+    }
+
+    if let (Some(extension), Some(kind)) = (source_ext, extension_kind) {
+        if validate_media_format(path, raw).is_ok() {
+            return Ok(FormatResolution::Media { kind, extension });
+        }
+        if raw
+            .file_type
+            .as_deref()
+            .is_some_and(|file_type| file_type.trim().eq_ignore_ascii_case("MACOS"))
+        {
+            return Ok(FormatResolution::Unsupported);
+        }
+        if let Some(format) = detected_media_format(raw) {
+            return Ok(FormatResolution::Media {
+                kind: format.kind,
+                extension: format.extension.to_string(),
+            });
+        }
+        // Preserve the original strict error for missing or mismatched
+        // detections that are not reclassifiable media (for example TXT).
+        validate_media_format(path, raw)?;
+        unreachable!("validate_media_format failed above");
+    }
+
+    if let Some(format) = detected_media_format(raw) {
+        return Ok(FormatResolution::Media {
+            kind: format.kind,
+            extension: format.extension.to_string(),
+        });
+    }
+    Ok(FormatResolution::Unsupported)
+}
+
+/// Whether a path is an obvious non-media sidecar/junk name that should not
+/// be probed with ExifTool during unknown-extension format detection.
+pub fn is_ignored_sidecar_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.eq_ignore_ascii_case(".DS_Store")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case(".localized")
+        || name.starts_with("._")
+}
+
 /// Validate that ExifTool's reported `File:FileType` agrees with the file
 /// extension. A missing file type is [`MetadataError::MalformedOutput`]; a
 /// mismatch or an unrecognized/absent extension is
@@ -564,6 +691,7 @@ pub fn validate_media_format(
         Some("tif") | Some("tiff") => "TIFF",
         Some("dng") => "DNG",
         Some("gif") => "GIF",
+        Some("bmp") => "BMP",
         Some("mov") => "MOV",
         Some("mp4") => "MP4",
         Some("m4v") => "M4V",
@@ -737,7 +865,7 @@ mod tests_classify {
     #[test]
     fn classify_extension_allowlisted_and_unknown() {
         for ext in [
-            "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng", "gif",
+            "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "dng", "gif", "bmp",
         ] {
             assert_eq!(classify_extension(ext), Some(MediaKind::Photo), "ext {ext}");
         }
@@ -759,6 +887,7 @@ mod tests_classify {
         assert_eq!(classify_path(Path::new("x.MP4")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("y.AVI")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("z.GIF")), Some(MediaKind::Photo));
+        assert_eq!(classify_path(Path::new("z.BMP")), Some(MediaKind::Photo));
         assert_eq!(classify_path(Path::new("v.WMV")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("w.MKV")), Some(MediaKind::Video));
         assert_eq!(classify_path(Path::new("noext")), None);
@@ -1524,6 +1653,7 @@ mod tests_json {
             ("a.tiff", "TIFF"),
             ("a.dng", "DNG"),
             ("a.gif", "GIF"),
+            ("a.bmp", "BMP"),
             ("a.mov", "MOV"),
             ("a.mp4", "MP4"),
             ("a.m4v", "M4V"),
@@ -1776,5 +1906,202 @@ mod tests_provider {
             .unwrap()
             .unwrap();
         assert_eq!((previewed.width(), previewed.height()), (10, 4));
+    }
+}
+
+#[cfg(test)]
+mod tests_format_resolution {
+    use super::*;
+
+    fn raw(file_type: &str) -> RawMetadata {
+        RawMetadata {
+            file_type: Some(file_type.to_string()),
+            ..RawMetadata::default()
+        }
+    }
+
+    fn assert_media(
+        result: Result<FormatResolution, MetadataError>,
+        kind: MediaKind,
+        extension: &str,
+        context: &str,
+    ) {
+        match result {
+            Ok(FormatResolution::Media {
+                kind: got_kind,
+                extension: got_ext,
+            }) => {
+                assert_eq!(got_kind, kind, "{context}: kind");
+                assert_eq!(got_ext, extension, "{context}: extension");
+            }
+            other => panic!("{context}: expected media, got {other:?}"),
+        }
+    }
+
+    fn assert_unsupported(result: Result<FormatResolution, MetadataError>, context: &str) {
+        assert!(
+            matches!(result, Ok(FormatResolution::Unsupported)),
+            "{context}: expected unsupported, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn detected_media_format_maps_supported_types() {
+        let cases = [
+            ("JPEG", MediaKind::Photo, "jpg"),
+            ("PNG", MediaKind::Photo, "png"),
+            ("TIFF", MediaKind::Photo, "tif"),
+            ("GIF", MediaKind::Photo, "gif"),
+            ("BMP", MediaKind::Photo, "bmp"),
+            ("HEIC", MediaKind::Photo, "heic"),
+            ("HEIF", MediaKind::Photo, "heif"),
+            ("DNG", MediaKind::Photo, "dng"),
+            ("MOV", MediaKind::Video, "mov"),
+            ("MP4", MediaKind::Video, "mp4"),
+            ("M4V", MediaKind::Video, "m4v"),
+            ("AVI", MediaKind::Video, "avi"),
+            ("3GP", MediaKind::Video, "3gp"),
+            ("3G2", MediaKind::Video, "3g2"),
+            ("MPEG", MediaKind::Video, "mpg"),
+            ("WMV", MediaKind::Video, "wmv"),
+            ("FLV", MediaKind::Video, "flv"),
+            ("MKV", MediaKind::Video, "mkv"),
+        ];
+        for (file_type, kind, ext) in cases {
+            assert_eq!(
+                detected_media_format(&raw(file_type)),
+                Some(MediaFormat {
+                    kind,
+                    extension: ext
+                }),
+                "{file_type}"
+            );
+        }
+        for file_type in ["MacOS", "THM", "TXT", "MACOS", ""] {
+            assert_eq!(detected_media_format(&raw(file_type)), None, "{file_type}");
+        }
+        assert_eq!(detected_media_format(&RawMetadata::default()), None);
+    }
+
+    #[test]
+    fn resolve_strict_and_reclassify_matrix() {
+        // Correct extensions (including aliases) keep their source spelling.
+        for (path, file_type, kind, ext) in [
+            ("a.jpg", "JPEG", MediaKind::Photo, "jpg"),
+            ("a.jpeg", "JPEG", MediaKind::Photo, "jpeg"),
+            ("a.tiff", "TIFF", MediaKind::Photo, "tiff"),
+            ("a.mpeg", "MPEG", MediaKind::Video, "mpeg"),
+            ("a.bmp", "BMP", MediaKind::Photo, "bmp"),
+        ] {
+            let r = raw(file_type);
+            assert_media(
+                resolve_media_format(Path::new(path), &r, false),
+                kind,
+                ext,
+                &format!("strict {path}/{file_type}"),
+            );
+            assert_media(
+                resolve_media_format(Path::new(path), &r, true),
+                kind,
+                ext,
+                &format!("reclassify {path}/{file_type}"),
+            );
+        }
+        // Mismatched supported extensions: strict errors, reclassify fixes.
+        for (path, file_type, kind, ext) in [
+            ("a.jpg", "TIFF", MediaKind::Photo, "tif"),
+            ("a.jpg", "PNG", MediaKind::Photo, "png"),
+            ("a.jpg", "BMP", MediaKind::Photo, "bmp"),
+            ("a.mov", "3GP", MediaKind::Video, "3gp"),
+            ("a.png", "JPEG", MediaKind::Photo, "jpg"),
+        ] {
+            let r = raw(file_type);
+            assert!(
+                matches!(
+                    resolve_media_format(Path::new(path), &r, false),
+                    Err(MetadataError::InvalidMedia { .. })
+                ),
+                "strict {path}/{file_type}"
+            );
+            assert_media(
+                resolve_media_format(Path::new(path), &r, true),
+                kind,
+                ext,
+                &format!("reclassify {path}/{file_type}"),
+            );
+        }
+        // Unknown/missing extensions: strict unsupported, reclassify maps.
+        for (path, file_type, kind, ext) in [
+            ("a.bin", "JPEG", MediaKind::Photo, "jpg"),
+            ("a.dat", "TIFF", MediaKind::Photo, "tif"),
+            ("noext", "PNG", MediaKind::Photo, "png"),
+            ("clip.tmp", "3GP", MediaKind::Video, "3gp"),
+        ] {
+            let r = raw(file_type);
+            assert_unsupported(
+                resolve_media_format(Path::new(path), &r, false),
+                &format!("strict {path}/{file_type}"),
+            );
+            assert_media(
+                resolve_media_format(Path::new(path), &r, true),
+                kind,
+                ext,
+                &format!("reclassify {path}/{file_type}"),
+            );
+        }
+        // AppleDouble/MacOS sidecars are strict errors (supported ext) or
+        // unsupported (unknown ext), and unsupported skips when reclassifying.
+        for path in ["a.jpg", "a.bin"] {
+            let r = raw("MacOS");
+            assert_unsupported(
+                resolve_media_format(Path::new(path), &r, true),
+                &format!("reclassify macOS {path}"),
+            );
+        }
+        assert!(matches!(
+            resolve_media_format(Path::new("a.jpg"), &raw("MacOS"), false),
+            Err(MetadataError::InvalidMedia { .. })
+        ));
+        assert_unsupported(
+            resolve_media_format(Path::new("a.bin"), &raw("MacOS"), false),
+            "strict unknown macOS",
+        );
+        // THM and TXT never map to media.
+        for (path, file_type) in [("a.thm", "THM"), ("a.bin", "TXT")] {
+            let r = raw(file_type);
+            assert_unsupported(
+                resolve_media_format(Path::new(path), &r, true),
+                &format!("reclassify {path}/{file_type}"),
+            );
+        }
+        // Unmapped detection on a supported extension stays an error; missing
+        // FileType stays malformed.
+        assert!(matches!(
+            resolve_media_format(Path::new("a.jpg"), &raw("TXT"), true),
+            Err(MetadataError::InvalidMedia { .. })
+        ));
+        for reclassify in [false, true] {
+            assert!(matches!(
+                resolve_media_format(Path::new("a.jpg"), &RawMetadata::default(), reclassify),
+                Err(MetadataError::MalformedOutput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ignored_sidecar_names() {
+        for name in [
+            ".DS_Store",
+            "sub/.DS_Store",
+            "._photo.jpg",
+            "Thumbs.db",
+            "desktop.ini",
+            ".localized",
+        ] {
+            assert!(is_ignored_sidecar_name(Path::new(name)), "{name}");
+        }
+        for name in ["photo.jpg", "notes.txt", "photo.thm", "a.bin"] {
+            assert!(!is_ignored_sidecar_name(Path::new(name)), "{name}");
+        }
     }
 }

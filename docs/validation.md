@@ -28,7 +28,9 @@ The coverage gate requires `cargo-llvm-cov` and matching LLVM tools
   mode handling.
 - Integration tests under `crates/pixmov-cli/tests/` invoke the compiled binary
   and require ExifTool plus the checked-in fixtures under `fixtures/formats/`,
-  `fixtures/bursts/`, and `fixtures/worked_import/`.
+  `fixtures/bursts/`, and `fixtures/worked_import/`. `reclassify.rs` covers
+  mislabeled/unknown extensions, cross-kind formats, AppleDouble sidecars, and
+  `--no-reclassify` strict behavior.
 
 ## Regenerating fixtures
 

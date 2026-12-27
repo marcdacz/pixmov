@@ -56,6 +56,10 @@ CONFIGURATION
     clean_source_duplicates  Remove source files whose content matches an
                             existing destination file (boolean, default
                             false); see CLEAN SOURCE DUPLICATES.
+    reclassify     Detect the actual media format and use its canonical
+                   destination extension/metadata kind (boolean, default
+                   true). Set false or pass --no-reclassify to require the
+                   source extension to match ExifTool's FileType.
     burst_window_seconds  Burst candidate capture-time window in seconds
                           (number, default 2).
     burst_threshold       Maximum perceptual-hash Hamming distance for burst
@@ -81,6 +85,8 @@ CONFIGURATION
     # Default is false; true removes sources verified as duplicates of
     # destination files (see CLEAN SOURCE DUPLICATES).
     clean_source_duplicates = false
+    # Default is true; false requires extensions to match detected formats.
+    reclassify = true
     burst_window_seconds = 2
     burst_threshold = 12
     # Default is \"basic\"; \"smart\" uses the bundled local face model.
@@ -114,12 +120,20 @@ NAMING
 
 MEDIA FORMATS
 
-  Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng .gif
+  Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng .gif .bmp
   Videos: .mov .mp4 .m4v .avi .3gp .3g2 .mpg .mpeg .wmv .flv .mkv
   Capture dates come from EXIF/XMP (photos; GIF when present) or QuickTime
   keys (videos; AVI falls back to RIFF DateCreated, WMV to ASF CreationDate,
   and MKV to Matroska Info DateTimeOriginal). MPEG/FLV carry no embedded
   date and use the missing_date fallback; other files are unsupported.
+
+  By default, --reclassify detects the actual media format from file content
+  and corrects the destination extension while capturing metadata (for
+  example TIFF data named .jpg is copied as .tif, 3GP data named .mov as
+  .3gp, and a JPEG named .bin as .jpg). AppleDouble/MACOS sidecars and files
+  whose actual format is not supported remain unsupported. Use
+  --no-reclassify (or reclassify = false) to require the source extension to
+  match the detected format.
 
 DUPLICATE DETECTION
 
@@ -300,6 +314,18 @@ struct Cli {
         help = "Delete duplicate source files after verifying they match an existing destination file (default: keep skipped duplicates in source)"
     )]
     clean_source_duplicates: bool,
+    #[arg(
+        long = "reclassify",
+        help = "Detect actual media format and correct destination extension/metadata kind (default; overrides reclassify = false)",
+        conflicts_with = "no_reclassify"
+    )]
+    reclassify: bool,
+    #[arg(
+        long = "no-reclassify",
+        help = "Require source extensions to match the detected media format (disable format reclassification)",
+        conflicts_with = "reclassify"
+    )]
+    no_reclassify: bool,
     #[arg(
         long = "rebuild-index",
         help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)"
@@ -517,6 +543,13 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         } else {
             None
         },
+        reclassify: if cli.reclassify {
+            Some(true)
+        } else if cli.no_reclassify {
+            Some(false)
+        } else {
+            None
+        },
         burst_window_seconds: burst_window,
         burst_threshold,
         best_shot,
@@ -533,6 +566,7 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         verify_duplicates: cli.verify_duplicates,
         skip_bursts: settings.skip_bursts,
         clean_source_duplicates: settings.clean_source_duplicates,
+        reclassify: settings.reclassify,
         rebuild_index: cli.rebuild_index,
         log_file: cli.log_file.clone(),
         log_level: settings.log_level,
@@ -894,6 +928,8 @@ mod tests_help_options {
             "--log-level",
             "--verify-duplicates",
             "--clean-source-duplicates",
+            "--reclassify",
+            "--no-reclassify",
             "--rebuild-index",
             "--config",
             "--template",
@@ -915,6 +951,7 @@ mod tests_help_options {
             "mode",
             "skip_bursts",
             "clean_source_duplicates",
+            "reclassify",
             "CLEAN SOURCE DUPLICATES",
             "burst_window_seconds",
             "burst_threshold",
@@ -932,6 +969,7 @@ mod tests_help_options {
             "EXIT STATUS",
             "MEDIA FORMATS",
             ".gif",
+            ".bmp",
             ".3gp",
             ".mkv",
             "ASF CreationDate",
@@ -972,6 +1010,7 @@ mod tests_help_options {
         assert_eq!(options.log_level, LogLevel::Info);
         assert_eq!(options.mode, OperationMode::Copy);
         assert!(options.skip_bursts);
+        assert!(options.reclassify);
         assert_eq!(options.burst_window_seconds, 2.0);
         assert_eq!(options.burst_threshold, 12);
         assert_eq!(options.best_shot_mode, BestShotMode::Basic);
@@ -1505,6 +1544,50 @@ mod tests_help_options {
         // No summary or other output is produced for an invalid mode.
         assert!(out.is_empty());
     }
+
+    #[test]
+    fn resolve_options_reclassify_config_and_cli() {
+        let default = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        assert!(default.reclassify);
+        let disabled = resolve_options(&cli(&["pixmov", "src", "dst", "--no-reclassify"]))
+            .expect("no-reclassify");
+        assert!(!disabled.reclassify);
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("reclassify.conf");
+        std::fs::write(&conf, "reclassify = false\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let from_conf =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg])).expect("config");
+        assert!(!from_conf.reclassify);
+        let override_on = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_arg,
+            "--reclassify",
+        ]))
+        .expect("override");
+        assert!(override_on.reclassify);
+        let bad = dir.path().join("bad-reclassify.conf");
+        std::fs::write(&bad, "reclassify = \"yes\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("non-boolean reclassify");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+        let conflict = Cli::try_parse_from(
+            ["pixmov", "src", "dst", "--reclassify", "--no-reclassify"]
+                .iter()
+                .map(OsString::from),
+        );
+        assert!(conflict.is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1532,6 +1615,7 @@ mod tests_flow {
             "png" => "PNG",
             "mp4" => "MP4",
             "mov" => "MOV",
+            "txt" => "TXT",
             _ => "JPEG",
         };
         let mut raw = RawMetadata {

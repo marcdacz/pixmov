@@ -1,9 +1,9 @@
 //! Integration test for the legacy containers without embedded capture dates
-//! (MPEG program streams, FLV and GIF) through the compiled `pixmov` binary:
-//! with `--missing-date mtime-utc`, pinned modification times are interpreted
-//! as UTC, so the dateless fixtures import under their 2012-09-09 07:36:11
-//! UTC targets with `mtime-utc` provenance, the copies are byte-exact, and
-//! copy mode leaves every source untouched.
+//! (MPEG program streams, FLV, GIF and BMP) through the compiled `pixmov`
+//! binary: with `--missing-date mtime-utc`, pinned modification times are
+//! interpreted as UTC, so the dateless fixtures import under their
+//! 2012-09-09 07:36:11 UTC targets with `mtime-utc` provenance, the copies
+//! are byte-exact, and copy mode leaves every source untouched.
 //!
 //! Note: `video_mpeg.mpg` and `video_mpeg.mpeg` are byte-identical fixtures,
 //! so within one run the destination-local content index copies the first one
@@ -31,21 +31,26 @@ fn run(args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// The four legacy dateless fixtures copied onto the simulated camera card.
-const LEGACY_FIXTURES: [&str; 4] = [
+/// The five legacy dateless fixtures copied onto the simulated camera card.
+const LEGACY_FIXTURES: [&str; 5] = [
     "video_mpeg.mpg",
     "video_mpeg.mpeg",
     "video_flv.flv",
     "photo_gif.gif",
+    "photo_bmp.bmp",
 ];
 
 /// The distinct-content fixtures of the combined run and their mtime-utc
 /// targets. The byte-identical `video_mpeg.mpg` twin is verified separately
 /// on its own card (see the test body).
-const UNIQUE_TARGETS: [(&str, &str); 3] = [
+const UNIQUE_TARGETS: [(&str, &str); 4] = [
     (
         "photo_gif.gif",
         "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.gif",
+    ),
+    (
+        "photo_bmp.bmp",
+        "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.bmp",
     ),
     (
         "video_flv.flv",
@@ -133,7 +138,7 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
     );
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
 
-    // One item event per fixture. The three distinct contents are copies with
+    // One item event per fixture. The four distinct contents are copies with
     // mtime-utc provenance; the byte-identical .mpg fixture is flagged as a
     // duplicate of the .mpeg copy scanned earlier in the same run.
     let items = events_of(&events, "item");
@@ -162,8 +167,8 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
     let summary = event(&events, "summary");
     assert_eq!(summary["status"], serde_json::json!("completed"));
     assert_eq!(summary["exit_code"], serde_json::json!(0));
-    assert_eq!(summary["counters"]["scanned"], serde_json::json!(4));
-    assert_eq!(summary["counters"]["transferred"], serde_json::json!(3));
+    assert_eq!(summary["counters"]["scanned"], serde_json::json!(5));
+    assert_eq!(summary["counters"]["transferred"], serde_json::json!(4));
     assert_eq!(summary["counters"]["duplicates"], serde_json::json!(1));
     assert_eq!(summary["counters"]["missing_date"], serde_json::json!(0));
     assert_eq!(summary["counters"]["failed"], serde_json::json!(0));

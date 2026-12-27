@@ -2,9 +2,9 @@
 //!
 //! Configuration files are TOML with a small, fixed set of keys:
 //! `template`, `missing_date`, `log_level`, `mode`, `best_shot`, and
-//! `best_shot_profile` (strings), `skip_bursts` and
-//! `clean_source_duplicates` (booleans), and
-//! `burst_window_seconds` / `burst_threshold` (numbers).
+//! `best_shot_profile` (strings), `skip_bursts`, `clean_source_duplicates`,
+//! and `reclassify` (booleans), and `burst_window_seconds` /
+//! `burst_threshold` (numbers).
 //! Comment lines starting with `#` are ignored by the TOML parser. CLI-style
 //! overrides are merged on top of the file configuration by
 //! [`resolve_settings`], where CLI values win over file values, and file
@@ -171,6 +171,10 @@ pub struct ConfigFile {
     /// verified to match an existing destination file. Opt-in; the default
     /// `false` keeps skipped duplicates in the source.
     pub clean_source_duplicates: bool,
+    /// Whether destination extensions and metadata kinds should be resolved
+    /// from the detected media format (default `true`); `false` requires the
+    /// source extension to agree with ExifTool's `FileType`.
+    pub reclassify: bool,
     /// Time window (seconds) within which frames may form a burst; see
     /// [`crate::burst::DEFAULT_BURST_WINDOW_SECONDS`].
     pub burst_window_seconds: f64,
@@ -194,6 +198,7 @@ impl Default for ConfigFile {
             mode: OperationMode::Copy,
             skip_bursts: true,
             clean_source_duplicates: false,
+            reclassify: true,
             burst_window_seconds: DEFAULT_BURST_WINDOW_SECONDS,
             burst_threshold: DEFAULT_BURST_THRESHOLD,
             best_shot: BestShotMode::Basic,
@@ -221,6 +226,8 @@ pub struct ConfigOverrides {
     pub skip_bursts: Option<bool>,
     /// Clean-source-duplicates override.
     pub clean_source_duplicates: Option<bool>,
+    /// Format-reclassification override (`Some(false)` for `--no-reclassify`).
+    pub reclassify: Option<bool>,
     /// Burst window (seconds) override.
     pub burst_window_seconds: Option<f64>,
     /// Burst threshold override.
@@ -250,6 +257,9 @@ pub struct EffectiveSettings {
     /// Whether duplicate source files are removed after their content is
     /// verified to match an existing destination file.
     pub clean_source_duplicates: bool,
+    /// Whether destination extensions and metadata kinds are resolved from
+    /// the detected media format.
+    pub reclassify: bool,
     /// Time window (seconds) within which frames may form a burst.
     pub burst_window_seconds: f64,
     /// Minimum Hamming-distance threshold for near-duplicate frames.
@@ -310,13 +320,13 @@ pub enum ConfigError {
 /// Parse configuration from a TOML string.
 ///
 /// Only the keys `template`, `missing_date`, `log_level`, `mode`, `best_shot`,
-/// `best_shot_profile`, `skip_bursts`, `clean_source_duplicates`,
+/// `best_shot_profile`, `skip_bursts`, `clean_source_duplicates`, `reclassify`,
 /// `burst_window_seconds`, and `burst_threshold` are allowed. `template`,
 /// `missing_date`, `log_level`, `mode`, `best_shot`, and `best_shot_profile`
-/// must be strings; `skip_bursts` and `clean_source_duplicates` must be
-/// booleans; `burst_window_seconds` must be a finite non-negative number and
-/// `burst_threshold` an integer in `[0, 64]`. An empty (or comment-only)
-/// document yields the default configuration.
+/// must be strings; `skip_bursts`, `clean_source_duplicates`, and `reclassify`
+/// must be booleans; `burst_window_seconds` must be a finite non-negative
+/// number and `burst_threshold` an integer in `[0, 64]`. An empty (or
+/// comment-only) document yields the default configuration.
 pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     let table = match text.parse::<toml::Table>() {
         Ok(table) => table,
@@ -336,6 +346,7 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
                 | "best_shot_profile"
                 | "skip_bursts"
                 | "clean_source_duplicates"
+                | "reclassify"
                 | "burst_window_seconds"
                 | "burst_threshold"
         ) {
@@ -353,6 +364,11 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
             }
             "clean_source_duplicates" => {
                 config.clean_source_duplicates = value
+                    .as_bool()
+                    .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
+            }
+            "reclassify" => {
+                config.reclassify = value
                     .as_bool()
                     .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
             }
@@ -457,6 +473,7 @@ pub fn resolve_settings(
         clean_source_duplicates: overrides
             .clean_source_duplicates
             .unwrap_or(config.clean_source_duplicates),
+        reclassify: overrides.reclassify.unwrap_or(config.reclassify),
         burst_window_seconds: overrides
             .burst_window_seconds
             .unwrap_or(config.burst_window_seconds),
@@ -501,6 +518,8 @@ mod tests {
         assert!(config.skip_bursts);
         // Duplicate-source cleanup is opt-in: the default keeps sources.
         assert!(!config.clean_source_duplicates);
+        // Reclassification is on by default.
+        assert!(config.reclassify);
         // Burst defaults come from the burst module.
         assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
         assert_eq!(config.burst_window_seconds, 2.0);
@@ -566,6 +585,7 @@ mod tests {
         assert_eq!(overrides.mode, None);
         assert_eq!(overrides.skip_bursts, None);
         assert_eq!(overrides.clean_source_duplicates, None);
+        assert_eq!(overrides.reclassify, None);
         assert_eq!(overrides.burst_window_seconds, None);
         assert_eq!(overrides.burst_threshold, None);
         assert_eq!(overrides.best_shot, None);
@@ -1664,5 +1684,37 @@ template = \"x.ext\" # trailing comment
         assert_eq!(split_template("a//b"), ("a/".to_string(), "b".to_string()));
         assert_eq!(split_template("/x"), (String::new(), "x".to_string()));
         assert_eq!(split_template("//"), ("/".to_string(), String::new()));
+    }
+
+    #[test]
+    fn parse_config_reclassify() {
+        assert!(parse_config_str("").unwrap().reclassify);
+        assert!(!parse_config_str("reclassify = false").unwrap().reclassify);
+        assert!(parse_config_str("reclassify = true").unwrap().reclassify);
+        let config = parse_config_str("reclassify = false").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(!settings.reclassify);
+        let overrides = ConfigOverrides {
+            reclassify: Some(true),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(settings.reclassify);
+    }
+
+    #[test]
+    fn parse_config_reclassify_non_boolean() {
+        for text in [
+            "reclassify = \"true\"",
+            "reclassify = \"false\"",
+            "reclassify = 1",
+            "reclassify = [true]",
+        ] {
+            let err = parse_config_str(text).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::NonBooleanValue { ref key } if key == "reclassify"),
+                "{text}: {err:?}"
+            );
+        }
     }
 }

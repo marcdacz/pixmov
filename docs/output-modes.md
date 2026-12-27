@@ -43,7 +43,9 @@ controls only that report. See [Reporting and log levels](reporting.md).
 
 - Activity title shows `Filter: <filter>` and `Follow: ON` or
   `Follow: PAUSED (Space to resume)`. Pausing freezes auto-scroll only;
-  processing continues.
+  processing continues. While paused, the visible rows stay anchored as new
+  events append below; resuming follow trims retained history back to the
+  configured capacity and snaps to the newest rows.
 - `Skipped` is an umbrella filter for duplicates, bursts, similars, unsupported,
   missing date and special entries; it matches the `Skipped` statistics.
 - Each filter keeps its own most recent 2,000 matching entries, independent of

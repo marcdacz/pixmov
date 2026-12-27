@@ -21,7 +21,8 @@ use crate::index::{
 };
 use crate::metadata::CaptureDate;
 use crate::metadata::{
-    lowercase_extension, select_capture_date, validate_media_format, MediaKind, MetadataProvider,
+    select_capture_date, validate_media_format, FormatResolution, MediaKind, MetadataError,
+    MetadataProvider, RawMetadata,
 };
 use crate::report::{
     BestShotFrameRecord, BestShotRecord, IndexDiagnostics, ItemRecord, ItemStatus, RunCounters,
@@ -47,6 +48,7 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub verify_duplicates: bool,
     pub clean_source_duplicates: bool,
+    pub reclassify: bool,
     pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
@@ -92,6 +94,7 @@ pub struct PreparedRun {
     pub dry_run: bool,
     pub verify_duplicates: bool,
     pub clean_source_duplicates: bool,
+    pub reclassify: bool,
     pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
@@ -451,6 +454,7 @@ pub fn validate_setup(
         dry_run: options.dry_run,
         verify_duplicates: options.verify_duplicates,
         clean_source_duplicates: options.clean_source_duplicates,
+        reclassify: options.reclassify,
         skip_bursts: options.skip_bursts,
         rebuild_index: options.rebuild_index,
         log_file,
@@ -585,12 +589,35 @@ struct EngineState<'a> {
     sink: &'a mut dyn EventSink,
     cancel: &'a AtomicBool,
     report_write_error: Option<String>,
+    /// ExifTool probes already performed while classifying unsupported
+    /// extensions, keyed by source-relative path with the signature they
+    /// were probed against.
+    sniffed_raw: HashMap<PathBuf, (FileSignature, RawMetadata)>,
 }
 
 impl EngineState<'_> {
     /// Whether a cancellation has been requested.
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Read raw metadata, reusing a probe cached during unknown-extension
+    /// format detection when the source signature still matches.
+    fn read_raw_cached(
+        &mut self,
+        provider: &dyn MetadataProvider,
+        source_relative: &Path,
+        source_abs: &Path,
+        source_sig: &FileSignature,
+    ) -> Result<RawMetadata, MetadataError> {
+        if let Some((cached_sig, raw)) = self.sniffed_raw.get(source_relative) {
+            if cached_sig == source_sig {
+                let raw = raw.clone();
+                self.sniffed_raw.remove(source_relative);
+                return Ok(raw);
+            }
+        }
+        provider.read_raw(source_abs)
     }
 
     /// Record a report-write failure: store the error and count one run
@@ -741,6 +768,9 @@ enum PhotoPlan {
         photo: PlannedPhoto,
         role: PhotoRole,
     },
+    /// A resolved non-photo item (for example a video detected in a
+    /// photo-extension file) that bypasses burst grouping.
+    Direct(PlannedPhoto),
 }
 
 /// Normalize an identity field: trim surrounding whitespace and treat empty
@@ -1564,7 +1594,7 @@ fn process_media(
     state: &mut EngineState<'_>,
     provider: &dyn MetadataProvider,
     source_relative: &Path,
-    kind: MediaKind,
+    _kind: MediaKind,
 ) -> bool {
     // Resolve the source path and capture its initial signature.
     let source_abs = state.prepared.source_root.join(source_relative);
@@ -1621,10 +1651,10 @@ fn process_media(
         }
     };
 
-    // Extract raw metadata, validate it against the file extension, and
+    // Extract raw metadata, resolve the actual media format/extension, and
     // select the capture date under the configured missing-date policy.
     let meta_start = Instant::now();
-    let raw = match provider.read_raw(&source_abs) {
+    let raw = match state.read_raw_cached(provider, source_relative, &source_abs, &source_sig) {
         Ok(r) => r,
         Err(e) => {
             state.timings.metadata_extraction += meta_start.elapsed();
@@ -1637,25 +1667,24 @@ fn process_media(
             );
         }
     };
-    if let Err(e) = validate_media_format(&source_abs, &raw) {
-        state.timings.metadata_extraction += meta_start.elapsed();
-        return emit_failed(state, source_relative, "INVALID_MEDIA", e.to_string(), size);
-    }
-    let ext = match lowercase_extension(&source_abs) {
-        Some(e) => e,
-        None => {
-            state.timings.metadata_extraction += meta_start.elapsed();
-            return emit_failed(
-                state,
-                source_relative,
-                "INVALID_MEDIA",
-                "missing or non-UTF-8 file extension".to_string(),
-                size,
-            );
-        }
-    };
+    let (resolved_kind, ext) =
+        match crate::metadata::resolve_media_format(&source_abs, &raw, state.prepared.reclassify) {
+            Ok(FormatResolution::Media { kind, extension }) => (kind, extension),
+            Ok(FormatResolution::Unsupported) => {
+                state.timings.metadata_extraction += meta_start.elapsed();
+                return state.emit_item(&ItemRecord {
+                    source: source_relative.to_path_buf(),
+                    status: ItemStatus::Unsupported,
+                    size_bytes: 0,
+                });
+            }
+            Err(e) => {
+                state.timings.metadata_extraction += meta_start.elapsed();
+                return emit_failed(state, source_relative, "INVALID_MEDIA", e.to_string(), size);
+            }
+        };
     let date = select_capture_date(
-        kind,
+        resolved_kind,
         &raw,
         state.prepared.missing_date,
         source_sig.modified_system_time(),
@@ -1839,10 +1868,10 @@ fn plan_photo_entries(
             }
         };
 
-        // Extract raw metadata, validate it against the file extension, and
-        // select the capture date under the configured missing-date policy.
+        // Extract raw metadata, resolve the actual media format/extension,
+        // and select the capture date under the configured missing-date policy.
         let meta_start = Instant::now();
-        let raw = match provider.read_raw(&source_abs) {
+        let raw = match state.read_raw_cached(provider, relative_path, &source_abs, &source_sig) {
             Ok(r) => r,
             Err(e) => {
                 state.timings.metadata_extraction += meta_start.elapsed();
@@ -1858,29 +1887,32 @@ fn plan_photo_entries(
                 continue;
             }
         };
-        if let Err(e) = validate_media_format(&source_abs, &raw) {
-            state.timings.metadata_extraction += meta_start.elapsed();
-            plans.push((
-                relative_path.clone(),
-                PhotoPlan::Item(failed_record(
-                    relative_path,
-                    "INVALID_MEDIA",
-                    e.to_string(),
-                    size,
-                )),
-            ));
-            continue;
-        }
-        let ext = match lowercase_extension(&source_abs) {
-            Some(e) => e,
-            None => {
+        let (resolved_kind, ext) = match crate::metadata::resolve_media_format(
+            &source_abs,
+            &raw,
+            state.prepared.reclassify,
+        ) {
+            Ok(FormatResolution::Media { kind, extension }) => (kind, extension),
+            Ok(FormatResolution::Unsupported) => {
+                state.timings.metadata_extraction += meta_start.elapsed();
+                plans.push((
+                    relative_path.clone(),
+                    PhotoPlan::Item(ItemRecord {
+                        source: relative_path.clone(),
+                        status: ItemStatus::Unsupported,
+                        size_bytes: 0,
+                    }),
+                ));
+                continue;
+            }
+            Err(e) => {
                 state.timings.metadata_extraction += meta_start.elapsed();
                 plans.push((
                     relative_path.clone(),
                     PhotoPlan::Item(failed_record(
                         relative_path,
                         "INVALID_MEDIA",
-                        "missing or non-UTF-8 file extension".to_string(),
+                        e.to_string(),
                         size,
                     )),
                 ));
@@ -1888,7 +1920,7 @@ fn plan_photo_entries(
             }
         };
         let date = select_capture_date(
-            MediaKind::Photo,
+            resolved_kind,
             &raw,
             state.prepared.missing_date,
             source_sig.modified_system_time(),
@@ -1985,13 +2017,17 @@ fn plan_photo_entries(
             relation: None,
             anchor_hash: None,
         };
-        plans.push((
-            relative_path.clone(),
-            PhotoPlan::Pending {
-                photo,
-                role: PhotoRole::Keep,
-            },
-        ));
+        if resolved_kind == MediaKind::Photo {
+            plans.push((
+                relative_path.clone(),
+                PhotoPlan::Pending {
+                    photo,
+                    role: PhotoRole::Keep,
+                },
+            ));
+        } else {
+            plans.push((relative_path.clone(), PhotoPlan::Direct(photo)));
+        }
     }
     // Report the completed count, unless cancellation stopped planning early.
     if !state.is_cancelled() && !state.emit_planning_progress(total, total) {
@@ -2602,6 +2638,78 @@ fn execute_photo_plan(
                 state.emit_item(&record)
             }
         }
+        PhotoPlan::Direct(photo) => {
+            // Non-photo item planned during the photo pass (a video detected
+            // in a photo-extension file): recheck duplicates and copy/plan it
+            // without burst grouping or photo feature persistence.
+            let dup_start = Instant::now();
+            let dup = check_duplicate(
+                &state.prepared.destination_root,
+                &photo.source_abs,
+                &photo.source_sig,
+                &mut state.index,
+                state.prepared.verify_duplicates,
+                &mut state.diagnostics,
+            );
+            state.timings.duplicate_detection += dup_start.elapsed();
+            let preflight = match dup {
+                Ok(DuplicateOutcome::Duplicate { existing }) => {
+                    return emit_duplicate_outcome(
+                        state,
+                        &photo.source_relative,
+                        &photo.source_abs,
+                        &photo.source_sig,
+                        existing,
+                        photo.source_sig.size_bytes,
+                    );
+                }
+                Ok(DuplicateOutcome::Unique { preflight_digest }) => {
+                    preflight_digest.or(photo.preflight_digest)
+                }
+                Err(DuplicateError::Index(e)) => {
+                    let _ = state.emit_run_error(e.code(), e.to_string());
+                    return false;
+                }
+                Err(e) => {
+                    let code = match &e {
+                        DuplicateError::SourceChanged(_) => "SOURCE_CHANGED",
+                        DuplicateError::CandidateChanged(_) => "CANDIDATE_CHANGED",
+                        DuplicateError::Io(_) => "DUPLICATE_CHECK_FAILED",
+                        DuplicateError::Index(_) => "INDEX_ERROR",
+                    };
+                    return emit_failed(
+                        state,
+                        &photo.source_relative,
+                        code,
+                        e.to_string(),
+                        photo.source_sig.size_bytes,
+                    );
+                }
+            };
+            if state.prepared.dry_run {
+                plan_dry_run(
+                    state,
+                    &photo.source_relative,
+                    &photo.source_abs,
+                    &photo.source_sig,
+                    &photo.rendered,
+                    &photo.date,
+                    preflight,
+                    None,
+                )
+            } else {
+                copy_real(
+                    state,
+                    &photo.source_relative,
+                    &photo.source_abs,
+                    &photo.source_sig,
+                    &photo.rendered,
+                    &photo.date,
+                    preflight,
+                    None,
+                )
+            }
+        }
         PhotoPlan::Pending { photo, role } => {
             // Recheck the source against the destination index: files may
             // have changed between planning and execution. A duplicate
@@ -2829,16 +2937,53 @@ pub fn execute(
         sink,
         cancel,
         report_write_error: None,
+        sniffed_raw: HashMap::new(),
     };
 
     // Announce the source-scan phase; a failing notification skips the
     // remaining work and finalizes the run.
     if state.emit_phase(RunPhase::SourceScan) {
         // Inventory the source tree; traversal failures are run-level errors.
-        let source_inventory = scan_source(&prepared.source_root);
+        let mut source_inventory = scan_source(&prepared.source_root);
         for err in &source_inventory.traversal_errors {
             if !state.emit_run_error("SOURCE_TRAVERSAL_ERROR", err.clone()) {
                 break;
+            }
+        }
+
+        // With reclassification enabled, probe regular files whose extension
+        // is unsupported/missing. Files whose content is supported media are
+        // promoted to media entries and their raw metadata is cached for the
+        // later planning/processing step. Probe errors/unknown formats stay
+        // unsupported (never per-file errors).
+        if state.prepared.reclassify {
+            for entry in &mut source_inventory.entries {
+                if state.is_cancelled() {
+                    break;
+                }
+                if !matches!(entry.kind, SourceEntryKind::Unsupported) {
+                    continue;
+                }
+                let relative = entry.relative_path.clone();
+                if crate::metadata::is_ignored_sidecar_name(&relative) {
+                    continue;
+                }
+                let source_abs = state.prepared.source_root.join(&relative);
+                let source_sig = match signature_of_regular_file(&source_abs) {
+                    Ok(sig) => sig,
+                    Err(_) => continue,
+                };
+                let start = Instant::now();
+                let raw = provider.read_raw(&source_abs);
+                state.timings.metadata_extraction += start.elapsed();
+                if let Ok(raw) = raw {
+                    if let Ok(FormatResolution::Media { kind, .. }) =
+                        crate::metadata::resolve_media_format(&source_abs, &raw, true)
+                    {
+                        entry.kind = SourceEntryKind::Media(kind);
+                        state.sniffed_raw.insert(relative, (source_sig, raw));
+                    }
+                }
             }
         }
 
@@ -3011,6 +3156,7 @@ mod tests_support {
             dry_run,
             verify_duplicates: false,
             clean_source_duplicates: false,
+            reclassify: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,
@@ -3039,6 +3185,7 @@ mod tests_support {
             Some("tif") | Some("tiff") => "TIFF",
             Some("dng") => "DNG",
             Some("gif") => "GIF",
+            Some("bmp") => "BMP",
             Some("mov") => "MOV",
             Some("mp4") => "MP4",
             Some("m4v") => "M4V",
@@ -3127,6 +3274,26 @@ mod tests_support {
         assert_eq!(
             got.provenance,
             crate::metadata::DateProvenance::MatroskaDateTimeOriginal
+        );
+        assert_eq!(got.offset, None);
+    }
+
+    /// A BMP photo is classified as a photo: its fixture date reaches
+    /// `select_capture_date` as the EXIF candidate, not a video field.
+    #[test]
+    fn raw_for_bmp_photo_selects_exif_provenance() {
+        let raw = raw_for(Path::new("photo.bmp"), Some("2012:09:09 07:36:11"));
+        assert_eq!(raw.file_type.as_deref(), Some("BMP"));
+        let got = crate::metadata::select_capture_date(
+            crate::metadata::MediaKind::Photo,
+            &raw,
+            MissingDatePolicy::Skip,
+            None,
+        )
+        .expect("bmp exif date");
+        assert_eq!(
+            got.provenance,
+            crate::metadata::DateProvenance::ExifOriginal
         );
         assert_eq!(got.offset, None);
     }
@@ -3899,6 +4066,7 @@ mod tests_cancel_report {
             dry_run: false,
             verify_duplicates: false,
             clean_source_duplicates: false,
+            reclassify: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,

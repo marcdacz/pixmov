@@ -1,6 +1,6 @@
 # Pixmov
 
-Import photos and videos from your camera card into folders by capture date. Pixmov skips duplicates, picks the best shot from each burst and keeps your originals intact by default.
+Import photos and videos from any folder or drive (camera cards, existing libraries, or backups) into folders organized by capture date. Pixmov skips duplicates, picks the best shot from each burst and keeps your originals intact by default.
 
 ![Pixmov terminal dashboard showing import progress, statistics, throughput and live activity (sample dashboard)](docs/assets/pixmov-dashboard.png)
 
@@ -30,7 +30,7 @@ The Homebrew formula installs ExifTool automatically. To build from source:
 
 - macOS on Apple Silicon (validated on APFS, case-insensitive, macOS 27.3.1 arm64)
 - Rust 2021 toolchain (`rustc`/`cargo`; developed with Rust 1.100.1)
-- [ExifTool](https://exiftool.org/) on `PATH` (validated with 13.68) — needed for real imports and dry runs; `--help` and `--version` work without it
+- [ExifTool](https://exiftool.org/) on `PATH` (validated with 13.68; needed for real imports and dry runs; `--help` and `--version` work without it)
 - Build-time network access for the pinned ONNX Runtime static library downloaded by `ort-sys`; runtime analysis is offline
 - Optional, only for regenerating fixtures: `ffmpeg`/`ffprobe`, macOS `sips`, Python 3
 

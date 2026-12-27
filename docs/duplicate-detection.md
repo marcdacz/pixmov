@@ -12,13 +12,13 @@ filenames or source device paths.
 
 ## Matching process
 
-1. **Size probe** — if no destination file has the same size, the source is not
+1. **Size probe**: if no destination file has the same size, the source is not
    hashed until its copy streams to disk.
-2. **Hash candidates** — the source is hashed once with BLAKE3-256. Cached
+2. **Hash candidates**: the source is hashed once with BLAKE3-256. Cached
    matching digests are checked first; on a miss, only uncached (`NULL`)
    destination candidates of that size are hashed and cached. Hashes stop at the
    first valid match.
-3. **New copies** — hashed while streaming, then verified again from the staged
+3. **New copies**: hashed while streaming, then verified again from the staged
    file.
 
 | Mode | Check |

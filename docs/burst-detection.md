@@ -12,11 +12,11 @@ one frame from each group.
 
 ## How groups are found
 
-1. **Explicit burst identifiers** — Apple `BurstUUID`
+1. **Explicit burst identifiers**: Apple `BurstUUID`
    (`Apple:BurstUUID`), Google Camera `XMP-GCamera:BurstID`, and
    `XMP-GCreations:CameraBurstID`. Photos sharing a non-empty identifier and
    camera identity are grouped regardless of time or visual difference.
-2. **Inferred bursts** — photos without an explicit identifier are grouped when
+2. **Inferred bursts**: photos without an explicit identifier are grouped when
    they share camera identity (trimmed Make, Model and Serial), their capture
    timestamps (including `SubSecTimeOriginal`) fall within
    `burst_window_seconds`, and their 64-bit perceptual dHash values differ by at
@@ -31,7 +31,7 @@ others are skipped as `SKIP <source> [burst] -> <kept target>` and counted under
 `Bursts`. See [Best-shot selection](best-shot.md) for how the kept frame is chosen.
 
 - Visual features come from ExifTool previews/thumbnails when present, falling
-  back to the Rust `image` decoder for JPEG/PNG/TIFF/GIF. Photos without
+  back to the Rust `image` decoder for JPEG/PNG/TIFF/GIF/BMP. Photos without
   decodeable pixels cannot participate in inferred grouping (explicit IDs still
   work).
 - If a photo has no reliable capture timestamp (`mtime` fallback), visually
