@@ -146,8 +146,9 @@ pub struct ActivityEntry {
     pub path: String,
     /// Escaped detail text (target, kept file, or message).
     pub info: String,
-    /// Size of the source file in bytes (0 for run errors).
-    pub size_bytes: u64,
+    /// Size of the source file in bytes (None for BEST-SHOT/RUN ERROR
+    /// entries that have no single item size).
+    pub size_bytes: Option<u64>,
 }
 
 /// The high-level status of a TUI-observed run.
@@ -230,8 +231,6 @@ pub enum TuiKey {
     ToggleErrors,
     /// Toggle follow (freeze) mode.
     ToggleFreeze,
-    /// Toggle the details pane.
-    ToggleDetail,
     /// Toggle the help overlay.
     Help,
     /// Quit the TUI, or cancel a running run.
@@ -285,8 +284,6 @@ pub struct TuiApp {
     pub filter: ActivityFilter,
     /// Errors-only override (ignores `filter` while set).
     pub errors_only: bool,
-    /// Whether the details pane is expanded.
-    pub show_details: bool,
     /// Whether the help overlay is shown.
     pub show_help: bool,
     /// Whether the viewport follows the log tail.
@@ -335,7 +332,6 @@ impl TuiApp {
             dropped_events: 0,
             filter: ActivityFilter::All,
             errors_only: false,
-            show_details: false,
             show_help: false,
             follow: true,
             scroll_top: 0,
@@ -494,7 +490,7 @@ impl TuiApp {
                     category,
                     path: escape_path(&record.source),
                     info,
-                    size_bytes: record.size_bytes,
+                    size_bytes: Some(record.size_bytes),
                 });
                 self.current_files += 1;
                 if matches!(
@@ -532,7 +528,7 @@ impl TuiApp {
                         score,
                         confidence
                     ),
-                    size_bytes: 0,
+                    size_bytes: None,
                 });
             }
             TuiEvent::RunError(record) => {
@@ -543,7 +539,7 @@ impl TuiApp {
                     category: ActivityCategory::Error,
                     path: escape_text(&record.code),
                     info: escape_text(&record.message),
-                    size_bytes: 0,
+                    size_bytes: None,
                 });
             }
             TuiEvent::Dropped(count) => {
@@ -866,11 +862,6 @@ impl TuiApp {
         self.scroll_top = self.max_scroll_top();
     }
 
-    /// Toggle the details pane.
-    pub fn toggle_details(&mut self) {
-        self.show_details = !self.show_details;
-    }
-
     /// Toggle the help overlay.
     pub fn toggle_help(&mut self) {
         self.show_help = !self.show_help;
@@ -895,7 +886,6 @@ impl TuiApp {
             TuiKey::Filter => self.toggle_filter(),
             TuiKey::ToggleErrors => self.toggle_errors_only(),
             TuiKey::ToggleFreeze => self.toggle_freeze(),
-            TuiKey::ToggleDetail => self.toggle_details(),
             TuiKey::Help => self.toggle_help(),
             TuiKey::Escape => {}
             TuiKey::Quit | TuiKey::Cancel => {
@@ -1095,9 +1085,8 @@ mod tests {
         );
         app.toggle_errors_only();
         assert!(app.errors_only && app.visible_activity().len() == 2);
-        app.toggle_details();
         app.toggle_help();
-        assert!(app.show_details && app.show_help);
+        assert!(app.show_help);
         let mut partial = summary(RunStatus::PartialError);
         partial.counters = RunCounters {
             scanned: 1,
@@ -1295,8 +1284,6 @@ mod tests {
         assert!(app2.show_help);
         app2.handle_key(TuiKey::Escape);
         assert!(!app2.show_help);
-        app2.handle_key(TuiKey::ToggleDetail);
-        assert!(app2.show_details);
         for (key, top, follow) in [
             (TuiKey::Home, 0, false),
             (TuiKey::Down, 1, false),
@@ -1375,7 +1362,7 @@ mod tests {
             entry.info,
             "-> 2012-09-09 07.36.11.jpg [basic auto score 92.3 confidence 0.95]"
         );
-        assert_eq!(entry.size_bytes, 0);
+        assert_eq!(entry.size_bytes, None);
         // Best shots are not item copies: counters and byte totals stay put.
         assert_eq!(app.counters, RunCounters::default());
         assert_eq!(

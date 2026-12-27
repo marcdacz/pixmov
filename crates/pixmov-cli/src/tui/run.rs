@@ -162,7 +162,6 @@ pub fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Option<TuiKey> {
         KeyCode::Char('f') | KeyCode::Char('F') => Some(TuiKey::Filter),
         KeyCode::Char('e') | KeyCode::Char('E') => Some(TuiKey::ToggleErrors),
         KeyCode::Char(' ') => Some(TuiKey::ToggleFreeze),
-        KeyCode::Char('d') | KeyCode::Char('D') => Some(TuiKey::ToggleDetail),
         KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::Char('H') => Some(TuiKey::Help),
         _ => None,
     }
@@ -458,7 +457,8 @@ mod tests {
             (KeyCode::Char('f'), none, Some(TuiKey::Filter)),
             (KeyCode::Char('e'), none, Some(TuiKey::ToggleErrors)),
             (KeyCode::Char(' '), none, Some(TuiKey::ToggleFreeze)),
-            (KeyCode::Char('d'), none, Some(TuiKey::ToggleDetail)),
+            (KeyCode::Char('d'), none, None),
+            (KeyCode::Char('D'), none, None),
             (KeyCode::Char('?'), none, Some(TuiKey::Help)),
             (KeyCode::Char('z'), none, None),
         ] {
