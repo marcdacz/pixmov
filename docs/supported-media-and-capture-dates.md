@@ -9,11 +9,20 @@ Extensions are matched case-insensitively on the final extension:
 | Type | Extensions |
 | --- | --- |
 | Photos | `jpg`, `jpeg`, `png`, `heic`, `heif`, `tif`, `tiff`, `dng`, `gif`, `bmp` |
+| Camera RAW | `nef`, `nrw`, `cr2`, `cr3`, `crw`, `arw`, `sr2`, `srf`, `raf`, `orf`, `rw2`, `rwl`, `pef`, `srw`, `x3f`, `3fr`, `iiq`, `mrw` |
 | Videos | `mov`, `mp4`, `m4v`, `avi`, `3gp`, `3g2`, `mpg`, `mpeg`, `wmv`, `flv`, `mkv` |
 
 Other files (including XMP sidecars) are reported as unsupported. Live Photo
 pairs are treated as independent files. A file whose extension is supported but
 whose ExifTool-detected type disagrees is a per-file error.
+
+Camera RAW support uses ExifTool for format validation, EXIF capture dates,
+camera identity and embedded JPEG previews (`JpgFromRaw`, `PreviewImage`,
+`JpgFromRaw2`, `ThumbnailImage`). Pixmov copies the original RAW bytes
+unchanged and does not perform full RAW sensor development; burst/best-shot
+analysis uses the embedded preview when available. RAW files without an
+embedded preview still copy with metadata/date capture but cannot participate
+in inferred burst grouping or best-shot scoring.
 
 ## Capture date lookup
 
@@ -57,7 +66,9 @@ By default, `reclassify = true` (CLI `--reclassify`) uses ExifTool's detected
 media `FileType` to correct the destination extension and metadata kind:
 
 - **Mismatched supported extensions**: TIFF data named `.jpg` is copied as
-  `.tif`; PNG data named `.jpg` as `.png`; 3GP data named `.mov` as `.3gp`.
+  `.tif`; PNG data named `.jpg` as `.png`; 3GP data named `.mov` as `.3gp`;
+  RAW containers are corrected to their canonical extension (for example
+  `NEF` → `.nef`).
 - **Unknown or missing extensions**: `.bin` containing JPEG becomes `.jpg`;
   `.dat` containing 3G2 becomes `.3g2`; extensionless PNG becomes `.png`.
 - **Matching aliases are preserved**: `.jpeg`, `.tiff`, and `.mpeg` keep their

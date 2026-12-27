@@ -121,11 +121,17 @@ NAMING
 MEDIA FORMATS
 
   Photos: .jpg .jpeg .png .heic .heif .tif .tiff .dng .gif .bmp
+  Camera RAW: .nef .nrw .cr2 .cr3 .crw .arw .sr2 .srf .raf .orf .rw2 .rwl
+              .pef .srw .x3f .3fr .iiq .mrw
   Videos: .mov .mp4 .m4v .avi .3gp .3g2 .mpg .mpeg .wmv .flv .mkv
-  Capture dates come from EXIF/XMP (photos; GIF when present) or QuickTime
-  keys (videos; AVI falls back to RIFF DateCreated, WMV to ASF CreationDate,
-  and MKV to Matroska Info DateTimeOriginal). MPEG/FLV carry no embedded
-  date and use the missing_date fallback; other files are unsupported.
+  Capture dates come from EXIF/XMP (photos and RAW; GIF when present) or
+  QuickTime keys (videos; AVI falls back to RIFF DateCreated,
+  WMV to ASF CreationDate, and MKV to Matroska Info DateTimeOriginal).
+  MPEG/FLV carry no embedded date and use the missing_date fallback; other
+  files are unsupported.
+  RAW files are copied unchanged; burst/best-shot analysis uses embedded
+  ExifTool previews (JpgFromRaw/PreviewImage/JpgFromRaw2/ThumbnailImage) and
+  does not perform full RAW sensor development.
 
   By default, --reclassify detects the actual media format from file content
   and corrects the destination extension while capturing metadata (for
@@ -972,6 +978,11 @@ mod tests_help_options {
             ".bmp",
             ".3gp",
             ".mkv",
+            "Camera RAW",
+            ".nef",
+            ".cr3",
+            ".arw",
+            "JpgFromRaw",
             "ASF CreationDate",
             "missing_date fallback",
         ] {

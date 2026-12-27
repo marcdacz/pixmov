@@ -223,6 +223,32 @@ pub fn analysis_image_from_path(path: &Path, orientation: Option<&str>) -> Optio
     open_image_by_content(path).map(|img| apply_orientation(img, orientation))
 }
 
+/// Preview tag candidates for an ordinary image file.
+const DEFAULT_PREVIEW_TAGS: &[&str] = &["-ThumbnailImage", "-PreviewImage"];
+/// Preview tag candidates for camera RAW files; prefer the largest embedded
+/// JPEG preview before falling back to thumbnails.
+const RAW_PREVIEW_TAGS: &[&str] = &[
+    "-JpgFromRaw",
+    "-PreviewImage",
+    "-JpgFromRaw2",
+    "-ThumbnailImage",
+];
+
+/// Choose preview extraction tags from the optional ExifTool file type or
+/// the path extension.
+fn preview_tags(path: &Path, file_type: Option<&str>) -> &'static [&'static str] {
+    let is_raw = file_type.is_some_and(crate::metadata::is_raw_file_type)
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(crate::metadata::is_raw_extension);
+    if is_raw {
+        RAW_PREVIEW_TAGS
+    } else {
+        DEFAULT_PREVIEW_TAGS
+    }
+}
+
 /// Load a decoded image for best-shot analysis, preferring direct decoding of
 /// `path` and falling back to exiftool preview/thumbnail extraction when the
 /// original cannot be decoded. Analysis images are optional: never panics,
@@ -232,10 +258,21 @@ pub fn extract_analysis_image(
     path: &Path,
     orientation: Option<&str>,
 ) -> Option<DynamicImage> {
+    extract_analysis_image_with_type(exiftool_bin, path, orientation, None)
+}
+
+/// Variant of [`extract_analysis_image`] with an ExifTool file-type hint,
+/// used to choose RAW preview tags even for mislabeled/unknown extensions.
+pub fn extract_analysis_image_with_type(
+    exiftool_bin: &Path,
+    path: &Path,
+    orientation: Option<&str>,
+    file_type: Option<&str>,
+) -> Option<DynamicImage> {
     if let Some(image) = analysis_image_from_path(path, orientation) {
         return Some(image);
     }
-    for tag in ["-PreviewImage", "-ThumbnailImage"] {
+    for tag in preview_tags(path, file_type) {
         if let Some(bytes) = exiftool_preview(exiftool_bin, tag, path) {
             if let Some(image) = analysis_image_from_bytes(&bytes, orientation) {
                 return Some(image);
@@ -266,7 +303,18 @@ pub fn extract_visual_features(
     path: &Path,
     orientation: Option<&str>,
 ) -> Result<Option<VisualFeatures>, String> {
-    for tag in ["-ThumbnailImage", "-PreviewImage"] {
+    extract_visual_features_with_type(exiftool_bin, path, orientation, None)
+}
+
+/// Variant of [`extract_visual_features`] with an ExifTool file-type hint,
+/// used to choose RAW preview tags even for mislabeled/unknown extensions.
+pub fn extract_visual_features_with_type(
+    exiftool_bin: &Path,
+    path: &Path,
+    orientation: Option<&str>,
+    file_type: Option<&str>,
+) -> Result<Option<VisualFeatures>, String> {
+    for tag in preview_tags(path, file_type) {
         if let Some(bytes) = exiftool_preview(exiftool_bin, tag, path) {
             if let Some(features) = features_from_bytes(&bytes, orientation) {
                 return Ok(Some(features));
@@ -543,5 +591,41 @@ mod tests {
             analysis_image_from_path(&bmp_path, None).map(|img| (img.width(), img.height())),
             Some((64, 48))
         );
+    }
+
+    #[test]
+    fn raw_preview_tags_prefer_jpg_from_raw() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("preview.png");
+        let img = image::RgbImage::from_fn(32, 16, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 15) as u8, 90])
+        });
+        DynamicImage::ImageRgb8(img).save(&png_path).unwrap();
+        // Script only serves a preview for -JpgFromRaw, recording the tag it
+        // was asked for. This proves RAW detection selects the RAW tag order.
+        let script = dir.path().join("fake-exiftool");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$2\" >> \"{}\"\nif [ \"$2\" = \"-JpgFromRaw\" ]; then cat \"{}\"; fi\n",
+                dir.path().join("tags.log").display(),
+                png_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let raw_path = dir.path().join("unknown.bin");
+        std::fs::write(&raw_path, b"raw bytes").unwrap();
+        let decoded = extract_analysis_image_with_type(&script, &raw_path, None, Some("NEF"))
+            .expect("RAW JpgFromRaw preview");
+        assert_eq!((decoded.width(), decoded.height()), (32, 16));
+        let tags = std::fs::read_to_string(dir.path().join("tags.log")).unwrap();
+        assert_eq!(tags.lines().next(), Some("-JpgFromRaw"));
+        // A normal JPEG/unknown type still uses the default tag order.
+        let default_tags = preview_tags(Path::new("photo.jpg"), Some("JPEG"));
+        assert_eq!(default_tags, DEFAULT_PREVIEW_TAGS);
+        let raw_ext_tags = preview_tags(Path::new("photo.nef"), None);
+        assert_eq!(raw_ext_tags, RAW_PREVIEW_TAGS);
     }
 }

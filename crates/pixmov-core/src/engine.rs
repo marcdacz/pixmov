@@ -3184,6 +3184,24 @@ mod tests_support {
             Some("heif") => "HEIF",
             Some("tif") | Some("tiff") => "TIFF",
             Some("dng") => "DNG",
+            Some("nef") => "NEF",
+            Some("nrw") => "NRW",
+            Some("cr2") => "CR2",
+            Some("cr3") => "CR3",
+            Some("crw") => "CRW",
+            Some("arw") => "ARW",
+            Some("sr2") => "SR2",
+            Some("srf") => "SRF",
+            Some("raf") => "RAF",
+            Some("orf") => "ORF",
+            Some("rw2") => "RW2",
+            Some("rwl") => "RWL",
+            Some("pef") => "PEF",
+            Some("srw") => "SRW",
+            Some("x3f") => "X3F",
+            Some("3fr") => "3FR",
+            Some("iiq") => "IIQ",
+            Some("mrw") => "MRW",
             Some("gif") => "GIF",
             Some("bmp") => "BMP",
             Some("mov") => "MOV",
@@ -3425,6 +3443,29 @@ mod tests_setup {
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use tempfile::tempdir;
+
+    #[test]
+    fn raw_formats_are_photos_with_exif_provenance() {
+        for ext in [
+            "nef", "nrw", "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl",
+            "pef", "srw", "x3f", "3fr", "iiq", "mrw",
+        ] {
+            let path = PathBuf::from(format!("photo.{ext}"));
+            let raw = raw_for(&path, Some("2012:09:09 07:36:11"));
+            assert_eq!(
+                raw.file_type.as_deref(),
+                Some(ext.to_ascii_uppercase().as_str()),
+                "{ext}"
+            );
+            let date = select_capture_date(MediaKind::Photo, &raw, MissingDatePolicy::Skip, None)
+                .unwrap_or_else(|| panic!("missing exif date for {ext}"));
+            assert_eq!(
+                date.provenance,
+                crate::metadata::DateProvenance::ExifOriginal,
+                "{ext}"
+            );
+        }
+    }
 
     #[test]
     fn resolve_actual_path_cases() {
