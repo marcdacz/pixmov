@@ -10,14 +10,43 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
+```
 
-# Unit-test-only coverage gate (production lines; excludes integration tests)
+## Coverage
+
+The raw LLVM summary below includes inline test code. It is useful for
+experimenting with the annotated HTML report but is not the production gate.
+
+```sh
 cargo llvm-cov clean --workspace
 cargo llvm-cov --workspace --lib --bins --fail-under-lines 90
 cargo llvm-cov report --html
 ```
 
-The coverage gate requires `cargo-llvm-cov` and matching LLVM tools
+Production line coverage excludes inline test items (`#[cfg(test)]` and
+`#[test]` items found from Rust source item boundaries) and reports per-file
+and overall counts, toolchain versions and branch instrumentation state. The
+script cross-checks every LCOV line against LLVM's annotated text report; it
+fails if profile data is missing, production counts are empty or the annotated
+lines disagree. Repeatable commands:
+
+```sh
+cargo llvm-cov clean --workspace
+python3 scripts/coverage_production.py --mode unit --fail-under-lines 90
+python3 scripts/coverage_production.py --mode workspace
+python3 -m unittest discover -s scripts/tests
+```
+
+At `main` revision `c65adb0`, unit production coverage is 6,443 / 7,640 lines
+(84.33%), 433 covered production lines short of the 90% gate. Full workspace
+coverage is 6,540 / 7,640 (85.60%), 336 lines short. The largest unit gaps are
+`engine.rs` (664 uncovered), `tui/run.rs` (153), `smartshot.rs` (74),
+`main.rs` (49) and `duplicate.rs` (41). COV-02 through COV-09 and focused
+engine/TUI cases are planned before the 90% gate can pass; until then the
+unit gate command exits 1 and reports the exact deficit. Pass `--branch` on a
+nightly toolchain to print experimental branch outcomes (informational only,
+not gated); the bundled `cargo-llvm-cov` rejects `--branch` on stable. The
+coverage commands require `cargo-llvm-cov` and matching LLVM tools
 (`rustup component add llvm-tools-preview`).
 
 - Unit tests live inside the core/CLI modules and run deterministically without

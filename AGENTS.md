@@ -105,13 +105,19 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
-Coverage gate (unit tests only, production lines, 90% minimum):
+Production coverage measurement and gate (unit tests, production lines, 90%
+minimum; excludes inline test items):
 
 ```sh
 cargo llvm-cov clean --workspace
-cargo llvm-cov --workspace --lib --bins --fail-under-lines 90
-cargo llvm-cov report --html
+python3 scripts/coverage_production.py --mode unit --fail-under-lines 90
+python3 scripts/coverage_production.py --mode workspace
+python3 -m unittest discover -s scripts/tests
 ```
+
+The raw `cargo llvm-cov --workspace --lib --bins --fail-under-lines 90`
+summary includes inline tests; use it only with the annotated HTML report for
+inspection (`cargo llvm-cov report --html`).
 
 Focused test commands while editing:
 
