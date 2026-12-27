@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the deterministic synthetic media fixture matrix for Pixmov.
 
-Every file is a real, verified container (ffmpeg, macOS sips, or ExifTool),
+Every file is a real, verified container (ffmpeg, sips, or ExifTool),
 never a renamed extension. Requires: ffmpeg, sips, exiftool, python3.
 """
 import os

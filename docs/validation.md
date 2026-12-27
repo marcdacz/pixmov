@@ -40,7 +40,7 @@ python3 fixtures/generate_bursts.py
 python3 fixtures/generate_worked_import.py
 ```
 
-Generation requires `ffmpeg`, macOS `sips` and `exiftool`. The smart best-shot
+Generation requires `ffmpeg`, `sips` and `exiftool`. The smart best-shot
 sample tests also read the public-domain/CC0 photographs under
 `fixtures/bestshot/` (`fixtures/bestshot/SOURCES.md`).
 

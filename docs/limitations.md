@@ -9,11 +9,10 @@
   verified sources after the safe copy pipeline.
 - There is no destination synchronization or general destination deletion.
 
-## Platform and performance
+## Performance
 
-- macOS on Apple Silicon / APFS is validated. Case-insensitive collision
-  behavior is detected from the destination filesystem; other filesystems and
-  cross-platform packaging are not part of this release.
+- Case-insensitive collision behavior is detected from the destination
+  filesystem; other filesystems and packaging are not validated yet.
 - Single sequential walker/transfer loop; no parallel hashing or copying.
 - One writer per destination (`DESTINATION/.pixmov/lock`). External changes
   between runs are reconciled; concurrent external changes during a run and
