@@ -34,8 +34,8 @@ controls only that report. See [Reporting and log levels](reporting.md).
   time and ETA.
 - Scrollable colour-coded activity log: `COPY`/`PLAN` green, `DUPLICATE`
   yellow, `BURST` magenta, `SIMILAR` cyan, `BEST-SHOT` green, skipped grey,
-  `ERROR`/`RUN ERROR` red. Each row shows source and destination (or skip
-  reason / kept path); `D` reveals entry sizes.
+  `ERROR`/`RUN ERROR` red. Each row shows the action, the file size, the
+  source and the destination (or skip reason / kept path).
 - Completion box in terminal scrollback with status headline, compact results
   grid, bytes, elapsed time, throughput and a pointer to index diagnostics.
 
@@ -65,7 +65,6 @@ controls only that report. See [Reporting and log levels](reporting.md).
 | F | Cycle activity filter (All, Copied, Duplicates, Bursts, Similars, Skipped, Errors) |
 | E | Toggle errors-only activity |
 | Space | Freeze/resume auto-follow scrolling (processing continues) |
-| D | Toggle detailed entry information (target/provenance/message and size) |
 | ? | Show/hide keyboard shortcut overlay |
 | Q | While running: request cancellation; when finished: exit |
 | Ctrl+C | Graceful cancellation (same safe path as Q) |

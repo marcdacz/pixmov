@@ -500,14 +500,15 @@ fn activity_lines(app: &TuiApp, rows: usize, start: usize) -> Vec<Line<'static>>
     let end = start.saturating_add(rows).min(visible.len());
     visible[start..end]
         .iter()
-        .map(|entry| activity_line(entry, app.show_details))
+        .map(|entry| activity_line(entry))
         .collect()
 }
 
-/// One activity line: timestamp, colored label, path, destination info, and
-/// the byte size when details are expanded.
-fn activity_line(entry: &ActivityEntry, show_details: bool) -> Line<'static> {
-    let mut spans = vec![
+/// One activity line: timestamp, action label, size column, source path,
+/// and destination info.
+fn activity_line(entry: &ActivityEntry) -> Line<'static> {
+    let size = entry.size_bytes.map(format_bytes).unwrap_or_default();
+    Line::from(vec![
         Span::styled(
             entry.at.format("%H:%M:%S").to_string(),
             Style::default().fg(Color::DarkGray),
@@ -519,19 +520,14 @@ fn activity_line(entry: &ActivityEntry, show_details: bool) -> Line<'static> {
                 .fg(category_color(entry.category))
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled(format!("{:>9}", size), Style::default().fg(Color::DarkGray)),
+        Span::raw("  "),
         Span::raw(entry.path.clone()),
         Span::styled(
             format!("  {}", entry.info),
             Style::default().fg(Color::DarkGray),
         ),
-    ];
-    if show_details {
-        spans.push(Span::styled(
-            format!("  [{}]", format_bytes(entry.size_bytes)),
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    Line::from(spans)
+    ])
 }
 
 /// Footer key hints, or nothing while the help overlay is open.
@@ -540,7 +536,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
         return;
     }
     let mut spans = vec![Span::styled(
-        "↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · D Details · ? Help · Q Cancel/Quit · Ctrl+C Cancel",
+        "↑↓/PgUp/PgDn/Home/End Scroll · F Filter · E Errors · Space Freeze · ? Help · Q Cancel/Quit · Ctrl+C Cancel",
         Style::default().fg(Color::DarkGray),
     )];
     if app.dropped_events > 0 {
@@ -743,7 +739,6 @@ fn draw_help_overlay(frame: &mut Frame) {
         key_line("F", "Filter the activity log"),
         key_line("E", "Toggle the errors-only view"),
         key_line("Space", "Freeze or resume following"),
-        key_line("D", "Show per-item details"),
         key_line("?", "Toggle this help"),
         key_line("Q", "Cancel the run, then quit"),
         key_line("Ctrl+C", "Cancel the run"),
@@ -1163,19 +1158,26 @@ mod tests {
                 "BURST",
                 "SIMILAR",
                 "ERROR",
-                // Destination info is always shown, even with details off.
+                // Destination info is always shown.
                 "-> kept.jpg",
             ],
         );
-        // The byte size only appears once details are expanded.
+        // The size column sits between the action label and the source path.
+        let row = text
+            .lines()
+            .find(|line| line.contains("COPY") && line.contains("a.jpg"))
+            .expect("activity row with COPY");
+        let copy_pos = row.find("COPY").unwrap();
+        let size_pos = row.find("1000 B").unwrap();
+        let src_pos = row.find("a.jpg").unwrap();
         assert!(
-            !text.contains("[1000 B]"),
-            "size should stay hidden with details off:\n{text}"
+            copy_pos < size_pos && size_pos < src_pos,
+            "size should follow the label and precede the path:\n{row}"
         );
     }
 
     #[test]
-    fn dry_run_details_help_frozen() {
+    fn dry_run_help_frozen() {
         let mut app = new_app(true);
         app.apply_event(item(
             "p.jpg",
@@ -1185,14 +1187,7 @@ mod tests {
             },
             42,
         ));
-        // With details off the destination still shows, but not the size.
-        let text = render_text(&mut app, 100, 35);
-        assert_contains(&text, &["DRY RUN", "planned.jpg", "-> planned.jpg"]);
-        assert!(
-            !text.contains("[42 B]"),
-            "size should stay hidden with details off:\n{text}"
-        );
-        app.toggle_details();
+        // The size shows by default between the action label and the path.
         let text = render_text(&mut app, 100, 35);
         assert_contains(
             &text,
@@ -1201,8 +1196,18 @@ mod tests {
                 "Would copy",
                 "planned.jpg",
                 "[exif-original]",
-                "[42 B]",
+                "42 B",
             ],
+        );
+        let row = text
+            .lines()
+            .find(|line| line.contains("p.jpg"))
+            .expect("activity row with p.jpg");
+        let size_pos = row.find("42 B").unwrap();
+        let src_pos = row.find("p.jpg").unwrap();
+        assert!(
+            size_pos < src_pos,
+            "size should precede the source path:\n{row}"
         );
         app.toggle_help();
         let text = render_text(&mut app, 100, 35);
