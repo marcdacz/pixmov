@@ -1097,6 +1097,8 @@ fn emit_duplicate_outcome(
     }
     // Real cleanup: remove the duplicate source only after its signature is
     // revalidated; the verified destination copy is always kept.
+    #[cfg(test)]
+    test_hooks::before_duplicate_revalidate(source_abs);
     match verify_and_remove_source(source_abs, source_sig) {
         Ok(()) => {
             let rec = ItemRecord {
@@ -1134,6 +1136,94 @@ fn emit_duplicate_outcome(
             // the recorded source-removal error.
             true
         }
+    }
+}
+
+/// Test-only hooks used to interpose on duplicate source cleanup and on
+/// target publication during real copies. They let unit tests simulate a
+/// source changing between duplicate confirmation and the deletion
+/// revalidation, and an occupied target appearing or changing between the
+/// copy publication attempt and the occupant digest check. The hook storage
+/// is thread-local so parallel tests do not interfere, and nothing here is
+/// compiled into release builds.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    /// Boxed path-hook closure stored in the thread-local hook cells.
+    type PathHook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static BEFORE_DUPLICATE_REVALIDATE: RefCell<Option<PathHook>> = RefCell::new(None);
+        static BEFORE_COPY_PUBLISH: RefCell<Option<PathHook>> = RefCell::new(None);
+        static AFTER_OCCUPANT_HASH: RefCell<Option<PathHook>> = RefCell::new(None);
+    }
+
+    /// Install the hook invoked immediately before a duplicate source is
+    /// revalidated and removed. Replaces any previously installed hook.
+    pub(crate) fn set_before_duplicate_revalidate(hook: impl FnMut(&Path) + 'static) {
+        BEFORE_DUPLICATE_REVALIDATE.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+    }
+
+    /// Invoke the installed hook for `path`, if any.
+    pub(crate) fn before_duplicate_revalidate(path: &Path) {
+        BEFORE_DUPLICATE_REVALIDATE.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+
+    /// Install the hook invoked immediately before a verified copy is
+    /// published onto the reserved target path. Replaces any previously
+    /// installed hook.
+    pub(crate) fn set_before_copy_publish(hook: impl FnMut(&Path) + 'static) {
+        BEFORE_COPY_PUBLISH.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+    }
+
+    /// Invoke the installed hook for `path`, if any.
+    pub(crate) fn before_copy_publish(path: &Path) {
+        BEFORE_COPY_PUBLISH.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+
+    /// Install the hook invoked immediately after the occupied target's
+    /// digest has been computed, before the occupant signature is
+    /// revalidated. Replaces any previously installed hook.
+    pub(crate) fn set_after_occupant_hash(hook: impl FnMut(&Path) + 'static) {
+        AFTER_OCCUPANT_HASH.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+    }
+
+    /// Invoke the installed hook for `path`, if any.
+    pub(crate) fn after_occupant_hash(path: &Path) {
+        AFTER_OCCUPANT_HASH.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
+
+    /// Remove any installed hooks.
+    pub(crate) fn clear() {
+        BEFORE_DUPLICATE_REVALIDATE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        BEFORE_COPY_PUBLISH.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        AFTER_OCCUPANT_HASH.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 }
 
@@ -1330,6 +1420,8 @@ fn copy_real(
     };
     loop {
         let target_abs = state.prepared.destination_root.join(&target_rel);
+        #[cfg(test)]
+        test_hooks::before_copy_publish(&target_abs);
         let copy_start = Instant::now();
         let result = copy_file_verified(
             source_abs,
@@ -1447,6 +1539,8 @@ fn copy_real(
                         )
                     }
                 };
+                #[cfg(test)]
+                test_hooks::after_occupant_hash(occupied_abs);
                 if signature_of_regular_file(occupied_abs).ok().as_ref() != Some(&occupied_sig) {
                     return emit_failed(
                         state,
@@ -3433,6 +3527,40 @@ mod tests_support {
     pub fn prepared(options: &RunOptions, provider: &dyn MetadataProvider) -> PreparedRun {
         validate_setup(options, provider).unwrap()
     }
+
+    /// Visual features for burst tests: one perceptual hash and a quality
+    /// score.
+    pub fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
+        crate::burst::VisualFeatures {
+            hash,
+            quality: crate::burst::Quality {
+                sharpness: score,
+                exposure: 1.0,
+                resolution: 100,
+                score,
+            },
+        }
+    }
+
+    /// Count regular files under `dir`, skipping the index state directory.
+    /// A missing directory counts as zero.
+    pub fn media_count(dir: &Path) -> usize {
+        if !dir.exists() {
+            return 0;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
+                    count += media_count(&path);
+                }
+            } else {
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
 #[cfg(test)]
@@ -4600,18 +4728,6 @@ mod tests_burst_enhanced {
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
-    fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
-        crate::burst::VisualFeatures {
-            hash,
-            quality: crate::burst::Quality {
-                sharpness: score,
-                exposure: 1.0,
-                resolution: 100,
-                score,
-            },
-        }
-    }
-
     /// Collect regular files under `dir`, skipping the index state directory.
     fn media_files(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -5772,40 +5888,6 @@ mod tests_move {
         opts
     }
 
-    /// Visual features for burst tests: one perceptual hash and a quality
-    /// score, mirroring the fixture helper in `tests_burst_enhanced`.
-    fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
-        crate::burst::VisualFeatures {
-            hash,
-            quality: crate::burst::Quality {
-                sharpness: score,
-                exposure: 1.0,
-                resolution: 100,
-                score,
-            },
-        }
-    }
-
-    /// Count regular files under `dir`, skipping the index state directory.
-    /// A missing directory counts as zero.
-    fn media_count(dir: &Path) -> usize {
-        if !dir.exists() {
-            return 0;
-        }
-        let mut count = 0;
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
-                    count += media_count(&path);
-                }
-            } else {
-                count += 1;
-            }
-        }
-        count
-    }
-
     #[test]
     fn move_mode_removes_source_after_verified_copy() {
         let dir = tempdir().unwrap();
@@ -6035,40 +6117,6 @@ mod tests_clean_duplicates {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use tempfile::tempdir;
-
-    /// Visual features for burst tests: one perceptual hash and a quality
-    /// score, mirroring the fixture helper in `tests_move`.
-    fn feat(hash: u64, score: f64) -> crate::burst::VisualFeatures {
-        crate::burst::VisualFeatures {
-            hash,
-            quality: crate::burst::Quality {
-                sharpness: score,
-                exposure: 1.0,
-                resolution: 100,
-                score,
-            },
-        }
-    }
-
-    /// Count regular files under `dir`, skipping the index state directory.
-    /// A missing directory counts as zero.
-    fn media_count(dir: &Path) -> usize {
-        if !dir.exists() {
-            return 0;
-        }
-        let mut count = 0;
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
-                    count += media_count(&path);
-                }
-            } else {
-                count += 1;
-            }
-        }
-        count
-    }
 
     #[test]
     fn clean_source_duplicates_removes_verified_duplicate_from_planning() {
@@ -6304,5 +6352,487 @@ mod tests_clean_duplicates {
         // The verified destination copy stays and the undeletable source stays.
         assert_eq!(media_count(&dest), 1);
         assert!(source.join("b/two.jpg").exists());
+    }
+
+    #[test]
+    fn clean_source_duplicates_changed_source_before_delete_keeps_destination_copy() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+
+        // Seed the destination with one real copy run so the index and the
+        // base target exist before the fresh card is imported.
+        let seed_card = dir.path().join("seed-card");
+        write_file(&seed_card, "seed.jpg", b"original duplicate payload");
+        let seed_opts = options(&seed_card, &dest, false);
+        let seed_prepared = prepared(&seed_opts, &provider);
+        let mut seed_sink = CollectSink::new();
+        let seed_cancel = AtomicBool::new(false);
+        let seed_res = execute(&seed_prepared, &provider, &mut seed_sink, &seed_cancel);
+        assert_eq!(seed_res.exit_code(), 0);
+        assert_eq!(seed_res.summary.status, RunStatus::Completed);
+
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        let target_two = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg";
+
+        // Fresh card: changed.jpg repeats the seeded payload, second.jpg is
+        // unique and must land at the collision-suffixed target.
+        let card = dir.path().join("card");
+        write_file(&card, "changed.jpg", b"original duplicate payload");
+        write_file(&card, "second.jpg", b"second unique payload");
+
+        let mut opts = options(&card, &dest, false);
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+
+        // After duplicate confirmation, replace the duplicate source with
+        // different-length bytes so the deletion revalidation fails. The
+        // source root is canonicalized under the tempdir, so match the hook
+        // path by file name.
+        test_hooks::set_before_duplicate_revalidate(|path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("changed.jpg") {
+                fs::write(path, b"changed source bytes with different length").unwrap();
+            }
+        });
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        test_hooks::clear();
+
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.duplicates_removed, 0);
+        assert_eq!(c.run_errors, 1);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 2);
+        let changed = sink
+            .items
+            .iter()
+            .find(|i| i.source.as_path() == Path::new("changed.jpg"))
+            .expect("changed.jpg item");
+        assert_eq!(
+            changed.status,
+            ItemStatus::Duplicate {
+                existing: target.into()
+            }
+        );
+        let second = sink
+            .items
+            .iter()
+            .find(|i| i.source.as_path() == Path::new("second.jpg"))
+            .expect("second.jpg item");
+        assert_eq!(
+            second.status,
+            ItemStatus::Transferred {
+                target: target_two.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+
+        // Exactly one run error: the source changed before deletion and the
+        // existing destination copy was kept.
+        assert_eq!(sink.run_errors.len(), 1);
+        assert_eq!(sink.run_errors[0].code, "SOURCE_CHANGED_BEFORE_DELETE");
+        assert!(sink.run_errors[0]
+            .message
+            .contains("existing destination copy kept at"));
+
+        // The destination keeps the original payload at the target and the
+        // unique payload at the suffixed target; the changed source keeps its
+        // replacement bytes; copy mode leaves the second source in place.
+        assert_eq!(
+            fs::read(dest.join(target)).unwrap(),
+            b"original duplicate payload"
+        );
+        assert_eq!(
+            fs::read(dest.join(target_two)).unwrap(),
+            b"second unique payload"
+        );
+        assert_eq!(
+            fs::read(card.join("changed.jpg")).unwrap(),
+            b"changed source bytes with different length"
+        );
+        assert!(card.join("second.jpg").is_file());
+    }
+
+    #[test]
+    fn clean_source_duplicates_control_removes_identical_source() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+
+        // Seed the destination with one real copy run.
+        let seed_card = dir.path().join("seed-card");
+        write_file(&seed_card, "seed.jpg", b"control duplicate payload");
+        let seed_opts = options(&seed_card, &dest, false);
+        let seed_prepared = prepared(&seed_opts, &provider);
+        let mut seed_sink = CollectSink::new();
+        let seed_cancel = AtomicBool::new(false);
+        let seed_res = execute(&seed_prepared, &provider, &mut seed_sink, &seed_cancel);
+        assert_eq!(seed_res.exit_code(), 0);
+        assert_eq!(seed_res.summary.status, RunStatus::Completed);
+
+        // Fresh card: dup.jpg repeats the seeded payload, other.jpg is
+        // unique. Without a hook the cleanup must succeed normally.
+        let card = dir.path().join("card");
+        write_file(&card, "dup.jpg", b"control duplicate payload");
+        write_file(&card, "other.jpg", b"control unique payload");
+
+        let mut opts = options(&card, &dest, false);
+        opts.clean_source_duplicates = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 2);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.duplicates_removed, 1);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.run_errors, 0);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 2);
+        let dup = sink
+            .items
+            .iter()
+            .find(|i| i.source.as_path() == Path::new("dup.jpg"))
+            .expect("dup.jpg item");
+        assert_eq!(
+            dup.status,
+            ItemStatus::DuplicateRemoved {
+                existing: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".into()
+            }
+        );
+        let other = sink
+            .items
+            .iter()
+            .find(|i| i.source.as_path() == Path::new("other.jpg"))
+            .expect("other.jpg item");
+        assert_eq!(
+            other.status,
+            ItemStatus::Transferred {
+                target: "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg".into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert!(sink.run_errors.is_empty());
+
+        // Only the duplicate source is removed from the card; copy mode
+        // keeps the unique source. The destination holds both payloads.
+        assert!(!card.join("dup.jpg").exists());
+        assert!(card.join("other.jpg").is_file());
+        assert_eq!(
+            fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg")).unwrap(),
+            b"control duplicate payload"
+        );
+        assert_eq!(
+            fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg")).unwrap(),
+            b"control unique payload"
+        );
+        assert_eq!(media_count(&dest), 2);
+    }
+}
+
+#[cfg(test)]
+mod tests_publication_collision {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::DateProvenance;
+    use crate::report::{ItemStatus, RunStatus};
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// Full relative target paths for the `"2012:09:09 07:36:11"` provider
+    /// date under the default template: the reserved base target and its
+    /// first collision suffix.
+    const TARGET: &str = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+    const TARGET_TWO: &str = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11__2.jpg";
+
+    /// Enumerate regular media files under `dir` recursively, excluding the
+    /// `.pixmov` index state directory. Returned paths are relative to
+    /// `dir` and sorted for stable assertions.
+    fn publication_media_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        collect_publication_media_files(dir, dir, &mut files);
+        files.sort();
+        files
+    }
+
+    fn collect_publication_media_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        if !dir.exists() {
+            return;
+        }
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
+                    collect_publication_media_files(root, &path, out);
+                }
+            } else {
+                out.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+
+    /// Recursively assert no `.pixmov-stage-*` staging file remains under
+    /// `dir`, skipping the `.pixmov` index state directory.
+    fn assert_no_publication_stage_files(dir: &Path) {
+        assert_no_publication_stage_files_in(dir);
+    }
+
+    fn assert_no_publication_stage_files_in(dir: &Path) {
+        if !dir.exists() {
+            return;
+        }
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != crate::index::STATE_DIR_NAME {
+                    assert_no_publication_stage_files_in(&path);
+                }
+            } else {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with(".pixmov-stage-"),
+                    "leftover stage: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_target_replaced_during_check_reports_candidate_changed() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "photo.jpg", b"source intact payload");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+
+        // First publication attempt: create the occupant at the reserved
+        // target path so the no-clobber publish fails with TargetExists.
+        let mut created = false;
+        test_hooks::set_before_copy_publish(move |path| {
+            if !created {
+                created = true;
+                fs::write(path, b"occupant initial bytes").unwrap();
+            }
+        });
+        // After the occupant has been hashed, replace it with different
+        // length bytes so the post-hash signature re-check fails.
+        test_hooks::set_after_occupant_hash(|path| {
+            fs::write(path, b"replacement occupant bytes after hash (longer)").unwrap();
+        });
+
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        test_hooks::clear();
+
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 1);
+        assert_eq!(c.failed, 1);
+        assert_eq!(c.transferred, 0);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source.as_path(), Path::new("photo.jpg"));
+        match &sink.items[0].status {
+            ItemStatus::Failed { code, message } => {
+                assert_eq!(code, "CANDIDATE_CHANGED");
+                assert!(message.contains("Occupied target changed during check"));
+            }
+            other => panic!("expected Failed item, got {other:?}"),
+        }
+
+        // The source is untouched; the destination target holds the
+        // replacement bytes; no collision suffix and no staging leftovers.
+        assert_eq!(
+            fs::read(source.join("photo.jpg")).unwrap(),
+            b"source intact payload"
+        );
+        assert_eq!(
+            fs::read(dest.join(TARGET)).unwrap(),
+            b"replacement occupant bytes after hash (longer)"
+        );
+        assert!(!dest.join(TARGET_TWO).exists());
+        assert_no_publication_stage_files(&dest);
+        assert_eq!(publication_media_files(&dest).len(), 1);
+    }
+
+    #[test]
+    fn occupied_target_matching_source_reports_duplicate() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "photo.jpg", b"same content for duplicate");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+
+        // First publication attempt: create an occupant at the reserved
+        // target path with content identical to the source.
+        let mut created = false;
+        test_hooks::set_before_copy_publish(move |path| {
+            if !created {
+                created = true;
+                fs::write(path, b"same content for duplicate").unwrap();
+            }
+        });
+
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        test_hooks::clear();
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 1);
+        assert_eq!(c.duplicates, 1);
+        assert_eq!(c.transferred, 0);
+        assert_eq!(c.failed, 0);
+        assert_eq!(c.run_errors, 0);
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source.as_path(), Path::new("photo.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Duplicate {
+                existing: TARGET.into()
+            }
+        );
+
+        // Source and destination occupant keep the shared payload; no
+        // collision suffix, staging leftovers, or extra media files.
+        assert_eq!(
+            fs::read(source.join("photo.jpg")).unwrap(),
+            b"same content for duplicate"
+        );
+        assert_eq!(
+            fs::read(dest.join(TARGET)).unwrap(),
+            b"same content for duplicate"
+        );
+        assert!(!dest.join(TARGET_TWO).exists());
+        assert_no_publication_stage_files(&dest);
+        assert_eq!(publication_media_files(&dest).len(), 1);
+    }
+
+    #[test]
+    fn occupied_target_different_source_publishes_collision_suffix_and_rerun_duplicates() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "photo.jpg", b"source payload for collision suffix");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false);
+        let prepared = prepared(&opts, &provider);
+
+        // First publication attempt: create a different occupant at the
+        // reserved target path so the copy retries under the collision suffix.
+        let mut created = false;
+        test_hooks::set_before_copy_publish(move |path| {
+            if !created {
+                created = true;
+                fs::write(path, b"occupant different content").unwrap();
+            }
+        });
+
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        test_hooks::clear();
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 1);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.duplicates, 0);
+        assert_eq!(
+            c.bytes_transferred,
+            b"source payload for collision suffix".len() as u64
+        );
+        assert!(c.arithmetic_valid());
+
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source.as_path(), Path::new("photo.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: TARGET_TWO.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+
+        // The occupant keeps its own content at the base target; the source
+        // publishes under the collision suffix and stays on the card.
+        assert_eq!(
+            fs::read(source.join("photo.jpg")).unwrap(),
+            b"source payload for collision suffix"
+        );
+        assert_eq!(
+            fs::read(dest.join(TARGET)).unwrap(),
+            b"occupant different content"
+        );
+        assert_eq!(
+            fs::read(dest.join(TARGET_TWO)).unwrap(),
+            b"source payload for collision suffix"
+        );
+        assert_no_publication_stage_files(&dest);
+        assert_eq!(publication_media_files(&dest).len(), 2);
+
+        // Rerun with the same prepared run and a fresh sink: the index now
+        // knows the suffixed target, so the identical source is a duplicate.
+        let mut sink2 = CollectSink::new();
+        let cancel2 = AtomicBool::new(false);
+        let res2 = execute(&prepared, &provider, &mut sink2, &cancel2);
+
+        assert_eq!(res2.exit_code(), 0);
+        assert_eq!(res2.summary.status, RunStatus::Completed);
+        let c2 = &res2.summary.counters;
+        assert_eq!(c2.scanned, 1);
+        assert_eq!(c2.transferred, 0);
+        assert_eq!(c2.duplicates, 1);
+        assert!(c2.arithmetic_valid());
+
+        assert_eq!(sink2.items.len(), 1);
+        assert_eq!(sink2.items[0].source.as_path(), Path::new("photo.jpg"));
+        assert_eq!(
+            sink2.items[0].status,
+            ItemStatus::Duplicate {
+                existing: TARGET_TWO.into()
+            }
+        );
+
+        // The rerun changed nothing on disk.
+        assert_eq!(
+            fs::read(source.join("photo.jpg")).unwrap(),
+            b"source payload for collision suffix"
+        );
+        assert_eq!(
+            fs::read(dest.join(TARGET)).unwrap(),
+            b"occupant different content"
+        );
+        assert_eq!(
+            fs::read(dest.join(TARGET_TWO)).unwrap(),
+            b"source payload for collision suffix"
+        );
+        assert_no_publication_stage_files(&dest);
+        assert_eq!(publication_media_files(&dest).len(), 2);
     }
 }

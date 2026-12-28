@@ -5,70 +5,39 @@
 //! an invalid mode fails before touching the destination, and a failed source
 //! deletion exits partial-error while keeping the verified copy.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 
-/// Borrow a path's string form for argument lists.
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
-}
+use common::{burst_fixture, find_event, json_lines, media_snapshot, run, s};
 
-/// Path of a file inside the repository's burst fixture tree.
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("fixtures/bursts")
-        .join(name)
+/// Exact destination target path for the `similar_a.jpg`/`similar_b.jpg`
+/// burst fixture pair under the provider capture date.
+const TARGET: &str = "2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg";
+
+/// Raw bytes of the checked-in fixture `name`.
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    std::fs::read(burst_fixture(name)).unwrap()
 }
 
 /// Copy the fixture `name` onto the simulated camera card under its own name.
 fn copy(name: &str, card: &Path) {
-    std::fs::copy(fixture(name), card.join(name)).unwrap();
+    std::fs::copy(burst_fixture(name), card.join(name)).unwrap();
 }
 
-/// Count media files under `dir`, recursively, excluding the `.pixmov`
-/// state directory.
-fn media_count(dir: &Path) -> usize {
-    let mut stack = vec![dir.to_path_buf()];
-    let mut count = 0;
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.file_name().unwrap() == ".pixmov" {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                count += 1;
-            }
+/// Effective-uid probe for permission-based tests: `Some(true)` when running
+/// as root, `Some(false)` for an unprivileged user, and `None` when the uid
+/// cannot be determined in this environment.
+#[cfg(unix)]
+fn root_uid_status() -> Option<bool> {
+    match Command::new("id").arg("-u").output() {
+        Ok(output) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).trim() == "0")
         }
+        _ => None,
     }
-    count
-}
-
-/// Parse every non-empty stdout line of an NDJSON stream as JSON.
-fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
-    stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON line {line:?}: {e}"))
-        })
-        .collect()
-}
-
-/// The first event whose `type` field equals `ty`.
-fn event<'a>(events: &'a [serde_json::Value], ty: &str) -> Option<&'a serde_json::Value> {
-    events.iter().find(|e| e["type"].as_str() == Some(ty))
 }
 
 #[test]
@@ -107,7 +76,16 @@ fn move_mode_moves_kept_burst_frame_and_leaves_skipped_source() {
         card.join("similar_b.jpg").exists(),
         "burst-skipped source should stay on the card"
     );
-    assert_eq!(media_count(&dest), 1);
+    assert_eq!(
+        media_snapshot(&dest).unwrap(),
+        BTreeMap::from([(TARGET.to_string(), fixture_bytes("similar_a.jpg"))]),
+        "destination must hold exactly the moved frame bytes"
+    );
+    assert_eq!(
+        media_snapshot(&card).unwrap(),
+        BTreeMap::from([("similar_b.jpg".to_string(), fixture_bytes("similar_b.jpg"))]),
+        "card must hold exactly the burst-skipped source bytes"
+    );
 }
 
 #[test]
@@ -149,8 +127,16 @@ fn move_mode_dry_run_reports_plan_move_and_keeps_sources() {
         card.join("similar_a.jpg").exists(),
         "dry run must never remove the source"
     );
+    assert_eq!(
+        std::fs::read(card.join("similar_a.jpg")).unwrap(),
+        fixture_bytes("similar_a.jpg"),
+        "dry run must not modify the source"
+    );
     if dest.exists() {
-        assert_eq!(media_count(&dest), 0, "dry run must not write media");
+        assert!(
+            media_snapshot(&dest).unwrap().is_empty(),
+            "dry run must not write media"
+        );
     }
 }
 
@@ -171,18 +157,15 @@ fn move_mode_json_start_item_summary_contract() {
     );
     assert!(out.stderr.is_empty());
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
-    let start = event(&events, "start").expect("start event");
+    let start = find_event(&events, "start").expect("start event");
     assert_eq!(start["operation"], serde_json::json!("move"));
     assert_eq!(start["mode"], serde_json::json!("real"));
-    let item = event(&events, "item").expect("item event");
+    let item = find_event(&events, "item").expect("item event");
     assert!(item["source"].as_str().unwrap().ends_with("similar_a.jpg"));
     assert_eq!(item["status"], serde_json::json!("move"));
-    assert!(item["target"]
-        .as_str()
-        .unwrap()
-        .ends_with("2014-03-04 05.06.07.jpg"));
+    assert_eq!(item["target"], serde_json::json!(TARGET));
     assert_eq!(item["provenance"], serde_json::json!("exif-original"));
-    let summary = event(&events, "summary").expect("summary event");
+    let summary = find_event(&events, "summary").expect("summary event");
     assert_eq!(summary["operation"], serde_json::json!("move"));
     assert_eq!(summary["counters"]["moved"], serde_json::json!(1));
     assert_eq!(summary["counters"]["transferred"], serde_json::json!(0));
@@ -192,7 +175,11 @@ fn move_mode_json_start_item_summary_contract() {
         !card.join("similar_a.jpg").exists(),
         "moved source should be removed"
     );
-    assert_eq!(media_count(&dest), 1);
+    assert_eq!(
+        media_snapshot(&dest).unwrap(),
+        BTreeMap::from([(TARGET.to_string(), fixture_bytes("similar_a.jpg"))]),
+        "destination must hold exactly the moved frame bytes"
+    );
 }
 
 #[test]
@@ -222,9 +209,9 @@ fn move_mode_config_file_and_invalid_mode() {
     );
     assert!(out.stderr.is_empty());
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
-    let item = event(&events, "item").expect("item event");
+    let item = find_event(&events, "item").expect("item event");
     assert_eq!(item["status"], serde_json::json!("would_move"));
-    let summary = event(&events, "summary").expect("summary event");
+    let summary = find_event(&events, "summary").expect("summary event");
     assert_eq!(summary["operation"], serde_json::json!("move"));
     assert_eq!(summary["counters"]["would_move"], serde_json::json!(1));
     assert_eq!(summary["counters"]["moved"], serde_json::json!(0));
@@ -232,6 +219,17 @@ fn move_mode_config_file_and_invalid_mode() {
         card.join("similar_a.jpg").exists(),
         "dry run must never remove the source"
     );
+    assert_eq!(
+        std::fs::read(card.join("similar_a.jpg")).unwrap(),
+        fixture_bytes("similar_a.jpg"),
+        "config-file dry run must not modify the source"
+    );
+    if dest.exists() {
+        assert!(
+            media_snapshot(&dest).unwrap().is_empty(),
+            "config-file dry run must not write media"
+        );
+    }
     // An invalid mode fails during argument resolution: nothing is scanned,
     // no output is produced, and the destination is never created.
     let bad = run(&[s(&card), s(&dest), "--mode", "rename"]);
@@ -252,6 +250,19 @@ fn move_mode_config_file_and_invalid_mode() {
 #[test]
 fn move_delete_failure_exits_partial_and_keeps_source() {
     use std::os::unix::fs::PermissionsExt;
+    // A read-only card directory only blocks source removal for an
+    // unprivileged user; root bypasses directory write permissions.
+    match root_uid_status() {
+        Some(true) => {
+            eprintln!("SKIP move_delete_failure_exits_partial_and_keeps_source: permission-based test requires an unprivileged user (uid != 0)");
+            return;
+        }
+        None => {
+            eprintln!("SKIP move_delete_failure_exits_partial_and_keeps_source: cannot determine effective uid; permission-based assertion unsupported in this environment");
+            return;
+        }
+        Some(false) => {}
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let card = root.join("card");
@@ -271,9 +282,10 @@ fn move_delete_failure_exits_partial_and_keeps_source() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let move_line = format!("MOVE similar_a.jpg -> {TARGET} [exif-original]");
     assert!(
-        stdout.contains("MOVE similar_a.jpg ->"),
-        "stdout missing MOVE item:\n{stdout}"
+        stdout.lines().any(|line| line == move_line),
+        "stdout missing exact MOVE item:\n{stdout}"
     );
     assert!(
         stdout.contains("Status: partial-error"),
@@ -292,9 +304,14 @@ fn move_delete_failure_exits_partial_and_keeps_source() {
         stderr.contains("verified destination copy kept at"),
         "stderr missing kept-copy note:\n{stderr}"
     );
-    assert!(
-        card.join("similar_a.jpg").exists(),
-        "source must survive a failed deletion"
+    assert_eq!(
+        media_snapshot(&card).unwrap(),
+        BTreeMap::from([("similar_a.jpg".to_string(), fixture_bytes("similar_a.jpg"))]),
+        "source must survive a failed deletion, byte-intact"
     );
-    assert_eq!(media_count(&dest), 1, "verified destination copy kept");
+    assert_eq!(
+        media_snapshot(&dest).unwrap(),
+        BTreeMap::from([(TARGET.to_string(), fixture_bytes("similar_a.jpg"))]),
+        "verified destination copy kept, byte-intact"
+    );
 }

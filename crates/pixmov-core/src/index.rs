@@ -1640,6 +1640,30 @@ impl Index {
 }
 
 #[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
+        FileSignature {
+            size_bytes: size,
+            device_id: 1,
+            file_id: 2,
+            mtime_sec: mtime,
+            mtime_nsec: 0,
+            ctime_sec: ctime,
+            ctime_nsec: 0,
+        }
+    }
+
+    pub fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
+        crate::scan::DestinationEntry {
+            relative_path: PathBuf::from(path),
+            signature: s,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests_state {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -2203,26 +2227,8 @@ mod tests_open {
 
 #[cfg(test)]
 mod tests_reconcile {
+    use super::test_support::{entry, sig};
     use super::*;
-
-    fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature {
-            size_bytes: size,
-            device_id: 1,
-            file_id: 2,
-            mtime_sec: mtime,
-            mtime_nsec: 0,
-            ctime_sec: ctime,
-            ctime_nsec: 0,
-        }
-    }
-
-    fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
-        crate::scan::DestinationEntry {
-            relative_path: PathBuf::from(path),
-            signature: s,
-        }
-    }
 
     #[test]
     fn reconcile_inserts_reuses_invalidates_removes() {
@@ -2361,26 +2367,8 @@ mod tests_reconcile {
 
 #[cfg(test)]
 mod tests_queries {
+    use super::test_support::{entry, sig};
     use super::*;
-
-    fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature {
-            size_bytes: size,
-            device_id: 1,
-            file_id: 2,
-            mtime_sec: mtime,
-            mtime_nsec: 0,
-            ctime_sec: ctime,
-            ctime_nsec: 0,
-        }
-    }
-
-    fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
-        crate::scan::DestinationEntry {
-            relative_path: PathBuf::from(path),
-            signature: s,
-        }
-    }
 
     #[test]
     fn lookups_and_digest_cache() {
@@ -2522,28 +2510,10 @@ mod tests_queries {
 
 #[cfg(test)]
 mod tests_dry_run {
+    use super::test_support::{entry, sig};
     use super::*;
     use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
-
-    fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature {
-            size_bytes: size,
-            device_id: 1,
-            file_id: 2,
-            mtime_sec: mtime,
-            mtime_nsec: 0,
-            ctime_sec: ctime,
-            ctime_nsec: 0,
-        }
-    }
-
-    fn entry(path: &str, s: FileSignature) -> crate::scan::DestinationEntry {
-        crate::scan::DestinationEntry {
-            relative_path: PathBuf::from(path),
-            signature: s,
-        }
-    }
 
     fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         let mut out = BTreeMap::new();
@@ -2796,19 +2766,8 @@ mod tests_robustness {
 
 #[cfg(test)]
 mod tests_features {
+    use super::test_support::sig;
     use super::*;
-
-    fn sig(size: u64, mtime: i64, ctime: i64) -> FileSignature {
-        FileSignature {
-            size_bytes: size,
-            device_id: 1,
-            file_id: 2,
-            mtime_sec: mtime,
-            mtime_nsec: 0,
-            ctime_sec: ctime,
-            ctime_nsec: 0,
-        }
-    }
 
     #[test]
     fn features_roundtrip() {

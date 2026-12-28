@@ -691,20 +691,24 @@ fn score_face(
     }
 }
 
-/// Score one decoded image with the smart face model.
+/// Score the detected faces of a frame through the shared face-mesh pipeline.
 ///
-/// YuNet detects faces in the full frame; each detected face is cropped,
-/// rotated upright and scored by the face-mesh model plus crop metrics. The
-/// result blends the face quality with the frame's [`BasicScore`]; when no
-/// face is found (or no face is confident enough), the basic technical score
-/// is returned as a fallback with reduced confidence.
-pub fn analyze_smart_image(
-    image: &DynamicImage,
+/// Each face is cropped with `crop_face` and scored by `mesh_face`, which
+/// returns the mesh probability plus the landmark points; the flat landmark
+/// count must match [`MESH_LANDMARK_COUNT`] points (x 3 values) or the frame
+/// fails. Faces below [`MESH_MIN_PROB`] are skipped, and when no face remains
+/// (or none is large enough to be a primary subject) the frame falls back to
+/// the basic technical score with reduced confidence.
+fn analyze_smart_faces<F>(
+    rgb: &RgbImage,
     profile: BestShotProfile,
     basic: &BasicScore,
-) -> Result<SmartAnalysis, String> {
-    let rgb = image.to_rgb8();
-    let faces = detect_faces(&rgb)?;
+    faces: Vec<FaceBox>,
+    mut mesh_face: F,
+) -> Result<SmartAnalysis, String>
+where
+    F: FnMut(&[[f32; 3]]) -> Result<(f32, Vec<[f32; 3]>), String>,
+{
     if faces.is_empty() {
         let mut reasons = basic.reasons.clone();
         reasons.push("no faces detected; technical fallback".to_string());
@@ -718,56 +722,22 @@ pub fn analyze_smart_image(
     }
 
     let image_pixels = (u64::from(rgb.width()) * u64::from(rgb.height())) as f32;
-    let mut guard = models()?.lock().map_err(|e| e.to_string())?;
-    let plane = MESH_CROP * MESH_CROP;
     let mut scored: Vec<ScoredFace> = Vec::new();
     for face in &faces {
-        let crop = crop_face(&rgb, face);
-
-        // Face-mesh input: CHW RGB in 0..1.
-        let mut data = vec![0f32; 3 * plane];
-        for (i, px) in crop.iter().enumerate() {
-            data[i] = px[0] / 255.0; // R
-            data[plane + i] = px[1] / 255.0; // G
-            data[2 * plane + i] = px[2] / 255.0; // B
-        }
-        let input =
-            Tensor::from_array(([1usize, 3, MESH_CROP, MESH_CROP], data.into_boxed_slice()))
-                .map_err(|e| e.to_string())?;
-        let outputs = guard
-            .facemesh
-            .run(ort::inputs![input])
-            .map_err(|e| e.to_string())?;
-        let landmark_data = outputs
-            .get("landmarks")
-            .ok_or("missing face mesh output `landmarks`")?
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?
-            .1;
-        let mesh_prob = match outputs
-            .get("score")
-            .and_then(|v| v.try_extract_tensor::<f32>().ok())
-        {
-            Some((_, score_data)) => match score_data.first() {
-                Some(&logit) => 1.0 / (1.0 + (-logit).exp()),
-                None => 0.0,
-            },
-            None => 0.0,
-        };
-        if landmark_data.len() != MESH_LANDMARK_COUNT * 3 {
-            return Err(format!(
-                "unexpected face mesh landmark count: {}",
-                landmark_data.len()
-            ));
+        let crop = crop_face(rgb, face);
+        let (mesh_prob, landmarks) = mesh_face(&crop)?;
+        // Validate the flat landmark count before trusting the probability.
+        let flat_len = landmarks.len() * 3;
+        if flat_len != MESH_LANDMARK_COUNT * 3 {
+            return Err(format!("unexpected face mesh landmark count: {flat_len}"));
         }
         if mesh_prob < MESH_MIN_PROB {
             continue; // skip faces the mesh model is not confident about
         }
-        let points: Vec<[f32; 3]> = landmark_data.as_chunks::<3>().0.to_vec();
         scored.push(ScoredFace {
             area: face.area(),
             x_center: (face.x1 + face.x2) / 2.0,
-            quality: score_face(&points, face, mesh_prob, &crop, basic),
+            quality: score_face(&landmarks, face, mesh_prob, &crop, basic),
         });
     }
 
@@ -888,6 +858,72 @@ pub fn analyze_smart_image(
         reasons,
         faces: primary.len(),
         face_details,
+    })
+}
+
+/// Score one decoded image with the smart face model.
+///
+/// YuNet detects faces in the full frame; each detected face is cropped,
+/// rotated upright and scored by the face-mesh model plus crop metrics. The
+/// result blends the face quality with the frame's [`BasicScore`]; when no
+/// face is found (or no face is confident enough), the basic technical score
+/// is returned as a fallback with reduced confidence.
+pub fn analyze_smart_image(
+    image: &DynamicImage,
+    profile: BestShotProfile,
+    basic: &BasicScore,
+) -> Result<SmartAnalysis, String> {
+    let rgb = image.to_rgb8();
+    let faces = detect_faces(&rgb)?;
+    if faces.is_empty() {
+        // No faces were detected, so the mesh closure is never called and the
+        // face-mesh session does not need to be locked again here.
+        return analyze_smart_faces(&rgb, profile, basic, faces, |_| Err("unused".to_string()));
+    }
+
+    let mut guard = models()?.lock().map_err(|e| e.to_string())?;
+    analyze_smart_faces(&rgb, profile, basic, faces, |crop| {
+        // Face-mesh input: CHW RGB in 0..1.
+        let plane = MESH_CROP * MESH_CROP;
+        let mut data = vec![0f32; 3 * plane];
+        for (i, px) in crop.iter().enumerate() {
+            data[i] = px[0] / 255.0; // R
+            data[plane + i] = px[1] / 255.0; // G
+            data[2 * plane + i] = px[2] / 255.0; // B
+        }
+        let input =
+            Tensor::from_array(([1usize, 3, MESH_CROP, MESH_CROP], data.into_boxed_slice()))
+                .map_err(|e| e.to_string())?;
+        let outputs = guard
+            .facemesh
+            .run(ort::inputs![input])
+            .map_err(|e| e.to_string())?;
+        let landmark_data = outputs
+            .get("landmarks")
+            .ok_or("missing face mesh output `landmarks`")?
+            .try_extract_tensor::<f32>()
+            .map_err(|e| e.to_string())?
+            .1;
+        let mesh_prob = match outputs
+            .get("score")
+            .and_then(|v| v.try_extract_tensor::<f32>().ok())
+        {
+            Some((_, score_data)) => match score_data.first() {
+                Some(&logit) => 1.0 / (1.0 + (-logit).exp()),
+                None => 0.0,
+            },
+            None => 0.0,
+        };
+        // Validate the raw flat length before chunking so a malformed output
+        // whose length is not divisible by three fails with the original error
+        // instead of being silently truncated by `as_chunks`.
+        if landmark_data.len() != MESH_LANDMARK_COUNT * 3 {
+            return Err(format!(
+                "unexpected face mesh landmark count: {}",
+                landmark_data.len()
+            ));
+        }
+        Ok((mesh_prob, landmark_data.as_chunks::<3>().0.to_vec()))
     })
 }
 
@@ -1073,6 +1109,187 @@ mod tests {
         assert!(analysis.face_details.is_empty());
         assert!(analysis.score.is_finite());
         assert!(analysis.confidence.is_finite());
+    }
+
+    #[test]
+    fn smart_fallback_when_all_mesh_probabilities_below_threshold() {
+        let img = RgbImage::from_fn(200, 200, |_, _| Rgb([120, 120, 120]));
+        let basic =
+            analyze_basic_image(&DynamicImage::ImageRgb8(img.clone()), BestShotProfile::Auto);
+        let face = FaceBox {
+            x1: 20.0,
+            y1: 20.0,
+            x2: 120.0,
+            y2: 120.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+
+        let mut mesh_calls = 0;
+        let analysis = analyze_smart_faces(
+            &img,
+            BestShotProfile::Auto,
+            &basic,
+            vec![face.clone()],
+            |_| {
+                mesh_calls += 1;
+                // Valid landmark count, but mesh_prob below MESH_MIN_PROB.
+                Ok((0.49, vec![[0.0; 3]; MESH_LANDMARK_COUNT]))
+            },
+        )
+        .unwrap();
+
+        // Every face was skipped: technical fallback at 0.7x confidence.
+        assert_eq!(mesh_calls, 1);
+        assert_eq!(analysis.score, basic.score);
+        assert_eq!(
+            analysis.confidence,
+            (basic.confidence * 0.7).clamp(0.0, 1.0)
+        );
+        assert_eq!(analysis.faces, 0);
+        assert!(analysis.face_details.is_empty());
+        assert!(analysis
+            .reasons
+            .iter()
+            .any(|r| r == "no confident face landmarks; technical fallback"));
+
+        // The 0.7 scaling clamps at 1.0.
+        let mut overconfident = basic.clone();
+        overconfident.confidence = 1.5;
+        let clamped = analyze_smart_faces(
+            &img,
+            BestShotProfile::Auto,
+            &overconfident,
+            vec![face.clone()],
+            |_| Ok((0.49, vec![[0.0; 3]; MESH_LANDMARK_COUNT])),
+        )
+        .unwrap();
+        assert_eq!(clamped.score, overconfident.score);
+        assert_eq!(clamped.confidence, 1.0);
+
+        // Small confidence scales down without clamping.
+        let mut low = basic.clone();
+        low.confidence = 0.5;
+        let scaled = analyze_smart_faces(&img, BestShotProfile::Auto, &low, vec![face], |_| {
+            Ok((0.49, vec![[0.0; 3]; MESH_LANDMARK_COUNT]))
+        })
+        .unwrap();
+        assert_eq!(scaled.score, low.score);
+        assert_eq!(scaled.confidence, 0.35);
+    }
+
+    #[test]
+    fn smart_fallback_when_confident_faces_below_min_primary_area() {
+        let img = RgbImage::from_fn(200, 200, |_, _| Rgb([120, 120, 120]));
+        let basic =
+            analyze_basic_image(&DynamicImage::ImageRgb8(img.clone()), BestShotProfile::Auto);
+        // Two 16 px^2 faces: below both the 0.25x-largest-area and the
+        // 0.0015x-frame-area minimums (60 px^2 on a 200x200 frame).
+        let small = |x1: f32, y1: f32| FaceBox {
+            x1,
+            y1,
+            x2: x1 + 4.0,
+            y2: y1 + 4.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+
+        let mut mesh_calls = 0;
+        let analysis = analyze_smart_faces(
+            &img,
+            BestShotProfile::Auto,
+            &basic,
+            vec![small(10.0, 10.0), small(60.0, 60.0)],
+            |_| {
+                mesh_calls += 1;
+                // Confident probability: both faces are mesh-scored before
+                // the primary-area filter rejects them.
+                Ok((0.9, vec![[0.0; 3]; MESH_LANDMARK_COUNT]))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(mesh_calls, 2);
+        assert_eq!(analysis.score, basic.score);
+        assert_eq!(
+            analysis.confidence,
+            (basic.confidence * 0.7).clamp(0.0, 1.0)
+        );
+        assert_eq!(analysis.faces, 0);
+        assert!(analysis.face_details.is_empty());
+        assert!(analysis
+            .reasons
+            .iter()
+            .any(|r| r == "no confident face landmarks; technical fallback"));
+    }
+
+    #[test]
+    fn smart_qualifying_face_runs_face_scoring_control() {
+        let img = RgbImage::from_fn(200, 200, |_, _| Rgb([120, 120, 120]));
+        let basic =
+            analyze_basic_image(&DynamicImage::ImageRgb8(img.clone()), BestShotProfile::Auto);
+        // A 100x100 face is above both primary-area minimums (2500 px^2 and
+        // 60 px^2), so it runs the full face-scoring path.
+        let face = FaceBox {
+            x1: 20.0,
+            y1: 20.0,
+            x2: 120.0,
+            y2: 120.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+
+        let mut mesh_calls = 0;
+        let analysis = analyze_smart_faces(&img, BestShotProfile::Auto, &basic, vec![face], |_| {
+            mesh_calls += 1;
+            Ok((0.9, vec![[0.0; 3]; MESH_LANDMARK_COUNT]))
+        })
+        .unwrap();
+
+        assert_eq!(mesh_calls, 1);
+        assert_eq!(analysis.faces, 1);
+        assert_eq!(analysis.face_details.len(), 1);
+        assert!(analysis
+            .reasons
+            .iter()
+            .any(|r| r == "face analysis: 1 face(s)"));
+        assert!(!analysis
+            .reasons
+            .iter()
+            .any(|r| r == "no confident face landmarks; technical fallback"));
+        assert!(analysis.score.is_finite() && (0.0..=100.0).contains(&analysis.score));
+        assert!(analysis.confidence.is_finite() && (0.0..=1.0).contains(&analysis.confidence));
+        assert_face_details_sane(&analysis);
+    }
+
+    #[test]
+    fn smart_fails_on_wrong_face_mesh_landmark_count() {
+        let img = RgbImage::from_fn(200, 200, |_, _| Rgb([120, 120, 120]));
+        let basic =
+            analyze_basic_image(&DynamicImage::ImageRgb8(img.clone()), BestShotProfile::Auto);
+        let face = FaceBox {
+            x1: 20.0,
+            y1: 20.0,
+            x2: 120.0,
+            y2: 120.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+
+        // One point short of the expected count with a confident probability:
+        // the flat length ((MESH_LANDMARK_COUNT - 1) * 3) must fail with the
+        // original error text before any probability skip can apply.
+        let err = analyze_smart_faces(&img, BestShotProfile::Auto, &basic, vec![face], |_| {
+            Ok((0.9, vec![[0.0; 3]; MESH_LANDMARK_COUNT - 1]))
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "unexpected face mesh landmark count: {}",
+                (MESH_LANDMARK_COUNT - 1) * 3
+            )
+        );
     }
 
     #[test]

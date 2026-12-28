@@ -3,56 +3,17 @@
 //! best, explicit burst ids group shots across time and visual differences,
 //! and the mtime fallback still classifies similar captures.
 
+mod common;
+
 use std::fs::{File, FileTimes};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-/// Borrow a path's string form for argument lists.
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
-}
-
-/// Path of a file inside the repository's burst fixture tree.
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("fixtures/bursts")
-        .join(name)
-}
+use common::{burst_fixture, media_count, run, s};
 
 /// Copy the fixture `name` onto the simulated camera card under its own name.
 fn copy(name: &str, card: &Path) {
-    std::fs::copy(fixture(name), card.join(name)).unwrap();
-}
-
-/// Count media files under `dir`, recursively, excluding the `.pixmov`
-/// state directory.
-fn media_count(dir: &Path) -> usize {
-    let mut stack = vec![dir.to_path_buf()];
-    let mut count = 0;
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.file_name().unwrap() == ".pixmov" {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                count += 1;
-            }
-        }
-    }
-    count
+    std::fs::copy(burst_fixture(name), card.join(name)).unwrap();
 }
 
 #[test]
@@ -97,24 +58,24 @@ fn inferred_burst_skips_similar_and_keeps_best() {
     }
     let bytes: u64 = ["similar_a.jpg", "dissimilar.jpg", "far_time.jpg"]
         .iter()
-        .map(|name| std::fs::metadata(fixture(name)).unwrap().len())
+        .map(|name| std::fs::metadata(burst_fixture(name)).unwrap().len())
         .sum();
     assert!(
         stdout.contains(&format!("Bytes transferred: {bytes}  Bytes planned: 0")),
         "stdout missing byte summary:\n{stdout}"
     );
-    assert_eq!(media_count(&events), 3);
+    assert_eq!(media_count(&events).unwrap(), 3);
     assert_eq!(
         std::fs::read(events.join("2014/03_Mar/2014-03-04/2014-03-04 05.06.07.jpg")).unwrap(),
-        std::fs::read(fixture("similar_a.jpg")).unwrap()
+        std::fs::read(burst_fixture("similar_a.jpg")).unwrap()
     );
     assert_eq!(
         std::fs::read(events.join("2014/03_Mar/2014-03-04/2014-03-04 05.06.07__2.jpg")).unwrap(),
-        std::fs::read(fixture("dissimilar.jpg")).unwrap()
+        std::fs::read(burst_fixture("dissimilar.jpg")).unwrap()
     );
     assert_eq!(
         std::fs::read(events.join("2014/03_Mar/2014-03-04/2014-03-04 05.06.30.jpg")).unwrap(),
-        std::fs::read(fixture("far_time.jpg")).unwrap()
+        std::fs::read(burst_fixture("far_time.jpg")).unwrap()
     );
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(log_text.contains("SKIP similar_b.jpg [burst]"));
@@ -148,10 +109,10 @@ fn explicit_burst_id_groups_across_time_and_visual() {
             "stdout missing {needle:?}:\n{stdout}"
         );
     }
-    assert_eq!(media_count(&events), 1);
+    assert_eq!(media_count(&events).unwrap(), 1);
     assert_eq!(
         std::fs::read(events.join("2010/02_Feb/2010-02-02/2010-02-02 02.02.02.jpg")).unwrap(),
-        std::fs::read(fixture("explicit_b.jpg")).unwrap()
+        std::fs::read(burst_fixture("explicit_b.jpg")).unwrap()
     );
 }
 
@@ -200,5 +161,5 @@ fn mtime_fallback_similar_classification() {
             "stdout missing {needle:?}:\n{stdout}"
         );
     }
-    assert_eq!(media_count(&events), 1);
+    assert_eq!(media_count(&events).unwrap(), 1);
 }

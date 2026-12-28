@@ -3,28 +3,16 @@
 //! labels, collision suffixes, byte-exact copies, untouched sources, and the
 //! duplicate-detection rerun.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
-/// Path of a file inside the repository's format fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/formats")
-        .join(rel)
-}
-
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use common::{format_fixture, run};
 
 /// Copy the fixture `name` onto the simulated camera card under its own name.
 fn copy_fixture(name: &str, card: &Path) {
-    std::fs::copy(fixture(name), card.join(name)).unwrap();
+    std::fs::copy(format_fixture(name), card.join(name)).unwrap();
 }
 
 /// The 29 fixture files copied onto the card. Six have no embedded capture
@@ -254,7 +242,7 @@ fn all_real_formats_dates_and_collisions() {
     let mut bytes = 0u64;
     for name in FIXTURES {
         if !UNDATED.contains(&name) {
-            bytes += std::fs::metadata(fixture(name)).unwrap().len();
+            bytes += std::fs::metadata(format_fixture(name)).unwrap().len();
         }
     }
     for needle in [
@@ -274,7 +262,7 @@ fn all_real_formats_dates_and_collisions() {
             .unwrap_or_else(|e| panic!("missing target {target}: {e}"));
         assert_eq!(
             copied,
-            std::fs::read(fixture(name)).unwrap(),
+            std::fs::read(format_fixture(name)).unwrap(),
             "target {target} != fixture {name}"
         );
     }

@@ -3,41 +3,12 @@
 //! interprets the mtime as local wall time, `mtime-utc` as UTC, and
 //! "--missing-date skip" opts out of the fallback entirely.
 
+mod common;
+
 use std::fs::{File, FileTimes};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-/// Path of a file inside the repository's worked-import fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures")
-        .join(rel)
-}
-
-/// Run the pixmov binary with the given arguments in the given timezone.
-fn run_tz(args: &[&str], tz: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .env("TZ", tz)
-        .output()
-        .unwrap()
-}
-
-/// Count media files under `dir`, recursively, excluding `.pixmov` state.
-fn media_count(dir: &Path) -> usize {
-    let mut count = 0;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.file_name().unwrap() == ".pixmov" {
-                continue;
-            }
-            count += if path.is_dir() { media_count(&path) } else { 1 };
-        }
-    }
-    count
-}
+use common::{media_count, run_with_env, worked_fixture};
 
 #[test]
 fn default_mtime_fallback_and_skip_opt_out() {
@@ -48,7 +19,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
     // A textured PNG without capture metadata, pinned to 2014-05-13 16:53:20
     // UTC, which is 2014-05-14 02:53:20 in Australia/Melbourne (AEST, +10).
     let unknown = source.join("unknown.png");
-    std::fs::copy(fixture("worked_import/card/unknown.png"), &unknown).unwrap();
+    std::fs::copy(worked_fixture("worked_import/card/unknown.png"), &unknown).unwrap();
     let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
     File::options()
         .write(true)
@@ -63,9 +34,9 @@ fn default_mtime_fallback_and_skip_opt_out() {
     // 1. Default policy: the undated file imports via the local-time mtime
     //    fallback.
     let dest = root.join("Events");
-    let out = run_tz(
+    let out = run_with_env(
         &[source_str, dest.to_str().unwrap(), "--log-file", log_str],
-        TZ,
+        &[("TZ", TZ)],
     );
     assert_eq!(
         out.status.code(),
@@ -92,14 +63,14 @@ fn default_mtime_fallback_and_skip_opt_out() {
 
     // 2. "--missing-date mtime-utc" interprets the mtime as UTC.
     let dest2 = root.join("EventsUtc");
-    let out = run_tz(
+    let out = run_with_env(
         &[
             source_str,
             dest2.to_str().unwrap(),
             "--missing-date",
             "mtime-utc",
         ],
-        TZ,
+        &[("TZ", TZ)],
     );
     assert_eq!(
         out.status.code(),
@@ -125,14 +96,14 @@ fn default_mtime_fallback_and_skip_opt_out() {
 
     // 3. Explicit opt-out: "--missing-date skip" skips the undated file.
     let dest3 = root.join("EventsSkip");
-    let out = run_tz(
+    let out = run_with_env(
         &[
             source_str,
             dest3.to_str().unwrap(),
             "--missing-date",
             "skip",
         ],
-        TZ,
+        &[("TZ", TZ)],
     );
     assert_eq!(
         out.status.code(),
@@ -150,5 +121,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
             "run 3 missing {needle:?}:\n{stdout}"
         );
     }
-    assert_eq!(media_count(&dest3), 0);
+    if dest3.exists() {
+        assert_eq!(media_count(&dest3).unwrap(), 0);
+    }
 }

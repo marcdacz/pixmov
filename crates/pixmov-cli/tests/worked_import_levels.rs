@@ -3,55 +3,10 @@
 //! and a config file filter the itemized log, and that an invalid level fails
 //! before any writes.
 
+mod common;
+
+use common::{assert_all, fresh_worked_fixture, run};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-/// Path of a file or directory inside the repository's worked-import fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures")
-        .join(rel)
-}
-
-/// Recursively copy `src` into `dst`, creating directories as needed.
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        // Skip macOS Finder metadata: it is not fixture content and would
-        // otherwise appear as an extra unsupported entry.
-        if entry.file_name() == ".DS_Store" {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-/// Copy the worked-import card and Events fixtures into a fresh tempdir; returns
-/// (TempDir, card, events, tempdir root). Keep the TempDir alive.
-fn fresh_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().to_path_buf();
-    let card = root.join("card");
-    let events = root.join("Events");
-    copy_tree(&fixture("worked_import/card"), &card);
-    copy_tree(&fixture("worked_import/Events"), &events);
-    (temp, card, events, root)
-}
-
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
 
 /// Count item lines in a log: lines starting with PLAN, COPY, SKIP, ERROR.
 fn item_line_count(log: &str) -> usize {
@@ -65,16 +20,9 @@ fn item_line_count(log: &str) -> usize {
         .count()
 }
 
-/// Assert every needle occurs in `text`.
-fn assert_all(text: &str, needles: &[&str], what: &str) {
-    for needle in needles {
-        assert!(text.contains(needle), "{what} missing {needle:?}");
-    }
-}
-
 #[test]
 fn success_dry_run_all_levels_and_config_override() {
-    let (_root, card, events, tmp) = fresh_fixture();
+    let (_root, card, events, tmp) = fresh_worked_fixture();
     let (card_str, events_str) = (card.to_str().unwrap(), events.to_str().unwrap());
     // Dry runs write nothing, so one fixture serves every level.
     for (level, expected) in [("info", 7), ("skipped", 4), ("issues", 4), ("error", 0)] {
@@ -188,7 +136,7 @@ fn failure_all_levels() {
     // An unreadable source image makes the real run partial-error; each level
     // gets a fresh fixture because the run writes to the destination.
     for (level, expected) in [("info", 7), ("skipped", 4), ("issues", 5), ("error", 1)] {
-        let (_root, card, events, tmp) = fresh_fixture();
+        let (_root, card, events, tmp) = fresh_worked_fixture();
         let broken = card.join("b/IMG_0002.jpg");
         std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o000)).unwrap();
         let log = tmp.join(format!("fail-{level}.log"));
@@ -236,7 +184,7 @@ fn failure_all_levels() {
 
 #[test]
 fn invalid_log_level_fails_before_writes() {
-    let (_root, card, events, tmp) = fresh_fixture();
+    let (_root, card, events, tmp) = fresh_worked_fixture();
     let xlog = tmp.join("x.log");
     let out = run(&[
         card.to_str().unwrap(),

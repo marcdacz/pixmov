@@ -1,16 +1,9 @@
 //! Integration test: capture-time planning is stable across host timezones.
 //! Unzoned and offset-bearing dates plan identically regardless of the TZ env.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
 
-/// Path of a file inside the repository's format fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("fixtures/formats")
-        .join(rel)
-}
+use common::{format_fixture, run_with_env};
 
 /// Item lines expected on stdout of a dry-run (scan order is ascending by
 /// native path bytes, so collision suffixes are deterministic).
@@ -30,7 +23,7 @@ fn unzoned_and_offset_dates_are_stable_across_host_timezones() {
     let card = root.join("card");
     std::fs::create_dir(&card).unwrap();
     for name in ["video_keys.mov", "video_unzoned.mov", "photo_exif.jpg"] {
-        std::fs::copy(fixture(name), card.join(name)).unwrap();
+        std::fs::copy(format_fixture(name), card.join(name)).unwrap();
     }
 
     // Dry-run under three host timezones: identical plans, no destination.
@@ -38,18 +31,17 @@ fn unzoned_and_offset_dates_are_stable_across_host_timezones() {
         let dest = root.join(format!("Events-{tz}"));
         // TZ names may contain '/', so keep the log file flat under the root.
         let log = root.join(format!("dry-{}.log", tz.replace('/', "_")));
-        let out = Command::new(env!("CARGO_BIN_EXE_pixmov"))
-            .args([
+        let out = run_with_env(
+            &[
                 card.to_str().unwrap(),
                 dest.to_str().unwrap(),
                 "--dry-run",
                 "--verbose",
                 "--log-file",
                 log.to_str().unwrap(),
-            ])
-            .env("TZ", tz)
-            .output()
-            .unwrap();
+            ],
+            &[("TZ", tz)],
+        );
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -72,17 +64,16 @@ fn unzoned_and_offset_dates_are_stable_across_host_timezones() {
     // One real run under New York time: byte-exact copy at the planned target.
     let dest = root.join("Events-real");
     let log = root.join("dry-real.log");
-    let out = Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args([
+    let out = run_with_env(
+        &[
             card.to_str().unwrap(),
             dest.to_str().unwrap(),
             "--verbose",
             "--log-file",
             log.to_str().unwrap(),
-        ])
-        .env("TZ", "America/New_York")
-        .output()
-        .unwrap();
+        ],
+        &[("TZ", "America/New_York")],
+    );
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -97,7 +88,7 @@ fn unzoned_and_offset_dates_are_stable_across_host_timezones() {
     );
     assert_eq!(
         std::fs::read(&target).unwrap(),
-        std::fs::read(fixture("video_keys.mov")).unwrap(),
+        std::fs::read(format_fixture("video_keys.mov")).unwrap(),
         "real run target bytes != source video_keys.mov"
     );
 }

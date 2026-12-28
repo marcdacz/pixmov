@@ -557,6 +557,7 @@ mod tests_primitives {
     }
     struct FailingWriter {
         written: usize,
+        out: Vec<u8>,
     }
     struct FailingReader;
 
@@ -593,6 +594,7 @@ mod tests_primitives {
             if n == 0 {
                 return Err(io::Error::other("write failed"));
             }
+            self.out.extend_from_slice(&buf[..n]);
             self.written += n;
             Ok(n)
         }
@@ -608,7 +610,7 @@ mod tests_primitives {
     }
 
     #[test]
-    fn copy_writer_handles_short_reads_interrupt_and_short_writes() {
+    fn copy_writer_handles_short_reads_and_interrupt() {
         let data = b"abcdefghijklmnopqrstuvwxyz";
         let mut reader = ChunkReader {
             data: data.to_vec(),
@@ -620,18 +622,35 @@ mod tests_primitives {
         assert_eq!(size, 26);
         assert_eq!(digest, *blake3::hash(data).as_bytes());
         assert_eq!(writer.out, data);
+    }
 
-        let mut reader2 = ChunkReader {
+    #[test]
+    fn copy_writer_returns_read_error() {
+        let mut fr = FailingReader;
+        let mut writer = ShortWriter { out: Vec::new() };
+        let err = copy_source_to_writer(&mut fr, &mut writer).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert_eq!(err.to_string(), "read failed");
+        assert!(writer.out.is_empty());
+    }
+
+    #[test]
+    fn copy_writer_stops_after_partial_write_failure() {
+        let data = b"abcdefghijklmnopqrstuvwxyz";
+        let mut reader = ChunkReader {
             data: data.to_vec(),
             pos: 0,
             interrupted: false,
         };
-        let mut fw = FailingWriter { written: 0 };
-        assert!(copy_source_to_writer(&mut reader2, &mut fw).is_err());
-
-        let mut fr = FailingReader;
-        let mut writer3 = ShortWriter { out: Vec::new() };
-        assert!(copy_source_to_writer(&mut fr, &mut writer3).is_err());
+        let mut fw = FailingWriter {
+            written: 0,
+            out: Vec::new(),
+        };
+        let err = copy_source_to_writer(&mut reader, &mut fw).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert_eq!(err.to_string(), "write failed");
+        assert_eq!(fw.out, b"abcd");
+        assert_eq!(fw.written, 4);
     }
 
     #[test]

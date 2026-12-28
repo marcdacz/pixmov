@@ -170,10 +170,45 @@ pub fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Option<TuiKey> {
 /// Shared slot holding the panic hook that was installed before the TUI.
 type PanicHookSlot = Arc<Mutex<Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>>>>;
 
+/// Injectable seam for the terminal operations a TUI session performs, so
+/// startup failure paths can be exercised without a real terminal.
+trait TerminalOps {
+    fn enable_raw(&self) -> io::Result<()>;
+    fn disable_raw(&self) -> io::Result<()>;
+    fn enter_alt_hide(&self) -> io::Result<()>;
+    fn leave_alt_show(&self) -> io::Result<()>;
+}
+
+/// Real terminal operations driving the process terminal through crossterm.
+struct RealTerminalOps;
+
+impl TerminalOps for RealTerminalOps {
+    fn enable_raw(&self) -> io::Result<()> {
+        enable_raw_mode()
+    }
+
+    fn disable_raw(&self) -> io::Result<()> {
+        disable_raw_mode()
+    }
+
+    fn enter_alt_hide(&self) -> io::Result<()> {
+        execute!(io::stdout(), EnterAlternateScreen, Hide)
+    }
+
+    fn leave_alt_show(&self) -> io::Result<()> {
+        execute!(io::stdout(), LeaveAlternateScreen, Show)
+    }
+}
+
+/// Restore the terminal through `ops`, ignoring all errors.
+fn restore_terminal_with(ops: &dyn TerminalOps) {
+    let _ = ops.disable_raw();
+    let _ = ops.leave_alt_show();
+}
+
 /// Restore the terminal to its pre-TUI state, ignoring all errors.
 fn restore_terminal_best_effort() {
-    let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    restore_terminal_with(&RealTerminalOps);
 }
 
 /// Terminal state owned for the lifetime of one TUI session: enters raw mode
@@ -189,6 +224,12 @@ impl TerminalSession {
     /// create the ratatui terminal. On failure the terminal is restored
     /// best-effort and the previous panic hook reinstalled.
     fn enter() -> Result<Self, String> {
+        Self::enter_with(&RealTerminalOps)
+    }
+
+    /// Same as [`Self::enter`], but every terminal operation goes through
+    /// `ops`, letting tests inject failures into the startup sequence.
+    fn enter_with(ops: &dyn TerminalOps) -> Result<Self, String> {
         let previous_hook: PanicHookSlot = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&previous_hook);
         previous_hook
@@ -203,8 +244,8 @@ impl TerminalSession {
             }
         }));
         let entered = (|| -> Result<Terminal<CrosstermBackend<Stdout>>, String> {
-            enable_raw_mode().map_err(|err| err.to_string())?;
-            execute!(io::stdout(), EnterAlternateScreen, Hide).map_err(|err| err.to_string())?;
+            ops.enable_raw().map_err(|err| err.to_string())?;
+            ops.enter_alt_hide().map_err(|err| err.to_string())?;
             Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|err| err.to_string())
         })();
         match entered {
@@ -213,7 +254,7 @@ impl TerminalSession {
                 previous_hook,
             }),
             Err(err) => {
-                restore_terminal_best_effort();
+                restore_terminal_with(ops);
                 if let Some(previous) = previous_hook
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
@@ -241,6 +282,45 @@ impl Drop for TerminalSession {
     }
 }
 
+/// Injectable seam for drawing one UI frame, so the event loop can be
+/// exercised without a real terminal.
+trait UiSession {
+    /// Draw the current application state into one frame.
+    fn draw(&mut self, app: &mut TuiApp) -> Result<(), String>;
+}
+
+impl UiSession for TerminalSession {
+    fn draw(&mut self, app: &mut TuiApp) -> Result<(), String> {
+        self.terminal
+            .draw(|frame| draw(frame, app))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Injectable seam for reading user input, so the event loop can be exercised
+/// without a real terminal.
+trait UiInput {
+    /// Wait up to `timeout` for an event; `Ok(true)` means one is pending.
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
+
+    /// Read one pending input event.
+    fn read(&mut self) -> io::Result<Event>;
+}
+
+/// Real input source forwarding to crossterm events.
+struct CrosstermInput;
+
+impl UiInput for CrosstermInput {
+    fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
+        event::poll(timeout)
+    }
+
+    fn read(&mut self) -> io::Result<Event> {
+        event::read()
+    }
+}
+
 /// Fold all currently pending worker events into `app` and refresh the
 /// dropped-event counter from the shared drop count.
 fn drain_events(
@@ -258,47 +338,35 @@ fn drain_events(
     app.dropped_events = dropped.load(Ordering::Relaxed) as u64;
 }
 
-/// Run `prepared` interactively: a worker thread executes the run and pushes
-/// events to the TUI, while this thread polls input, folds events into the
-/// application state, and redraws. Returns the run result plus any report
-/// footer write error. The terminal is restored before returning, on every
-/// path; input, draw, and read failures cancel the run and abort.
-pub fn run_tui(
-    prepared: &PreparedRun,
-    provider: &(dyn MetadataProvider + Send + Sync),
+/// Run the TUI event loop to completion: `worker` executes the prepared run
+/// on a scoped thread and pushes events over the channels created here, while
+/// this thread polls input through `input`, folds events into `app`, and
+/// redraws through `session`. `session` is taken by value so it drops, and
+/// restores the terminal, on both the Ok and Err paths. Input, draw, and read
+/// failures cancel the run and abort. Returns the run result plus any report
+/// footer write error.
+fn run_ui_loop<S, W>(
+    mut session: S,
+    input: &mut dyn UiInput,
     cancel: &AtomicBool,
-    log_file: Option<File>,
-) -> Result<(RunResult, Option<String>), String> {
+    mut app: TuiApp,
+    worker: W,
+) -> Result<(RunResult, Option<String>), String>
+where
+    S: UiSession,
+    W: FnOnce(
+            SyncSender<TuiEvent>,
+            Sender<TuiEvent>,
+            Arc<AtomicUsize>,
+        ) -> (RunResult, Option<String>)
+        + Send,
+{
     let (tx, rx) = mpsc::sync_channel(UI_CHANNEL_CAPACITY);
     let (priority_tx, prx) = mpsc::channel();
     let dropped = Arc::new(AtomicUsize::new(0));
-    let mut app = TuiApp::new(TuiConfig {
-        version: pixmov_core::version().to_string(),
-        source: prepared.source_root.clone(),
-        destination: prepared.destination_root.clone(),
-        dry_run: prepared.dry_run,
-        operation: prepared.mode,
-    });
-    let mut session = TerminalSession::enter()?;
-    let outcome = std::thread::scope(|scope| -> Result<(RunResult, Option<String>), String> {
+    std::thread::scope(|scope| -> Result<(RunResult, Option<String>), String> {
         let dropped_worker = Arc::clone(&dropped);
-        let handle = scope.spawn(move || {
-            let mut sink = WorkerSink {
-                tx,
-                priority_tx,
-                dropped: dropped_worker,
-                log_file,
-                log_level: prepared.log_level,
-            };
-            let result = execute(prepared, provider, &mut sink, cancel);
-            let mut footer_error = None;
-            if result.report_write_error.is_none() {
-                if let Err(err) = sink.write_footer(&result.summary) {
-                    footer_error = Some(err.to_string());
-                }
-            }
-            (result, footer_error)
-        });
+        let handle = scope.spawn(move || worker(tx, priority_tx, dropped_worker));
         let mut dirty = true;
         let mut last_draw = Instant::now();
         let mut exit_requested = false;
@@ -306,9 +374,9 @@ pub fn run_tui(
             drain_events(&mut app, &prx, &rx, &dropped);
             app.tick(Instant::now());
             if dirty || last_draw.elapsed() >= DRAW_INTERVAL {
-                if let Err(err) = session.terminal.draw(|frame| draw(frame, &mut app)) {
+                if let Err(err) = session.draw(&mut app) {
                     cancel.store(true, Ordering::SeqCst);
-                    return Err(err.to_string());
+                    return Err(err);
                 }
                 dirty = false;
                 last_draw = Instant::now();
@@ -316,11 +384,11 @@ pub fn run_tui(
             if handle.is_finished() {
                 break;
             }
-            if event::poll(POLL_TIMEOUT).map_err(|err| {
+            if input.poll(POLL_TIMEOUT).map_err(|err| {
                 cancel.store(true, Ordering::SeqCst);
                 err.to_string()
             })? {
-                match event::read().map_err(|err| {
+                match input.read().map_err(|err| {
                     cancel.store(true, Ordering::SeqCst);
                     err.to_string()
                 })? {
@@ -355,13 +423,54 @@ pub fn run_tui(
             .map_err(|_| "TUI worker panicked".to_string())?;
         app.finish(&result.summary);
         app.tick(Instant::now());
-        session
-            .terminal
-            .draw(|frame| draw(frame, &mut app))
-            .map_err(|err| err.to_string())?;
+        session.draw(&mut app)?;
         Ok((result, footer_error))
+    })
+}
+
+/// Run `prepared` interactively: a worker thread executes the run and pushes
+/// events to the TUI, while this thread polls input, folds events into the
+/// application state, and redraws. Returns the run result plus any report
+/// footer write error. The terminal is restored before returning, on every
+/// path; input, draw, and read failures cancel the run and abort.
+pub fn run_tui(
+    prepared: &PreparedRun,
+    provider: &(dyn MetadataProvider + Send + Sync),
+    cancel: &AtomicBool,
+    log_file: Option<File>,
+) -> Result<(RunResult, Option<String>), String> {
+    let app = TuiApp::new(TuiConfig {
+        version: pixmov_core::version().to_string(),
+        source: prepared.source_root.clone(),
+        destination: prepared.destination_root.clone(),
+        dry_run: prepared.dry_run,
+        operation: prepared.mode,
     });
-    outcome
+    let session = TerminalSession::enter()?;
+    let mut input = CrosstermInput;
+    run_ui_loop(
+        session,
+        &mut input,
+        cancel,
+        app,
+        move |tx, priority_tx, dropped| {
+            let mut sink = WorkerSink {
+                tx,
+                priority_tx,
+                dropped,
+                log_file,
+                log_level: prepared.log_level,
+            };
+            let result = execute(prepared, provider, &mut sink, cancel);
+            let mut footer_error = None;
+            if result.report_write_error.is_none() {
+                if let Err(err) = sink.write_footer(&result.summary) {
+                    footer_error = Some(err.to_string());
+                }
+            }
+            (result, footer_error)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -375,7 +484,7 @@ mod tests {
         Timings,
     };
     use std::io::Read;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc::Receiver;
 
     type Bundle = (
@@ -624,5 +733,320 @@ mod tests {
         assert!(content.starts_with("End: "));
         assert!(content.contains("Status: completed"));
         assert!(content.ends_with('\n'));
+    }
+
+    /// Fake terminal operations recording each call name in a shared log;
+    /// `fail_enter_alt_hide` makes the alternate-screen entry fail.
+    struct FakeTerminalOps {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        fail_enter_alt_hide: bool,
+    }
+
+    impl FakeTerminalOps {
+        fn new(fail_enter_alt_hide: bool) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                fail_enter_alt_hide,
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl TerminalOps for FakeTerminalOps {
+        fn enable_raw(&self) -> io::Result<()> {
+            self.calls.lock().unwrap().push("enable_raw");
+            Ok(())
+        }
+
+        fn disable_raw(&self) -> io::Result<()> {
+            self.calls.lock().unwrap().push("disable_raw");
+            Ok(())
+        }
+
+        fn enter_alt_hide(&self) -> io::Result<()> {
+            self.calls.lock().unwrap().push("enter_alt_hide");
+            if self.fail_enter_alt_hide {
+                Err(io::Error::other("simulated alternate-screen failure"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn leave_alt_show(&self) -> io::Result<()> {
+            self.calls.lock().unwrap().push("leave_alt_show");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn terminal_session_startup_failure_after_raw_mode_restores_terminal_and_panic_hook() {
+        let old_hook = std::panic::take_hook();
+        let sentinel_fired = Arc::new(AtomicBool::new(false));
+        let probe_flag = Arc::clone(&sentinel_fired);
+        std::panic::set_hook(Box::new(move |_: &std::panic::PanicHookInfo<'_>| {
+            probe_flag.store(true, Ordering::SeqCst);
+        }));
+
+        let fake = FakeTerminalOps::new(true);
+        let outcome = TerminalSession::enter_with(&fake);
+        let probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic!("panic hook probe");
+        }));
+
+        // Reinstate the original hook before asserting, so this test leaves
+        // global panic-hook state untouched even when an assertion fails.
+        std::panic::set_hook(old_hook);
+
+        let err = match outcome {
+            Ok(_) => panic!("startup should fail after raw mode is enabled"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("simulated alternate-screen failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "enable_raw",
+                "enter_alt_hide",
+                "disable_raw",
+                "leave_alt_show"
+            ]
+        );
+        assert!(probe.is_err(), "panic probe should have panicked");
+        assert!(
+            sentinel_fired.load(Ordering::SeqCst),
+            "the previous panic hook should have been reinstated"
+        );
+    }
+
+    /// Fake UI session counting draws; on drop it restores the terminal
+    /// through the shared restore helper, so restoration is observable when
+    /// `run_ui_loop` consumes and drops the session.
+    struct FakeUiSession {
+        ops: FakeTerminalOps,
+        draws: Arc<AtomicUsize>,
+    }
+
+    impl UiSession for FakeUiSession {
+        fn draw(&mut self, _app: &mut TuiApp) -> Result<(), String> {
+            self.draws.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeUiSession {
+        fn drop(&mut self) {
+            restore_terminal_with(&self.ops);
+        }
+    }
+
+    /// Input fake whose poll always fails.
+    struct PollErrorInput {
+        polls: usize,
+    }
+
+    impl UiInput for PollErrorInput {
+        fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+            self.polls += 1;
+            Err(io::Error::other("simulated poll failure"))
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            Err(io::Error::other("read after failed poll"))
+        }
+    }
+
+    /// Input fake whose poll always reports a pending event and whose read
+    /// always fails.
+    struct ReadErrorInput {
+        polls: usize,
+        reads: usize,
+    }
+
+    impl UiInput for ReadErrorInput {
+        fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+            self.polls += 1;
+            Ok(true)
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            self.reads += 1;
+            Err(io::Error::other("simulated read failure"))
+        }
+    }
+
+    /// Build a worker closure that records its start, waits (bounded by two
+    /// seconds) for `cancel` to flip, records the cancel value it observed,
+    /// and then returns a valid interrupted run result.
+    fn controlled_worker(
+        cancel: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+        observed_cancel: Arc<AtomicBool>,
+    ) -> impl FnOnce(
+        SyncSender<TuiEvent>,
+        Sender<TuiEvent>,
+        Arc<AtomicUsize>,
+    ) -> (RunResult, Option<String>)
+           + Send {
+        move |_tx, _priority_tx, _dropped| {
+            started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            observed_cancel.store(cancel.load(Ordering::SeqCst), Ordering::SeqCst);
+            let now = Utc::now();
+            let summary = RunSummary {
+                status: RunStatus::Interrupted,
+                dry_run: false,
+                operation: OperationMode::Copy,
+                counters: RunCounters::default(),
+                diagnostics: IndexDiagnostics::default(),
+                timings: Timings::default(),
+                started_at: now,
+                finished_at: now,
+            };
+            (
+                RunResult {
+                    summary,
+                    report_write_error: None,
+                },
+                None,
+            )
+        }
+    }
+
+    fn test_app() -> TuiApp {
+        TuiApp::new(TuiConfig {
+            version: "0.1.0".to_string(),
+            source: PathBuf::from("/src"),
+            destination: PathBuf::from("/dst"),
+            dry_run: false,
+            operation: OperationMode::Copy,
+        })
+    }
+
+    #[test]
+    fn run_tui_poll_error_cancels_active_worker_and_restores_terminal() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker = controlled_worker(
+            Arc::clone(&cancel),
+            Arc::clone(&started),
+            Arc::clone(&observed_cancel),
+        );
+
+        let draws = Arc::new(AtomicUsize::new(0));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = FakeUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+        };
+        let mut input = PollErrorInput { polls: 0 };
+
+        let start = Instant::now();
+        let outcome = run_ui_loop(session, &mut input, cancel.as_ref(), test_app(), worker);
+        let elapsed = start.elapsed();
+
+        match outcome {
+            Ok(_) => panic!("a poll failure must abort the event loop"),
+            Err(err) => assert!(
+                err.contains("simulated poll failure"),
+                "unexpected error: {err}"
+            ),
+        }
+        assert!(input.polls >= 1, "the loop must attempt a poll");
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "a poll failure must set cancel"
+        );
+        assert!(
+            started.load(Ordering::SeqCst),
+            "the worker thread must have started"
+        );
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "the worker must observe the cancellation"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the worker must terminate promptly after cancel, took {elapsed:?}"
+        );
+        assert!(
+            draws.load(Ordering::SeqCst) >= 1,
+            "at least one frame must be drawn before aborting"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_tui_read_error_cancels_active_worker_and_restores_terminal() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker = controlled_worker(
+            Arc::clone(&cancel),
+            Arc::clone(&started),
+            Arc::clone(&observed_cancel),
+        );
+
+        let draws = Arc::new(AtomicUsize::new(0));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = FakeUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+        };
+        let mut input = ReadErrorInput { polls: 0, reads: 0 };
+
+        let start = Instant::now();
+        let outcome = run_ui_loop(session, &mut input, cancel.as_ref(), test_app(), worker);
+        let elapsed = start.elapsed();
+
+        match outcome {
+            Ok(_) => panic!("a read failure must abort the event loop"),
+            Err(err) => assert!(
+                err.contains("simulated read failure"),
+                "unexpected error: {err}"
+            ),
+        }
+        assert!(input.polls >= 1, "the loop must poll before reading");
+        assert!(input.reads >= 1, "the loop must attempt a read");
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "a read failure must set cancel"
+        );
+        assert!(
+            started.load(Ordering::SeqCst),
+            "the worker thread must have started"
+        );
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "the worker must observe the cancellation"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the worker must terminate promptly after cancel, took {elapsed:?}"
+        );
+        assert!(
+            draws.load(Ordering::SeqCst) >= 1,
+            "at least one frame must be drawn before aborting"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
     }
 }

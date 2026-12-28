@@ -451,27 +451,67 @@ mod tests_hash {
         let dir = tempdir().unwrap();
         let src = write_file(dir.path(), "src.bin", b"abcdef");
 
-        let dst = write_file(dir.path(), "dst_same.bin", b"abcdef");
-        let cmp = compare_files(&src, &dst).unwrap();
+        let dst_same = write_file(dir.path(), "dst_same.bin", b"abcdef");
+        let cmp = compare_files(&src, &dst_same).unwrap();
         assert!(cmp.equal);
         assert_eq!(cmp.source_bytes_read, 6);
         assert_eq!(cmp.destination_bytes_read, 6);
 
-        let dst = write_file(dir.path(), "dst_diff.bin", b"abcdeg");
-        assert!(!compare_files(&src, &dst).unwrap().equal);
+        let dst_diff = write_file(dir.path(), "dst_diff.bin", b"abcdeg");
+        let cmp_diff = compare_files(&src, &dst_diff).unwrap();
+        assert!(!cmp_diff.equal);
+        assert_eq!(cmp_diff.source_bytes_read, 6);
+        assert_eq!(cmp_diff.destination_bytes_read, 6);
 
-        let dst = write_file(dir.path(), "dst_short.bin", b"abc");
-        assert!(!compare_files(&src, &dst).unwrap().equal);
+        let dst_short = write_file(dir.path(), "dst_short.bin", b"abc");
+        let cmp_short = compare_files(&src, &dst_short).unwrap();
+        assert!(!cmp_short.equal);
+        assert_eq!(cmp_short.source_bytes_read, 6);
+        assert_eq!(cmp_short.destination_bytes_read, 3);
 
         let empty_src = write_file(dir.path(), "empty_src.bin", b"");
         let empty_dst = write_file(dir.path(), "empty_dst.bin", b"");
-        let cmp = compare_files(&empty_src, &empty_dst).unwrap();
-        assert!(cmp.equal);
-        assert_eq!(cmp.source_bytes_read, 0);
-        assert_eq!(cmp.destination_bytes_read, 0);
+        let cmp_empty = compare_files(&empty_src, &empty_dst).unwrap();
+        assert!(cmp_empty.equal);
+        assert_eq!(cmp_empty.source_bytes_read, 0);
+        assert_eq!(cmp_empty.destination_bytes_read, 0);
 
         let missing = dir.path().join("missing_src.bin");
         assert!(compare_files(&missing, &src).is_err());
+
+        // Buffer-boundary cases: two full compare chunks plus a 17-byte tail.
+        let b = HASH_BUFFER_SIZE;
+        let n = 2 * b + 17;
+        let pattern: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+
+        // Equal files across buffer boundaries: the trailing chunk is read on
+        // both sides, proving the comparison runs to EOF on both files.
+        let boundary_src = write_file(dir.path(), "boundary_src.bin", &pattern);
+        let boundary_dst = write_file(dir.path(), "boundary_dst.bin", &pattern);
+        let cmp_boundary = compare_files(&boundary_src, &boundary_dst).unwrap();
+        assert!(cmp_boundary.equal);
+        assert_eq!(cmp_boundary.source_bytes_read, n as u64);
+        assert_eq!(cmp_boundary.destination_bytes_read, n as u64);
+
+        // Difference inside the second chunk: comparison stops at the differing
+        // chunk, so the trailing 17-byte chunk is never read.
+        let mut flipped = pattern.clone();
+        flipped[b + 10] ^= 0xFF;
+        let boundary_flipped = write_file(dir.path(), "boundary_flipped.bin", &flipped);
+        let cmp_flipped = compare_files(&boundary_src, &boundary_flipped).unwrap();
+        assert!(!cmp_flipped.equal);
+        assert_eq!(cmp_flipped.source_bytes_read, (2 * b) as u64);
+        assert_eq!(cmp_flipped.destination_bytes_read, (2 * b) as u64);
+
+        // Destination ends after a shared prefix spanning chunks (two full
+        // chunks plus 5 bytes of the third chunk): the final read lengths
+        // differ, so both counts include that partial chunk.
+        let prefix_len = 2 * b + 5;
+        let boundary_prefix = write_file(dir.path(), "boundary_prefix.bin", &pattern[..prefix_len]);
+        let cmp_prefix = compare_files(&boundary_src, &boundary_prefix).unwrap();
+        assert!(!cmp_prefix.equal);
+        assert_eq!(cmp_prefix.source_bytes_read, n as u64);
+        assert_eq!(cmp_prefix.destination_bytes_read, prefix_len as u64);
     }
 }
 

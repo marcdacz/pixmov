@@ -3,21 +3,11 @@
 //! so the RAW extension validation, metadata/date capture, and destination
 //! extension path are exercised with real ExifTool.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/formats")
-        .join(rel)
-}
-
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use common::{find_event, format_fixture, json_lines, run};
 
 #[test]
 fn raw_extension_imports_with_exif_metadata() {
@@ -26,7 +16,7 @@ fn raw_extension_imports_with_exif_metadata() {
     let card = root.join("card");
     let dest = root.join("Events");
     std::fs::create_dir(&card).unwrap();
-    std::fs::copy(fixture("photo_exif.tif"), card.join("DSC_0001.NEF")).unwrap();
+    std::fs::copy(format_fixture("photo_exif.tif"), card.join("DSC_0001.NEF")).unwrap();
 
     let out = run(&[
         card.to_str().unwrap(),
@@ -41,15 +31,8 @@ fn raw_extension_imports_with_exif_metadata() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let item = events
-        .iter()
-        .find(|e| e["type"] == "item")
-        .expect("item event");
+    let events = json_lines(&String::from_utf8_lossy(&out.stdout));
+    let item = find_event(&events, "item").expect("item event");
     assert_eq!(item["source"], serde_json::json!("DSC_0001.NEF"));
     assert_eq!(item["status"], serde_json::json!("copy"));
     let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.nef";
@@ -57,7 +40,7 @@ fn raw_extension_imports_with_exif_metadata() {
     assert_eq!(item["provenance"], serde_json::json!("exif-original"));
     assert_eq!(
         std::fs::read(dest.join(target)).unwrap(),
-        std::fs::read(fixture("photo_exif.tif")).unwrap()
+        std::fs::read(format_fixture("photo_exif.tif")).unwrap()
     );
     // Source remains untouched.
     assert!(card.join("DSC_0001.NEF").exists());
