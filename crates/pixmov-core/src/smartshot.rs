@@ -691,6 +691,22 @@ fn score_face(
     }
 }
 
+/// Build a technical-fallback result: keep the basic technical score and
+/// reasons, append the fallback reason, and scale confidence down by
+/// `confidence_scale` (clamped to `[0.0, 1.0]`). Used whenever smart face
+/// analysis cannot score any face.
+fn technical_fallback(basic: &BasicScore, confidence_scale: f64, reason: &str) -> SmartAnalysis {
+    let mut reasons = basic.reasons.clone();
+    reasons.push(reason.to_string());
+    SmartAnalysis {
+        score: basic.score,
+        confidence: (basic.confidence * confidence_scale).clamp(0.0, 1.0),
+        reasons,
+        faces: 0,
+        face_details: Vec::new(),
+    }
+}
+
 /// Score the detected faces of a frame through the shared face-mesh pipeline.
 ///
 /// Each face is cropped with `crop_face` and scored by `mesh_face`, which
@@ -710,15 +726,11 @@ where
     F: FnMut(&[[f32; 3]]) -> Result<(f32, Vec<[f32; 3]>), String>,
 {
     if faces.is_empty() {
-        let mut reasons = basic.reasons.clone();
-        reasons.push("no faces detected; technical fallback".to_string());
-        return Ok(SmartAnalysis {
-            score: basic.score,
-            confidence: (basic.confidence * 0.8).clamp(0.0, 1.0),
-            reasons,
-            faces: 0,
-            face_details: Vec::new(),
-        });
+        return Ok(technical_fallback(
+            basic,
+            0.8,
+            "no faces detected; technical fallback",
+        ));
     }
 
     let image_pixels = (u64::from(rgb.width()) * u64::from(rgb.height())) as f32;
@@ -743,15 +755,11 @@ where
 
     if scored.is_empty() {
         // Faces were detected but none had confident landmarks.
-        let mut reasons = basic.reasons.clone();
-        reasons.push("no confident face landmarks; technical fallback".to_string());
-        return Ok(SmartAnalysis {
-            score: basic.score,
-            confidence: (basic.confidence * 0.7).clamp(0.0, 1.0),
-            reasons,
-            faces: 0,
-            face_details: Vec::new(),
-        });
+        return Ok(technical_fallback(
+            basic,
+            0.7,
+            "no confident face landmarks; technical fallback",
+        ));
     }
 
     // Primary faces: large relative to the biggest face and to the frame.
@@ -760,15 +768,11 @@ where
     let primary: Vec<&ScoredFace> = scored.iter().filter(|s| s.area >= min_area).collect();
     if primary.is_empty() {
         // Every face is too small to be a primary subject.
-        let mut reasons = basic.reasons.clone();
-        reasons.push("no confident face landmarks; technical fallback".to_string());
-        return Ok(SmartAnalysis {
-            score: basic.score,
-            confidence: (basic.confidence * 0.7).clamp(0.0, 1.0),
-            reasons,
-            faces: 0,
-            face_details: Vec::new(),
-        });
+        return Ok(technical_fallback(
+            basic,
+            0.7,
+            "no confident face landmarks; technical fallback",
+        ));
     }
 
     let avg_score = primary.iter().map(|s| s.quality.score).sum::<f64>() / primary.len() as f64;

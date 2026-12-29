@@ -9,11 +9,9 @@
 //! [`TerminalSession`], which also installs a panic hook that restores the
 //! terminal.
 
-#![allow(dead_code)]
-
 use std::{
     fs::File,
-    io::{self, Stdout, Write},
+    io::{self, Stdout},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Sender, SyncSender, TrySendError},
@@ -34,9 +32,7 @@ use pixmov_core::{
     config::LogLevel,
     engine::{execute, EventSink, PreparedRun, RunResult},
     metadata::MetadataProvider,
-    report::{
-        format_report_footer, BestShotRecord, ItemRecord, RunErrorRecord, RunPhase, RunSummary,
-    },
+    report::{BestShotRecord, ItemRecord, RunErrorRecord, RunPhase, RunSummary},
 };
 
 use super::{
@@ -66,26 +62,12 @@ pub(crate) struct WorkerSink {
 impl WorkerSink {
     /// Append one report line to the log file, flushing after each write.
     fn write_report_line(&mut self, line: &str, allowed: bool) -> io::Result<()> {
-        if !allowed {
-            return Ok(());
-        }
-        if let Some(file) = &mut self.log_file {
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+        crate::report_writer::write_report_line(&mut self.log_file, line, allowed)
     }
 
     /// Append the run summary footer to the log file, flushing after the write.
     fn write_footer(&mut self, summary: &RunSummary) -> io::Result<()> {
-        if let Some(file) = &mut self.log_file {
-            let footer = format_report_footer(summary);
-            file.write_all(footer.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+        crate::report_writer::write_footer(&mut self.log_file, summary)
     }
 }
 
@@ -661,6 +643,24 @@ mod tests {
         sink2.on_item(&transferred()).unwrap();
         assert!(matches!(rx2.try_recv(), Ok(TuiEvent::Item(_))));
         assert!(read_file(hidden.path()).is_empty());
+    }
+
+    #[test]
+    fn drain_events_publishes_dropped_count_to_app() {
+        // A capacity-1 bounded channel delivers the first item and counts
+        // the two later full-channel sends as drops. drain_events must fold
+        // the delivered item into the app and publish the drop count so the
+        // displayed dropped counter reflects the shared atomic.
+        let (mut sink, rx, prx, dropped) = make_sink(1, LogLevel::Info, None);
+        for _ in 0..3 {
+            sink.on_item(&transferred()).unwrap();
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        let mut app = test_app();
+        drain_events(&mut app, &prx, &rx, &dropped);
+        assert_eq!(app.dropped_events, 2);
+        assert_eq!(app.activity.len(), 1);
+        assert_eq!(app.counters.scanned, 1);
     }
 
     #[test]

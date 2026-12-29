@@ -469,19 +469,12 @@ impl Index {
     }
 
     /// Shared access to the underlying SQLite connection.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
 
-    /// Mutable access to the underlying SQLite connection.
-    #[allow(dead_code)]
-    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
-    }
-
     /// Take and clear the pending-rebuild flag recorded at open time.
-    #[allow(dead_code)]
     pub(crate) fn take_rebuild_pending(&mut self) -> bool {
         std::mem::take(&mut self.rebuild_pending)
     }

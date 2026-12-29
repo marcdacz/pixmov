@@ -245,6 +245,42 @@ fn verify_candidate_match(
     }
 }
 
+/// Shared candidate match decision used by both discovery loops in
+/// [`check_duplicate`]: when the candidate digest equals the source digest
+/// and [`verify_candidate_match`] confirms the match, flush any pending
+/// digest writes first so the caller's early duplicate return persists them.
+/// Returns `Ok(false)` when the digests differ or strict verification finds
+/// unequal bytes.
+#[allow(clippy::too_many_arguments)]
+fn candidate_matches_source(
+    index: &mut Index,
+    pending: &mut Vec<(PathBuf, FileSignature, [u8; 32])>,
+    source_path: &Path,
+    source_signature: &FileSignature,
+    candidate_abs: &Path,
+    candidate_sig: &FileSignature,
+    candidate_digest: [u8; 32],
+    source_digest: [u8; 32],
+    verify_duplicates: bool,
+    diagnostics: &mut IndexDiagnostics,
+) -> Result<bool, DuplicateError> {
+    if candidate_digest != source_digest {
+        return Ok(false);
+    }
+    if verify_candidate_match(
+        source_path,
+        source_signature,
+        candidate_abs,
+        candidate_sig,
+        verify_duplicates,
+        diagnostics,
+    )? {
+        flush_pending(index, pending)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Check whether `source_path` duplicates any file already in the destination.
 ///
 /// The size prefilter runs first: when no indexed file shares the source's
@@ -334,18 +370,18 @@ pub fn check_duplicate(
             }
             digest
         };
-        if candidate_digest != source_digest {
-            continue;
-        }
-        if verify_candidate_match(
+        if candidate_matches_source(
+            index,
+            &mut pending,
             source_path,
             source_signature,
             &candidate_abs,
             &current_sig,
+            candidate_digest,
+            source_digest,
             verify_duplicates,
             diagnostics,
         )? {
-            flush_pending(index, &mut pending)?;
             return Ok(DuplicateOutcome::Duplicate { existing: relative });
         }
         // Strict compare unequal: not a duplicate after all.
@@ -383,18 +419,18 @@ pub fn check_duplicate(
         if pending.len() >= DIGEST_BATCH {
             flush_pending(index, &mut pending)?;
         }
-        if candidate_digest != source_digest {
-            continue;
-        }
-        if verify_candidate_match(
+        if candidate_matches_source(
+            index,
+            &mut pending,
             source_path,
             source_signature,
             &candidate_abs,
             &current_sig,
+            candidate_digest,
+            source_digest,
             verify_duplicates,
             diagnostics,
         )? {
-            flush_pending(index, &mut pending)?;
             return Ok(DuplicateOutcome::Duplicate { existing: relative });
         }
     }
@@ -699,6 +735,50 @@ mod tests_cold {
     }
 
     #[test]
+    fn uncached_early_duplicate_return_persists_pending_digests() {
+        let dest = tempdir().unwrap();
+        fs::write(dest.path().join("a.bin"), b"aaaa").unwrap();
+        fs::write(dest.path().join("b.bin"), b"bbbb").unwrap();
+
+        let mut idx = Index::open_in_memory().unwrap();
+        // Index the .bin candidates directly: scan_destination only indexes
+        // recognized media extensions, while this test targets the uncached
+        // duplicate loop regardless of file naming.
+        let entries = ["a.bin", "b.bin"]
+            .iter()
+            .map(|name| crate::scan::DestinationEntry {
+                relative_path: PathBuf::from(name),
+                signature: signature_of_regular_file(&dest.path().join(name)).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        idx.reconcile(&entries, false).unwrap();
+
+        let srcdir = tempdir().unwrap();
+        let source = srcdir.path().join("s.bin");
+        fs::write(&source, b"bbbb").unwrap();
+        let sig = signature_of_regular_file(&source).unwrap();
+        let mut diag = IndexDiagnostics::default();
+
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("b.bin")
+            }
+        );
+        assert_eq!(diag.source_hash_bytes_read, 4);
+        assert_eq!(diag.destination_hash_bytes_read, 8);
+        assert_eq!(diag.destination_digests_computed, 2);
+        // a.bin's digest was still pending when b.bin matched the source: the
+        // early duplicate return must have flushed both computed digests.
+        let row_a = idx.row_for_path(Path::new("a.bin")).unwrap().unwrap();
+        assert_eq!(row_a.digest, Some(*blake3::hash(b"aaaa").as_bytes()));
+        let row_b = idx.row_for_path(Path::new("b.bin")).unwrap().unwrap();
+        assert_eq!(row_b.digest, Some(*blake3::hash(b"bbbb").as_bytes()));
+    }
+
+    #[test]
     fn cold_unique_hashes_all_uncached_then_warm() {
         let dest = tempdir().unwrap();
         fs::write(dest.path().join("a.jpg"), b"aaaa").unwrap();
@@ -860,6 +940,61 @@ mod tests_stale {
         let row = idx.row_for_path(Path::new("x.jpg")).unwrap().unwrap();
         assert_eq!(row.signature, new_sig);
         assert_eq!(row.digest, Some(*blake3::hash(b"old!").as_bytes()));
+    }
+
+    #[test]
+    fn cached_duplicate_match_flushes_recomputed_pending_digest() {
+        let dest = tempdir().unwrap();
+        fs::write(dest.path().join("x.bin"), b"src").unwrap();
+        fs::write(dest.path().join("y.bin"), b"src").unwrap();
+
+        let mut idx = Index::open_in_memory().unwrap();
+        // Index the .bin candidates directly: scan_destination only indexes
+        // recognized media extensions, while this test targets the cached
+        // duplicate loop regardless of file naming.
+        let entries = ["x.bin", "y.bin"]
+            .iter()
+            .map(|name| crate::scan::DestinationEntry {
+                relative_path: PathBuf::from(name),
+                signature: signature_of_regular_file(&dest.path().join(name)).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        idx.reconcile(&entries, false).unwrap();
+        let d_src = *blake3::hash(b"src").as_bytes();
+        for name in ["x.bin", "y.bin"] {
+            let row = idx.row_for_path(Path::new(name)).unwrap().unwrap();
+            idx.cache_digest(Path::new(name), &row.signature, &d_src)
+                .unwrap();
+        }
+        // x.bin changes after inventory, so its cached signature is stale and
+        // the cached-digest loop must recompute it before accepting a match.
+        fs::write(dest.path().join("x.bin"), b"diff").unwrap();
+        let new_x_sig = signature_of_regular_file(&dest.path().join("x.bin")).unwrap();
+
+        let srcdir = tempdir().unwrap();
+        let source = srcdir.path().join("s.bin");
+        fs::write(&source, b"src").unwrap();
+        let sig = signature_of_regular_file(&source).unwrap();
+        let mut diag = IndexDiagnostics::default();
+
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Duplicate {
+                existing: PathBuf::from("y.bin")
+            }
+        );
+        assert_eq!(diag.source_hash_bytes_read, 3);
+        assert_eq!(diag.destination_hash_bytes_read, 4);
+        assert_eq!(diag.destination_digests_computed, 1);
+        // x.bin's recomputed digest was held in pending while y.bin matched:
+        // the early duplicate return must have persisted it.
+        let row_x = idx.row_for_path(Path::new("x.bin")).unwrap().unwrap();
+        assert_eq!(row_x.digest, Some(*blake3::hash(b"diff").as_bytes()));
+        assert_eq!(row_x.signature, new_x_sig);
+        let row_y = idx.row_for_path(Path::new("y.bin")).unwrap().unwrap();
+        assert_eq!(row_y.digest, Some(d_src));
     }
 
     #[test]

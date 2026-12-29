@@ -1227,6 +1227,45 @@ mod test_hooks {
     }
 }
 
+/// Why source digest acquisition failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceDigestError {
+    /// The source file changed after hashing: its revalidated signature no
+    /// longer matches the expected signature.
+    Changed,
+    /// The source file could not be hashed or revalidated.
+    Read(String),
+}
+
+/// Determine the source digest for a transfer: return `preflight_digest`
+/// unchanged when provided, otherwise hash `source_abs` with BLAKE3, count
+/// the bytes read, and re-check the source signature so a file that changed
+/// mid-run is rejected.
+///
+/// The `source_hash_bytes_read` diagnostic is only incremented when hashing
+/// actually happens (never for a provided preflight digest).
+fn source_digest_for_transfer(
+    state: &mut EngineState<'_>,
+    source_abs: &Path,
+    source_sig: &FileSignature,
+    preflight_digest: Option<[u8; 32]>,
+) -> Result<[u8; 32], SourceDigestError> {
+    match preflight_digest {
+        Some(d) => Ok(d),
+        None => match hash_file(source_abs) {
+            Ok((d, bytes)) => {
+                state.diagnostics.source_hash_bytes_read += bytes;
+                match signature_of_regular_file(source_abs) {
+                    Ok(s) if s == *source_sig => Ok(d),
+                    Ok(_) => Err(SourceDigestError::Changed),
+                    Err(e) => Err(SourceDigestError::Read(e.to_string())),
+                }
+            }
+            Err(e) => Err(SourceDigestError::Read(e.to_string())),
+        },
+    }
+}
+
 /// Plan one item during a dry run: validate the rendered target's parents,
 /// reserve a free target name, determine the source digest (hashing the file
 /// when no preflight digest is available and re-checking the source
@@ -1282,46 +1321,29 @@ fn plan_dry_run(
     };
     // Determine the source digest. When hashing ourselves, re-check the
     // source signature so a file that changed mid-plan is rejected.
-    let digest = match preflight_digest {
-        Some(d) => d,
-        None => match hash_file(source_abs) {
-            Ok((d, bytes)) => {
-                state.diagnostics.source_hash_bytes_read += bytes;
-                match signature_of_regular_file(source_abs) {
-                    Ok(s) if s == *source_sig => d,
-                    Ok(_) => {
-                        return emit_failed(
-                            state,
-                            source_relative,
-                            "SOURCE_CHANGED",
-                            format!(
-                                "Source file changed during dry-run planning: {}",
-                                source_abs.display()
-                            ),
-                            source_sig.size_bytes,
-                        )
-                    }
-                    Err(e) => {
-                        return emit_failed(
-                            state,
-                            source_relative,
-                            "SOURCE_READ_FAILED",
-                            e.to_string(),
-                            source_sig.size_bytes,
-                        )
-                    }
-                }
-            }
-            Err(e) => {
-                return emit_failed(
-                    state,
-                    source_relative,
-                    "SOURCE_READ_FAILED",
-                    e.to_string(),
-                    source_sig.size_bytes,
-                )
-            }
-        },
+    let digest = match source_digest_for_transfer(state, source_abs, source_sig, preflight_digest) {
+        Ok(d) => d,
+        Err(SourceDigestError::Changed) => {
+            return emit_failed(
+                state,
+                source_relative,
+                "SOURCE_CHANGED",
+                format!(
+                    "Source file changed during dry-run planning: {}",
+                    source_abs.display()
+                ),
+                source_sig.size_bytes,
+            )
+        }
+        Err(SourceDigestError::Read(message)) => {
+            return emit_failed(
+                state,
+                source_relative,
+                "SOURCE_READ_FAILED",
+                message,
+                source_sig.size_bytes,
+            )
+        }
     };
     // Cache the digest under a virtual signature so later items can detect
     // duplicates against planned targets.
@@ -1555,43 +1577,31 @@ fn copy_real(
                 }
                 // Determine the source digest, re-checking the source
                 // signature when hashing ourselves.
-                let source_digest = match preflight_digest {
-                    Some(d) => d,
-                    None => match hash_file(source_abs) {
-                        Ok((d, bytes)) => {
-                            state.diagnostics.source_hash_bytes_read += bytes;
-                            match signature_of_regular_file(source_abs) {
-                                Ok(s) if s == *source_sig => d,
-                                Ok(_) => {
-                                    return emit_failed(
-                                        state,
-                                        source_relative,
-                                        "SOURCE_CHANGED",
-                                        format!("Source file changed: {}", source_abs.display()),
-                                        source_sig.size_bytes,
-                                    )
-                                }
-                                Err(e) => {
-                                    return emit_failed(
-                                        state,
-                                        source_relative,
-                                        "SOURCE_READ_FAILED",
-                                        e.to_string(),
-                                        source_sig.size_bytes,
-                                    )
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return emit_failed(
-                                state,
-                                source_relative,
-                                "SOURCE_READ_FAILED",
-                                e.to_string(),
-                                source_sig.size_bytes,
-                            )
-                        }
-                    },
+                let source_digest = match source_digest_for_transfer(
+                    state,
+                    source_abs,
+                    source_sig,
+                    preflight_digest,
+                ) {
+                    Ok(d) => d,
+                    Err(SourceDigestError::Changed) => {
+                        return emit_failed(
+                            state,
+                            source_relative,
+                            "SOURCE_CHANGED",
+                            format!("Source file changed: {}", source_abs.display()),
+                            source_sig.size_bytes,
+                        )
+                    }
+                    Err(SourceDigestError::Read(message)) => {
+                        return emit_failed(
+                            state,
+                            source_relative,
+                            "SOURCE_READ_FAILED",
+                            message,
+                            source_sig.size_bytes,
+                        )
+                    }
                 };
                 let mut is_duplicate = occupied_digest == source_digest;
                 if is_duplicate && state.prepared.verify_duplicates {
@@ -3222,7 +3232,6 @@ pub fn execute(
 
 #[cfg(test)]
 mod tests_support {
-    #![allow(unused_imports)]
     use super::*;
     use crate::config::{LogLevel, MissingDatePolicy, OperationMode};
     use crate::metadata::{lowercase_extension, MetadataError, MetadataProvider, RawMetadata};
@@ -3434,7 +3443,6 @@ mod tests_support {
             Self::new(Box::new(move |path| Ok(raw_for(path, date.as_deref()))))
         }
         /// Attach an optional visual-features handler.
-        #[allow(dead_code)] // reserved for upcoming visual-burst tests
         pub fn with_visual(
             mut self,
             visual: impl Fn(&Path) -> Option<crate::burst::VisualFeatures> + 'static,
@@ -8185,5 +8193,176 @@ mod tests_cov17_branches {
             .join("2012/09_Sep/2012-09-09/2012-09-09 07.36.10.jpg")
             .exists());
         assert_eq!(media_count(&dest), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests_source_digest {
+    use super::tests_support::*;
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    /// Minimal prepared run for helper tests: roots point at scratch
+    /// directories; the digest helper never reads these fields.
+    fn helper_prepared(source: &Path, destination: &Path) -> PreparedRun {
+        PreparedRun {
+            source_root: source.to_path_buf(),
+            destination_root: destination.to_path_buf(),
+            dry_run: true,
+            verify_duplicates: false,
+            clean_source_duplicates: false,
+            reclassify: false,
+            skip_bursts: true,
+            rebuild_index: false,
+            log_file: None,
+            log_level: LogLevel::Info,
+            missing_date: MissingDatePolicy::Skip,
+            mode: OperationMode::Copy,
+            template: default_template(),
+            burst_window_seconds: 2.0,
+            burst_threshold: 12,
+            best_shot_mode: BestShotMode::Basic,
+            best_shot_profile: BestShotProfile::Auto,
+        }
+    }
+
+    /// Minimal engine state: in-memory index, empty reservations and
+    /// diagnostics, collecting sink, and an uncancelled flag.
+    fn helper_state<'a>(
+        prepared: &'a PreparedRun,
+        sink: &'a mut CollectSink,
+        cancel: &'a AtomicBool,
+    ) -> EngineState<'a> {
+        EngineState {
+            prepared,
+            index: Index::open_in_memory().unwrap(),
+            _lock: None,
+            reservations: NameReservations::new(false),
+            diagnostics: IndexDiagnostics::default(),
+            timings: Timings::default(),
+            counters: RunCounters::default(),
+            last_success_target: None,
+            sink,
+            cancel,
+            report_write_error: None,
+            sniffed_raw: HashMap::new(),
+        }
+    }
+
+    /// A provided preflight digest is returned unchanged: the source is
+    /// never hashed and the source hash byte counter stays at zero even
+    /// though the file exists and would hash.
+    #[test]
+    fn source_digest_preflight_digest_skips_hashing() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("src");
+        let dest = dir.path().join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let file = write_file(&source, "a.jpg", b"hashable content");
+        let sig = signature_of_regular_file(&file).unwrap();
+        let prepared = helper_prepared(&source, &dest);
+        let cancel = AtomicBool::new(false);
+        let mut sink = CollectSink::new();
+        let mut state = helper_state(&prepared, &mut sink, &cancel);
+
+        let preflight = [9u8; 32];
+        let got =
+            source_digest_for_transfer(&mut state, &file, &sig, Some(preflight)).expect("digest");
+        assert_eq!(got, preflight);
+        assert_eq!(state.diagnostics.source_hash_bytes_read, 0);
+    }
+
+    /// Without a preflight digest the file is hashed: the BLAKE3 digest of
+    /// its contents is returned and `source_hash_bytes_read` grows by the
+    /// exact file length.
+    #[test]
+    fn source_digest_missing_preflight_hashes_and_counts_bytes() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("src");
+        let dest = dir.path().join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let contents = b"pixmov digest helper test";
+        let file = write_file(&source, "b.jpg", contents);
+        let sig = signature_of_regular_file(&file).unwrap();
+        let prepared = helper_prepared(&source, &dest);
+        let cancel = AtomicBool::new(false);
+        let mut sink = CollectSink::new();
+        let mut state = helper_state(&prepared, &mut sink, &cancel);
+
+        let got = source_digest_for_transfer(&mut state, &file, &sig, None).expect("digest");
+        assert_eq!(got, *blake3::hash(contents).as_bytes());
+        assert_eq!(
+            state.diagnostics.source_hash_bytes_read,
+            contents.len() as u64
+        );
+    }
+
+    /// A stale expected signature after hashing reports `Changed`, and the
+    /// bytes hashed before the mismatch are still counted.
+    #[test]
+    fn source_digest_stale_signature_reports_changed() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("src");
+        let dest = dir.path().join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let contents = b"stale signature contents";
+        let file = write_file(&source, "c.jpg", contents);
+        let sig = signature_of_regular_file(&file).unwrap();
+        // Simulate a source that changed between signing and hashing: the
+        // revalidated signature differs from the expected one.
+        let stale = FileSignature {
+            mtime_sec: sig.mtime_sec + 1,
+            ..sig.clone()
+        };
+        let prepared = helper_prepared(&source, &dest);
+        let cancel = AtomicBool::new(false);
+        let mut sink = CollectSink::new();
+        let mut state = helper_state(&prepared, &mut sink, &cancel);
+
+        let err = source_digest_for_transfer(&mut state, &file, &stale, None)
+            .expect_err("changed source");
+        assert_eq!(err, SourceDigestError::Changed);
+        assert_eq!(
+            state.diagnostics.source_hash_bytes_read,
+            contents.len() as u64
+        );
+    }
+
+    /// A missing source with no preflight digest reports `Read` with the
+    /// exact hashing error message; nothing is counted.
+    #[test]
+    fn source_digest_missing_source_reports_read_error() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("src");
+        let dest = dir.path().join("dst");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let missing = source.join("missing.jpg");
+        let dummy = FileSignature {
+            size_bytes: 0,
+            device_id: 0,
+            file_id: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        };
+        let prepared = helper_prepared(&source, &dest);
+        let cancel = AtomicBool::new(false);
+        let mut sink = CollectSink::new();
+        let mut state = helper_state(&prepared, &mut sink, &cancel);
+
+        let err = source_digest_for_transfer(&mut state, &missing, &dummy, None)
+            .expect_err("missing source");
+        let expected = std::fs::File::open(&missing).unwrap_err().to_string();
+        match err {
+            SourceDigestError::Read(message) => assert_eq!(message, expected),
+            other => panic!("expected Read variant, got {other:?}"),
+        }
+        assert_eq!(state.diagnostics.source_hash_bytes_read, 0);
     }
 }

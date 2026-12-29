@@ -21,10 +21,8 @@ use pixmov_core::template::NameTemplate;
 use pixmov_core::engine::EventSink;
 use pixmov_core::engine::{execute, open_report_file, validate_setup};
 use pixmov_core::metadata::ExifToolProvider;
-use pixmov_core::report::{
-    format_report_footer, BestShotRecord, ItemRecord, ItemStatus, RunErrorRecord, RunSummary,
-};
 use pixmov_core::report::{format_report_header, ReportHeader};
+use pixmov_core::report::{BestShotRecord, ItemRecord, ItemStatus, RunErrorRecord, RunSummary};
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 
@@ -35,6 +33,7 @@ use std::sync::Arc;
 use crate::json::JsonSink;
 
 mod json;
+mod report_writer;
 
 const AFTER_HELP: &str = "\
 CONFIGURATION
@@ -600,23 +599,12 @@ struct CliSink<'a> {
 impl CliSink<'_> {
     /// Append one report line to the log file, flushing after each write.
     fn write_report_line(&mut self, line: &str) -> io::Result<()> {
-        if let Some(file) = &mut self.log_file {
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+        crate::report_writer::write_report_line(&mut self.log_file, line, true)
     }
 
     /// Append the run summary footer to the log file, flushing after the write.
     fn write_footer(&mut self, summary: &RunSummary) -> io::Result<()> {
-        if let Some(file) = &mut self.log_file {
-            let footer = format_report_footer(summary);
-            file.write_all(footer.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+        crate::report_writer::write_footer(&mut self.log_file, summary)
     }
 }
 

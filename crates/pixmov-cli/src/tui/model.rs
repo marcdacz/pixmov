@@ -3,8 +3,6 @@
 //! This module is terminal-agnostic: it owns the run state and folds
 //! [`TuiEvent`]s into it. Rendering and key handling are layered on top.
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -206,8 +204,6 @@ pub enum TuiEvent {
     BestShot(BestShotRecord),
     /// One run-level error record.
     RunError(RunErrorRecord),
-    /// `n` events were dropped because the channel was full.
-    Dropped(u64),
 }
 
 /// A key press interpreted by the TUI.
@@ -294,8 +290,6 @@ pub struct TuiApp {
     pub viewport_rows: usize,
     /// Monotonic instant the run started.
     pub started_at: Instant,
-    /// Wall-clock time the run started.
-    pub started_wall: DateTime<Local>,
     /// Latest monotonic instant folded into the state.
     pub last_now: Instant,
     /// Monotonic instant the current phase began.
@@ -337,7 +331,6 @@ impl TuiApp {
             scroll_top: 0,
             viewport_rows: 10,
             started_at: now,
-            started_wall: Local::now(),
             last_now: now,
             phase_started: now,
             final_summary: None,
@@ -542,9 +535,6 @@ impl TuiApp {
                     size_bytes: None,
                 });
             }
-            TuiEvent::Dropped(count) => {
-                self.dropped_events += count;
-            }
         }
         if self.follow {
             self.scroll_top = self.max_scroll_top();
@@ -692,12 +682,6 @@ impl TuiApp {
         self.counters.scanned as f64 / self.elapsed_seconds()
     }
 
-    /// Average payload bytes per second since the run started.
-    pub fn average_bytes_per_sec(&self) -> f64 {
-        (self.counters.bytes_transferred + self.counters.bytes_planned) as f64
-            / self.elapsed_seconds()
-    }
-
     /// Per-second file counts for the chart: 60 entries, left-padded with
     /// zeros, ending with the most recent bucket values.
     pub fn chart_values(&self) -> Vec<u64> {
@@ -785,6 +769,7 @@ impl TuiApp {
 
     /// Items skipped for any reason: duplicates, bursts, similars,
     /// unsupported, missing dates, or special.
+    #[cfg(test)]
     pub fn total_skipped(&self) -> u64 {
         self.counters.duplicates
             + self.counters.bursts
@@ -792,11 +777,6 @@ impl TuiApp {
             + self.counters.unsupported
             + self.counters.missing_date
             + self.counters.special
-    }
-
-    /// Number of activity entries passing the current filter.
-    pub fn visible_len(&self) -> usize {
-        self.visible_activity().len()
     }
 
     /// Scroll the viewport up by `lines`, unfreezing from the tail first.
