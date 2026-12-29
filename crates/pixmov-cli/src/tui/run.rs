@@ -170,6 +170,18 @@ pub fn map_key(code: KeyCode, modifiers: KeyModifiers) -> Option<TuiKey> {
 /// Shared slot holding the panic hook that was installed before the TUI.
 type PanicHookSlot = Arc<Mutex<Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>>>>;
 
+/// Reinstall the previous panic hook captured into `slot`, if any. The slot
+/// guard is dropped before `std::panic::set_hook` runs, so the slot mutex is
+/// never held across the hook table's write lock: a panicking thread firing
+/// an installed hook that locks the same slot under the hook table's read
+/// lock cannot invert the two lock orders and deadlock.
+fn restore_previous_hook(slot: &PanicHookSlot) {
+    let previous = slot.lock().unwrap_or_else(|err| err.into_inner()).take();
+    if let Some(previous) = previous {
+        std::panic::set_hook(previous);
+    }
+}
+
 /// Injectable seam for the terminal operations a TUI session performs, so
 /// startup failure paths can be exercised without a real terminal.
 trait TerminalOps {
@@ -255,13 +267,7 @@ impl TerminalSession {
             }),
             Err(err) => {
                 restore_terminal_with(ops);
-                if let Some(previous) = previous_hook
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .take()
-                {
-                    std::panic::set_hook(previous);
-                }
+                restore_previous_hook(&previous_hook);
                 Err(err)
             }
         }
@@ -271,14 +277,7 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         restore_terminal_best_effort();
-        if let Some(previous) = self
-            .previous_hook
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            std::panic::set_hook(previous);
-        }
+        restore_previous_hook(&self.previous_hook);
     }
 }
 
@@ -514,6 +513,7 @@ mod tests {
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::Receiver;
+    use std::sync::Condvar;
 
     type Bundle = (
         WorkerSink,
@@ -522,14 +522,13 @@ mod tests {
         Arc<AtomicUsize>,
     );
 
-    /// Serializes the tests that mutate the process-global panic hook or that
-    /// panic deliberately. `TerminalSession::enter_with`'s failure path holds
-    /// its hook-slot mutex across `std::panic::set_hook`, while a panic firing
-    /// through the installed session hook takes that slot mutex under the
-    /// global hook table's read lock; running a deliberate panic concurrently
-    /// with that failure path can invert the two lock orders and deadlock.
-    /// Keeping the hook-sensitive tests sequential removes the overlap
-    /// without changing what either test verifies.
+    /// Serializes the tests that mutate the process-global panic hook state
+    /// or that panic deliberately, so each test observes the global hook
+    /// state it sets up and leaves the process hook table untouched for the
+    /// next test. This is test isolation only, not a fix for a production
+    /// lock-order problem: the production restore path (`restore_previous_hook`)
+    /// releases the hook slot before calling `std::panic::set_hook`, so it
+    /// cannot invert the hook table and slot-mutex lock orders.
     static HOOK_SENSITIVE_TESTS: Mutex<()> = Mutex::new(());
 
     fn lock_hook_sensitive_tests() -> std::sync::MutexGuard<'static, ()> {
@@ -862,8 +861,9 @@ mod tests {
 
     #[test]
     fn terminal_session_startup_failure_after_raw_mode_restores_terminal_and_panic_hook() {
-        // Serialized with the deliberate worker-panic test; see
-        // HOOK_SENSITIVE_TESTS for the lock-order rationale.
+        // Serialized with the deliberate worker-panic test and the
+        // restore-previous-hook regression test; see HOOK_SENSITIVE_TESTS for
+        // the test-isolation rationale.
         let _hook_guard = lock_hook_sensitive_tests();
         let old_hook = std::panic::take_hook();
         let sentinel_fired = Arc::new(AtomicBool::new(false));
@@ -903,6 +903,135 @@ mod tests {
         assert!(
             sentinel_fired.load(Ordering::SeqCst),
             "the previous panic hook should have been reinstated"
+        );
+    }
+
+    #[test]
+    fn restore_previous_hook_releases_slot_while_set_hook_waits() {
+        // Serialized with the other hook-sensitive tests; see
+        // HOOK_SENSITIVE_TESTS. This test swaps the process-global panic hook
+        // and drives a deliberate panic through a blocking hook, so it must
+        // not overlap with the other hook-mutating tests.
+        let _hook_guard = lock_hook_sensitive_tests();
+
+        // Save the ambient hook, capture a harmless sentinel as the
+        // "previous" hook in the slot, and install a blocking hook that
+        // signals entry and then waits for release. While the blocking hook
+        // runs, the panic runtime holds the hook table's read lock, so a
+        // concurrent `std::panic::set_hook` (write lock) blocks until the
+        // hook returns.
+        let old_hook = std::panic::take_hook();
+        let slot: PanicHookSlot = Arc::new(Mutex::new(Some(Box::new(
+            |_: &std::panic::PanicHookInfo<'_>| {},
+        ))));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(false));
+        let release_cond = Arc::new(Condvar::new());
+        let released_for_hook = Arc::clone(&released);
+        let release_cond_for_hook = Arc::clone(&release_cond);
+        std::panic::set_hook(Box::new(move |_: &std::panic::PanicHookInfo<'_>| {
+            let _ = entered_tx.send(());
+            let mut flag = released_for_hook
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            while !*flag {
+                flag = release_cond_for_hook
+                    .wait(flag)
+                    .unwrap_or_else(|err| err.into_inner());
+            }
+        }));
+
+        // A probe thread panics, running the blocking hook while holding the
+        // hook table's read lock.
+        let probe_handle =
+            std::thread::spawn(|| std::panic::catch_unwind(|| panic!("regression probe")));
+
+        // Wait (bounded) for the hook to signal entry before blocking.
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+
+        // With the probe thread holding the read lock, the restore thread
+        // takes the previous hook out of the slot, then blocks inside
+        // `set_hook` waiting for the hook table's write lock.
+        let restore_completed = Arc::new(AtomicBool::new(false));
+        let slot_for_restore = Arc::clone(&slot);
+        let completed_for_restore = Arc::clone(&restore_completed);
+        let restore_handle = std::thread::spawn(move || {
+            restore_previous_hook(&slot_for_restore);
+            completed_for_restore.store(true, Ordering::SeqCst);
+        });
+
+        // The fix releases the slot guard before `set_hook`, so the slot must
+        // stay acquirable while the restore thread is blocked in `set_hook`.
+        // With the old guard-across-`set_hook` pattern, the restore thread
+        // holds the guard from the moment it takes the previous hook until
+        // the hook table's write lock is granted.
+        //
+        // One successful poll is not conclusive: the slot starts unlocked, so
+        // the first poll can race the restore thread's initial acquisition.
+        // The fixed pattern, however, holds the guard only for the duration
+        // of `take` (sub-microsecond), while a regressed pattern holds it for
+        // the whole blocked `set_hook`. Five consecutive failed polls 10 ms
+        // apart (a lock held for at least 50 ms) can therefore only mean the
+        // guard is held across the blocked `set_hook`.
+        let mut slot_acquirable_while_pending = false;
+        let mut consecutive_lock_failures = 0;
+        let mut slot_stays_locked = false;
+        let poll_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < poll_deadline {
+            match slot.try_lock() {
+                Ok(_) => {
+                    if !restore_completed.load(Ordering::SeqCst) {
+                        slot_acquirable_while_pending = true;
+                    }
+                    consecutive_lock_failures = 0;
+                }
+                Err(_) => {
+                    consecutive_lock_failures += 1;
+                    if consecutive_lock_failures >= 5 {
+                        slot_stays_locked = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Release the blocking hook before any assertion, so every path joins
+        // both threads and restores the ambient global hook.
+        {
+            let mut flag = released.lock().unwrap_or_else(|err| err.into_inner());
+            *flag = true;
+        }
+        release_cond.notify_all();
+
+        let probe_outcome = probe_handle
+            .join()
+            .expect("the probe thread must join cleanly");
+        restore_handle
+            .join()
+            .expect("the restore thread must join cleanly");
+
+        // Reinstate the ambient hook before asserting, so this test leaves
+        // global panic-hook state untouched even when an assertion fails.
+        std::panic::set_hook(old_hook);
+
+        assert!(
+            entered.is_ok(),
+            "the blocking hook must be entered within 5 seconds"
+        );
+        assert!(
+            !slot_stays_locked,
+            "restore_previous_hook must release the slot guard before \
+             std::panic::set_hook blocks on the hook table's write lock"
+        );
+        assert!(
+            slot_acquirable_while_pending,
+            "the slot must be acquirable while the restore thread is \
+             blocked in std::panic::set_hook"
+        );
+        assert!(
+            probe_outcome.is_err(),
+            "the probe panic must unwind through the blocking hook"
         );
     }
 
@@ -1468,14 +1597,12 @@ mod tests {
 
     #[test]
     fn run_ui_loop_worker_panic_is_reported_and_restores_terminal() {
-        // Serialized with the startup-failure hook test; see
-        // HOOK_SENSITIVE_TESTS. This worker panic is the deliberate panic the
-        // guard protects: it fires the process-global hook, and running it
-        // concurrently with `TerminalSession::enter_with`'s failure path
-        // (which holds the hook-slot mutex across `set_hook`) can invert the
-        // hook-table and slot-mutex lock orders and deadlock. No sentinel hook
-        // is installed here; the default hook keeps the panic message contained
-        // to captured test output.
+        // Serialized with the other hook-sensitive tests; see
+        // HOOK_SENSITIVE_TESTS. This worker panic is deliberate: it fires the
+        // process-global hook, so it must not run concurrently with tests
+        // that swap the global hook. No sentinel hook is installed here; the
+        // default hook keeps the panic message contained to captured test
+        // output.
         let _hook_guard = lock_hook_sensitive_tests();
         let cancel = AtomicBool::new(false);
         let draws = Arc::new(AtomicUsize::new(0));

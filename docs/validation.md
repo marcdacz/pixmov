@@ -37,16 +37,18 @@ python3 scripts/coverage_production.py --mode workspace
 python3 -m unittest discover -s scripts/tests
 ```
 
-With the COV-17 work completed, the 90% production unit gate passes: unit
-production coverage is 6,957 / 7,729 lines (90.01%), and the unit gate
-command exits 0, printing `Production line gate (90.00%): PASS`. Full
-workspace coverage is 6,997 / 7,729 (90.53%) and also passes the 90% gate.
+With the COV-17 and COV-18 work completed, the 90% production unit gate
+passes: unit production coverage is 6,960 / 7,726 lines (90.09%), and the
+unit gate command exits 0, printing `Production line gate (90.00%): PASS`.
+Full workspace coverage is 7,000 / 7,726 (90.60%) and also passes the 90%
+gate. The annotated LLVM cross-check verified all 21,550 instrumented lines.
 The largest remaining unit gaps are `engine.rs` (383 uncovered),
-`tui/run.rs` (86), `main.rs` (43), `smartshot.rs` (29) and `duplicate.rs`
-(19). Pass `--branch` on a nightly toolchain to print experimental branch
-outcomes (informational only, not gated); the bundled `cargo-llvm-cov`
-rejects `--branch` on stable. The coverage commands require `cargo-llvm-cov`
-and matching LLVM tools (`rustup component add llvm-tools-preview`).
+`tui/run.rs` (reduced by the COV-18 fix), `main.rs` (43), `smartshot.rs`
+(29) and `duplicate.rs` (19). Pass `--branch` on a nightly toolchain to
+print experimental branch outcomes (informational only, not gated); the
+bundled `cargo-llvm-cov` rejects `--branch` on stable. The coverage commands
+require `cargo-llvm-cov` and matching LLVM tools (`rustup component add
+llvm-tools-preview`).
 
 - Unit tests live inside the core/CLI modules and run deterministically without
   ExifTool. They cover the TUI reducer/model (counters, progress/ETA, throughput
