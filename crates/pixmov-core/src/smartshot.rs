@@ -930,7 +930,7 @@ pub fn analyze_smart_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bestshot::analyze_basic_image;
+    use crate::bestshot::{analyze_basic_image, TechnicalMetrics};
     use image::{DynamicImage, Rgb, RgbImage};
 
     fn zero_points() -> Vec<[f32; 3]> {
@@ -962,6 +962,40 @@ mod tests {
             [0.0, 0.0, 0.0],
             [MESH_CROP as f32 - 1.0, MESH_CROP as f32 - 1.0, 0.0],
         ]
+    }
+
+    /// A hand-built [`BasicScore`] for direct scoring tests. The metrics are
+    /// finite placeholders; tests override score/confidence as needed
+    /// (including non-finite values).
+    fn hand_built_basic(score: f64, confidence: f64) -> BasicScore {
+        BasicScore {
+            score,
+            confidence,
+            reasons: Vec::new(),
+            metrics: TechnicalMetrics {
+                sharpness: 100.0,
+                tenengrad: 50.0,
+                directional_balance: 0.5,
+                exposure: 0.8,
+                highlight_clip: 0.0,
+                shadow_clip: 0.0,
+                noise: 2.0,
+                resolution: 40_000,
+            },
+        }
+    }
+
+    /// A level 100x100 face box with a 0.9 detection score for direct
+    /// `score_face` tests.
+    fn level_face() -> FaceBox {
+        FaceBox {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 100.0,
+            y2: 100.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        }
     }
 
     /// Shared checks for the per-face details on real-sample analyses.
@@ -1397,5 +1431,404 @@ mod tests {
             ..detail.clone()
         };
         assert!(broken.format_log().starts_with("score=0.0"));
+    }
+
+    #[test]
+    fn escape_reason_escapes_every_delimiter_and_control_char() {
+        // Normal text and the empty string pass through unchanged.
+        assert_eq!(escape_reason("plain text 123"), "plain text 123");
+        assert_eq!(escape_reason(""), "");
+        // Each special delimiter gets a backslash escape.
+        assert_eq!(escape_reason("\\"), "\\\\");
+        assert_eq!(escape_reason("["), "\\[");
+        assert_eq!(escape_reason("]"), "\\]");
+        assert_eq!(escape_reason(";"), "\\;");
+        assert_eq!(escape_reason("\n"), "\\n");
+        assert_eq!(escape_reason("\r"), "\\r");
+        // Any other control character becomes '?'.
+        assert_eq!(escape_reason("\u{1}\u{7}"), "??");
+        // All escapes combined in one string.
+        assert_eq!(escape_reason("\\[];\n\r\u{1}ok"), "\\\\\\[\\]\\;\\n\\r?ok");
+    }
+
+    #[test]
+    fn iou_zero_area_union_returns_zero() {
+        let degenerate = FaceBox {
+            x1: 5.0,
+            y1: 5.0,
+            x2: 5.0, // zero width
+            y2: 5.0, // zero height
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+        // Two zero-area boxes: the union is zero, so IoU must not divide.
+        assert_eq!(iou(&degenerate, &degenerate), 0.0);
+        let far_degenerate = FaceBox {
+            x1: 50.0,
+            y1: 50.0,
+            x2: 50.0,
+            y2: 50.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+        assert_eq!(iou(&degenerate, &far_degenerate), 0.0);
+        // A zero-area box inside a real box: empty intersection with a
+        // positive union, so the ratio is zero via the normal path.
+        let box10 = FaceBox {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 10.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+        assert_eq!(iou(&degenerate, &box10), 0.0);
+        // Contrast: overlapping real boxes still return a real ratio.
+        let tall = FaceBox {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 20.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+        // Intersection 100, union 200 -> 0.5.
+        assert_eq!(iou(&box10, &tall), 0.5);
+    }
+
+    #[test]
+    fn nms_caps_kept_faces_at_yunet_max() {
+        // 21 far-apart, non-overlapping boxes with strictly descending
+        // scores: nothing overlaps, so only the YUNET_MAX_FACES cap can
+        // drop boxes; the lowest-scored (21st) box must never be kept.
+        let faces: Vec<FaceBox> = (0..21)
+            .map(|i| FaceBox {
+                x1: i as f32 * 100.0,
+                y1: 0.0,
+                x2: i as f32 * 100.0 + 10.0,
+                y2: 10.0,
+                score: 1.0 - i as f32 * 0.01,
+                keypoints: [(0.0, 0.0); 5],
+            })
+            .collect();
+        let kept = non_max_suppression(faces);
+        assert_eq!(kept.len(), YUNET_MAX_FACES);
+        // Sorted by descending score: the kept set ends at ~0.81, while the
+        // excluded 21st box scores ~0.80.
+        assert!((kept[0].score - 1.0).abs() < 1e-5);
+        assert!(kept.last().unwrap().score > 0.805);
+    }
+
+    #[test]
+    fn detect_faces_rejects_zero_dimension_images() {
+        // Degenerate dimensions return an empty list before any model work.
+        assert!(detect_faces(&RgbImage::new(0, 0)).unwrap().is_empty());
+        assert!(detect_faces(&RgbImage::new(0, 5)).unwrap().is_empty());
+        assert!(detect_faces(&RgbImage::new(5, 0)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sample_at_zeroes_out_of_bounds_taps() {
+        // A 2x2 image of solid 9s: pixel (1, 1) starts at byte offset 9.
+        let raw = [9u8; 12];
+        // In-bounds taps return the pixel values.
+        assert_eq!(sample_at(&raw, 2, 2, 0, 0), [9.0, 9.0, 9.0]);
+        assert_eq!(sample_at(&raw, 2, 2, 1, 1), [9.0, 9.0, 9.0]);
+        // Coordinates past the width or height fall to zero.
+        assert_eq!(sample_at(&raw, 2, 2, 5, 0), [0.0; 3]);
+        assert_eq!(sample_at(&raw, 2, 2, 0, 5), [0.0; 3]);
+        // Negative coordinates are zero as well.
+        assert_eq!(sample_at(&raw, 2, 2, -1, 0), [0.0; 3]);
+        assert_eq!(sample_at(&raw, 2, 2, 0, -3), [0.0; 3]);
+    }
+
+    #[test]
+    fn score_face_flags_narrow_squinting_eyes() {
+        let mut points = zero_points();
+        // Both eyes: 20 px wide ovals with 3.8 px vertical openings, so each
+        // ear is ~0.19 and the average lands in the [0.16, 0.22) squint band.
+        set(&mut points, 33, 0.0, 10.0);
+        set(&mut points, 133, 20.0, 10.0);
+        set(&mut points, 159, 7.0, 8.1);
+        set(&mut points, 145, 7.0, 11.9);
+        set(&mut points, 158, 13.0, 8.1);
+        set(&mut points, 153, 13.0, 11.9);
+        set(&mut points, 362, 0.0, 10.0);
+        set(&mut points, 263, 20.0, 10.0);
+        set(&mut points, 386, 7.0, 8.1);
+        set(&mut points, 374, 7.0, 11.9);
+        set(&mut points, 385, 13.0, 8.1);
+        set(&mut points, 373, 13.0, 11.9);
+
+        // Verify the geometry before asserting the reason.
+        let left = ear(&points, 33, 133, 159, 145, 158, 153);
+        let right = ear(&points, 362, 263, 386, 374, 385, 373);
+        let avg = (left + right) / 2.0;
+        assert!(
+            (0.16..0.22).contains(&avg),
+            "avg ear {avg} outside squint band"
+        );
+        assert!((left - right).abs() < 0.08);
+
+        let quality = score_face(
+            &points,
+            &level_face(),
+            0.9,
+            &solid_crop(128),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(quality
+            .reasons
+            .iter()
+            .any(|r| r == "narrow/possibly squinting"));
+        assert!(!quality.reasons.iter().any(|r| r == "possible closed eyes"));
+        assert!(!quality.reasons.iter().any(|r| r == "asymmetrical eyes"));
+        // A partially open eye scores between the closed (0) and open (100)
+        // extremes.
+        assert!(quality.eyes > 0.0 && quality.eyes < 100.0);
+        assert!(quality.score.is_finite() && quality.confidence.is_finite());
+    }
+
+    #[test]
+    fn score_face_flags_asymmetrical_eyes() {
+        let mut points = zero_points();
+        // Left eye wide open (ear 0.4), right eye narrow (ear ~0.19): the
+        // 0.21 gap exceeds the 0.08 asymmetry threshold while the 0.295
+        // average stays above the squinting band.
+        set(&mut points, 33, 0.0, 10.0);
+        set(&mut points, 133, 20.0, 10.0);
+        set(&mut points, 159, 7.0, 6.0);
+        set(&mut points, 145, 7.0, 14.0);
+        set(&mut points, 158, 13.0, 6.0);
+        set(&mut points, 153, 13.0, 14.0);
+        set(&mut points, 362, 0.0, 10.0);
+        set(&mut points, 263, 20.0, 10.0);
+        set(&mut points, 386, 7.0, 8.1);
+        set(&mut points, 374, 7.0, 11.9);
+        set(&mut points, 385, 13.0, 8.1);
+        set(&mut points, 373, 13.0, 11.9);
+
+        let left = ear(&points, 33, 133, 159, 145, 158, 153);
+        let right = ear(&points, 362, 263, 386, 374, 385, 373);
+        assert!((left - right).abs() > 0.08);
+
+        let quality = score_face(
+            &points,
+            &level_face(),
+            0.9,
+            &solid_crop(128),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(quality.reasons.iter().any(|r| r == "asymmetrical eyes"));
+        assert!(!quality
+            .reasons
+            .iter()
+            .any(|r| r == "narrow/possibly squinting"));
+        assert!(quality.score.is_finite() && quality.confidence.is_finite());
+    }
+
+    #[test]
+    fn score_face_flags_open_mouth_and_mid_expression() {
+        // Mouth corners 40 px apart with the inner lips 12 px apart:
+        // mar = 0.3, above the 0.25 open-mouth threshold only.
+        let mut mild = zero_points();
+        set(&mut mild, 61, 50.0, 50.0);
+        set(&mut mild, 291, 90.0, 50.0);
+        set(&mut mild, 13, 70.0, 44.0);
+        set(&mut mild, 14, 70.0, 56.0);
+        // Same mouth opened 60 px: mar = 1.5, above the 0.9 threshold too.
+        let mut wide = mild.clone();
+        set(&mut wide, 13, 70.0, 20.0);
+        set(&mut wide, 14, 70.0, 80.0);
+
+        // Verify the geometry before asserting the reasons.
+        let mild_metrics = mouth_metrics(&mild);
+        assert!(mild_metrics.mar > 0.25 && mild_metrics.mar <= 0.9);
+        let wide_metrics = mouth_metrics(&wide);
+        assert!(wide_metrics.mar > 0.9);
+
+        let mild_quality = score_face(
+            &mild,
+            &level_face(),
+            0.9,
+            &solid_crop(128),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(mild_quality.reasons.iter().any(|r| r == "open mouth"));
+        assert!(!mild_quality
+            .reasons
+            .iter()
+            .any(|r| r == "possible mid-expression"));
+
+        let wide_quality = score_face(
+            &wide,
+            &level_face(),
+            0.9,
+            &solid_crop(128),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(wide_quality.reasons.iter().any(|r| r == "open mouth"));
+        assert!(wide_quality
+            .reasons
+            .iter()
+            .any(|r| r == "possible mid-expression"));
+        assert!(mild_quality.score.is_finite() && wide_quality.score.is_finite());
+    }
+
+    #[test]
+    fn score_face_flags_tilted_head() {
+        let points = zero_points();
+        let face = FaceBox {
+            keypoints: [(0.0, 0.0), (10.0, 10.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            ..level_face()
+        };
+        // The 45-degree eye line puts roll at 45 > 20 degrees.
+        assert!((face_roll_angle(&face).to_degrees() - 45.0).abs() < 0.01);
+        let quality = score_face(
+            &points,
+            &face,
+            0.9,
+            &solid_crop(128),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(quality.reasons.iter().any(|r| r == "tilted head"));
+        // A 45-degree roll zeroes the roll component of the orientation
+        // score, leaving only the 0.4-weighted yaw component (100 here).
+        assert!(quality.orientation < 50.0);
+        assert!(quality.score.is_finite() && quality.confidence.is_finite());
+    }
+
+    #[test]
+    fn score_face_flags_looking_away() {
+        let mut points = zero_points();
+        // Tiny 2 px face span with the nose landmark 40 px off-center:
+        // yaw proxy = |10 - 50| / 1 = 40 > 0.35.
+        set(&mut points, 234, 49.0, 50.0);
+        set(&mut points, 454, 51.0, 50.0);
+        set(&mut points, 1, 10.0, 0.0);
+        let quality = score_face(
+            &points,
+            &level_face(),
+            0.9,
+            &solid_crop(128),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(quality.looking_away);
+        assert!(quality.reasons.iter().any(|r| r == "looking away"));
+        assert!(quality.score.is_finite() && quality.confidence.is_finite());
+    }
+
+    #[test]
+    fn score_face_flags_clipped_face_highlights() {
+        let mut points = zero_points();
+        // One landmark pair spanning the whole crop so the exposure region
+        // is the full crop; a solid-white crop clips every pixel.
+        set(
+            &mut points,
+            1,
+            MESH_CROP as f32 - 1.0,
+            MESH_CROP as f32 - 1.0,
+        );
+        let quality = score_face(
+            &points,
+            &level_face(),
+            0.9,
+            &solid_crop(255),
+            &hand_built_basic(50.0, 0.8),
+        );
+        assert!(quality
+            .reasons
+            .iter()
+            .any(|r| r == "face highlights clipped"));
+        // Fully clipped white: the mean-exposure component collapses to zero.
+        assert!(quality.exposure < 1e-6);
+        assert!(quality.score.is_finite() && quality.confidence.is_finite());
+    }
+
+    #[test]
+    fn group_analysis_reports_looking_away_primary_faces() {
+        let img = RgbImage::from_fn(200, 200, |_, _| Rgb([120, 120, 120]));
+        let basic =
+            analyze_basic_image(&DynamicImage::ImageRgb8(img.clone()), BestShotProfile::Auto);
+        // Two 100x100 faces: both clear the primary-area minimums
+        // (0.25 * 10000 px^2 and 0.0015 * 40000 px^2).
+        let face = |x1: f32, y1: f32| FaceBox {
+            x1,
+            y1,
+            x2: x1 + 100.0,
+            y2: y1 + 100.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+        // Landmarks with the nose 10 px off-center against a 10 px face span
+        // make every face look away (yaw proxy 2.0 > 0.35).
+        let mut away_points = vec![[0.0; 3]; MESH_LANDMARK_COUNT];
+        set(&mut away_points, 234, 95.0, 50.0);
+        set(&mut away_points, 454, 105.0, 50.0);
+        set(&mut away_points, 1, 110.0, 50.0);
+
+        let analysis = analyze_smart_faces(
+            &img,
+            BestShotProfile::Group,
+            &basic,
+            vec![face(10.0, 10.0), face(90.0, 90.0)],
+            |_| Ok((0.9, away_points.clone())),
+        )
+        .unwrap();
+
+        assert_eq!(analysis.faces, 2);
+        assert_eq!(analysis.face_details.len(), 2);
+        assert!(analysis.face_details.iter().all(|d| d.looking_away));
+        // The group gaze path runs the penalty and formats the count.
+        assert!(analysis
+            .reasons
+            .iter()
+            .any(|r| r == "2 primary face(s) looking away"));
+        assert!(analysis.score.is_finite() && (0.0..=100.0).contains(&analysis.score));
+        assert!(analysis.confidence.is_finite() && (0.0..=1.0).contains(&analysis.confidence));
+        assert_face_details_sane(&analysis);
+    }
+
+    #[test]
+    fn non_finite_basic_score_and_confidence_reset_to_zero() {
+        let img = RgbImage::from_fn(200, 200, |_, _| Rgb([120, 120, 120]));
+        let face = FaceBox {
+            x1: 20.0,
+            y1: 20.0,
+            x2: 120.0,
+            y2: 120.0,
+            score: 0.9,
+            keypoints: [(0.0, 0.0); 5],
+        };
+        // A non-finite basic score/confidence propagates NaN through the
+        // blend and confidence (f64::clamp keeps NaN); the is_finite guards
+        // must reset both outputs to zero.
+        let broken = hand_built_basic(f64::NAN, f64::NAN);
+        let analysis =
+            analyze_smart_faces(&img, BestShotProfile::Auto, &broken, vec![face], |_| {
+                Ok((0.9, vec![[0.0; 3]; MESH_LANDMARK_COUNT]))
+            })
+            .unwrap();
+
+        assert_eq!(analysis.faces, 1);
+        assert_eq!(analysis.score, 0.0);
+        assert_eq!(analysis.confidence, 0.0);
+        assert!(analysis.score.is_finite() && analysis.confidence.is_finite());
+    }
+
+    #[test]
+    fn face_exposure_score_nan_points_fall_back_to_full_crop() {
+        // f32::min/max ignore NaN, so an all-NaN point set leaves the
+        // bounding box inverted (nx0 > nx1); the region then falls back to
+        // the full crop, matching the empty-point and full-crop results.
+        let mid = face_exposure_score(&solid_crop(128), &full_crop_points());
+        let empty = face_exposure_score(&solid_crop(128), &[]);
+        let nan_points: Vec<[f32; 3]> = vec![[f32::NAN; 3]; 3];
+        let nan_result = face_exposure_score(&solid_crop(128), &nan_points);
+        assert!((nan_result.0 - mid.0).abs() < 1e-9);
+        assert!((nan_result.1 - mid.1).abs() < 1e-9);
+        assert!((nan_result.0 - empty.0).abs() < 1e-9);
+        assert_eq!(nan_result.2, mid.2);
+        assert_eq!(nan_result.3, mid.3);
     }
 }

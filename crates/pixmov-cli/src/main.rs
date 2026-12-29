@@ -2329,6 +2329,27 @@ mod tests_flow_more {
         }
     }
 
+    /// A writer that accepts every write except the ones carrying the summary
+    /// event, simulating a sink that breaks when the run footer is written.
+    /// Successfully written bytes are kept for inspection.
+    struct FailOnSummary {
+        written: Vec<u8>,
+    }
+
+    impl Write for FailOnSummary {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"type\":\"summary\"") {
+                Err(io::Error::other("summary sink down"))
+            } else {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn real_run_then_rerun_then_cancel() {
         let dir = tempdir().unwrap();
@@ -2478,5 +2499,129 @@ mod tests_flow_more {
                 })
                 .is_err());
         }
+    }
+
+    #[test]
+    fn cli_sink_run_error_reaches_info_log_and_stderr() {
+        // A run error always prints to stderr and, at the default info log
+        // level, also lands in the report log file (unlike the skipped level,
+        // which filters error-class records out of the log).
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("report.log");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: Some(fs::File::create(&log).unwrap()),
+                out: &mut out,
+                err: &mut err,
+            };
+            sink.on_run_error(&RunErrorRecord {
+                code: "RUN_X".into(),
+                message: "bad".into(),
+            })
+            .unwrap();
+        }
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(err_text, "RUN ERROR [RUN_X] bad\n");
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert_eq!(log_text, "RUN ERROR [RUN_X] bad\n");
+        // Run errors go to stderr only, never to the stdout stream.
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn dispatch_json_start_write_failure() {
+        // A broken stdout writer fails the NDJSON start event before any
+        // event is emitted: dispatch reports REPORT_WRITE_FAILED and exits 1.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        let dest = root.join("Events");
+        let argv: Vec<OsString> = [
+            "pixmov",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "--dry-run",
+            "--output",
+            "json",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut fw = FailingWriter;
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            argv,
+            &FlowProvider,
+            &AtomicBool::new(false),
+            &mut fw,
+            &mut err,
+            false,
+        );
+        assert_eq!(code, 1);
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            err_text.contains("error [REPORT_WRITE_FAILED]"),
+            "stderr: {err_text}"
+        );
+        assert!(err_text.contains("writer down"), "stderr: {err_text}");
+    }
+
+    #[test]
+    fn dispatch_json_summary_write_failure() {
+        // The start and item events stream successfully, but the summary
+        // write fails: dispatch reports REPORT_WRITE_FAILED and exits 1
+        // after the events already written to the sink.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"AAA").unwrap();
+        let dest = root.join("Events");
+        let argv: Vec<OsString> = [
+            "pixmov",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "--dry-run",
+            "--output",
+            "json",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut failing_out = FailOnSummary {
+            written: Vec::new(),
+        };
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            argv,
+            &FlowProvider,
+            &AtomicBool::new(false),
+            &mut failing_out,
+            &mut err,
+            false,
+        );
+        assert_eq!(code, 1);
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            err_text.contains("error [REPORT_WRITE_FAILED]"),
+            "stderr: {err_text}"
+        );
+        assert!(err_text.contains("summary sink down"), "stderr: {err_text}");
+        // The events written before the failure are preserved; the summary
+        // event never reaches the writer.
+        let written = String::from_utf8(failing_out.written.clone()).unwrap();
+        assert!(
+            written.contains("\"type\":\"start\""),
+            "written events: {written}"
+        );
+        assert!(
+            !written.contains("\"type\":\"summary\""),
+            "written events: {written}"
+        );
     }
 }

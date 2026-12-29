@@ -513,6 +513,22 @@ mod tests_hash {
         assert_eq!(cmp_prefix.source_bytes_read, n as u64);
         assert_eq!(cmp_prefix.destination_bytes_read, prefix_len as u64);
     }
+
+    #[test]
+    fn directory_reads_fail_on_hash_and_compare() {
+        let dir = tempdir().unwrap();
+        // Opening a directory succeeds on Unix, but reading from it fails
+        // (EISDIR), which exercises the read-error arms of the streaming loops.
+        assert!(hash_file(dir.path()).is_err());
+
+        let src = write_file(dir.path(), "src.bin", b"abcdef");
+        // Source-side read error: the destination opens fine, the source read
+        // fails first.
+        assert!(compare_files(dir.path(), &src).is_err());
+        // Destination-side read error: the source read succeeds, then the
+        // destination read fails.
+        assert!(compare_files(&src, dir.path()).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -920,5 +936,435 @@ mod tests_virtual {
             }
         );
         assert_eq!(diag2.strict_compare_bytes_read, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests_helpers {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::tempdir;
+
+    fn write_bytes(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn io_err_wraps_io_error_message() {
+        let err = io_err(io::Error::other("boom"));
+        match err {
+            DuplicateError::Io(text) => assert!(text.contains("boom")),
+            other => panic!("expected Io variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_source_unchanged_accepts_stable_signature() {
+        let dir = tempdir().unwrap();
+        let path = write_bytes(dir.path(), "stable.bin", b"abc");
+        let sig = signature_of_regular_file(&path).unwrap();
+        assert!(check_source_unchanged(&path, &sig).is_ok());
+    }
+
+    #[test]
+    fn check_source_unchanged_detects_modified_file() {
+        let dir = tempdir().unwrap();
+        let path = write_bytes(dir.path(), "modified.bin", b"abc");
+        let sig = signature_of_regular_file(&path).unwrap();
+        fs::write(&path, b"abcdef").unwrap();
+        match check_source_unchanged(&path, &sig) {
+            Err(DuplicateError::SourceChanged(text)) => {
+                assert!(text.contains("modified.bin"));
+            }
+            other => panic!("expected SourceChanged variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_source_unchanged_detects_missing_file() {
+        let dir = tempdir().unwrap();
+        let path = write_bytes(dir.path(), "missing.bin", b"abc");
+        let sig = signature_of_regular_file(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        match check_source_unchanged(&path, &sig) {
+            Err(DuplicateError::Io(text)) => assert!(text.contains("missing.bin")),
+            other => panic!("expected Io variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn candidate_signature_returns_existing_signature() {
+        let dest = tempdir().unwrap();
+        let path = write_bytes(dest.path(), "x.jpg", b"abc");
+        let mut idx = Index::open_in_memory().unwrap();
+        let sig = candidate_signature(&mut idx, dest.path(), Path::new("x.jpg"))
+            .unwrap()
+            .expect("existing file must produce a signature");
+        assert_eq!(sig, signature_of_regular_file(&path).unwrap());
+    }
+
+    #[test]
+    fn candidate_signature_missing_file_invalidates_row() {
+        let dest = tempdir().unwrap();
+        let path = write_bytes(dest.path(), "gone.jpg", b"abc");
+        let mut idx = Index::open_in_memory().unwrap();
+        let sig = signature_of_regular_file(&path).unwrap();
+        let digest = *blake3::hash(b"abc").as_bytes();
+        idx.cache_digest(Path::new("gone.jpg"), &sig, &digest)
+            .unwrap();
+        assert_eq!(idx.count_rows().unwrap(), 1);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            candidate_signature(&mut idx, dest.path(), Path::new("gone.jpg")).unwrap(),
+            None
+        );
+        assert_eq!(idx.count_rows().unwrap(), 0);
+    }
+
+    #[test]
+    fn candidate_signature_under_regular_file_errors() {
+        let dest = tempdir().unwrap();
+        fs::write(dest.path().join("blocker"), b"abc").unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        // A path component below a regular file yields ENOTDIR, which is not
+        // ErrorKind::NotFound, so the error is wrapped as DuplicateError::Io.
+        match candidate_signature(&mut idx, dest.path(), Path::new("blocker/child.jpg")) {
+            Err(DuplicateError::Io(text)) => assert!(text.contains("child.jpg")),
+            other => panic!("expected Io variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_match_strict_equal_files_succeed() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        let mut diag = IndexDiagnostics::default();
+        let matched = verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            true,
+            &mut diag,
+        )
+        .unwrap();
+        assert!(matched);
+        assert_eq!(diag.strict_compare_bytes_read, 4);
+    }
+
+    #[test]
+    fn verify_match_strict_unequal_files_with_fresh_signatures() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"diff");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        let mut diag = IndexDiagnostics::default();
+        let matched = verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            true,
+            &mut diag,
+        )
+        .unwrap();
+        assert!(!matched);
+        assert_eq!(diag.strict_compare_bytes_read, 4);
+    }
+
+    #[test]
+    fn verify_match_strict_stale_candidate_signature_errors() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        fs::write(&candidate, b"different").unwrap();
+        let mut diag = IndexDiagnostics::default();
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            true,
+            &mut diag,
+        ) {
+            Err(DuplicateError::CandidateChanged(text)) => assert!(text.contains("c.bin")),
+            other => panic!("expected CandidateChanged variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_match_strict_missing_candidate_errors() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate = dir.path().join("c.bin");
+        let candidate_sig = source_sig.clone();
+        let mut diag = IndexDiagnostics::default();
+        // The lockstep compare fails to open the missing candidate first, so
+        // the failure surfaces as DuplicateError::Io. io_err wraps only the
+        // OS message, so no path is included here.
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            true,
+            &mut diag,
+        ) {
+            Err(DuplicateError::Io(_)) => {}
+            other => panic!("expected Io variant, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_match_strict_non_regular_candidate_errors() {
+        // A symlink whose target matches the source: the lockstep compare
+        // follows the link and succeeds, but signature_of_regular_file
+        // rejects the symlink entry itself (not a regular file).
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let target = write_bytes(dir.path(), "target.bin", b"same");
+        let candidate = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&target, &candidate).unwrap();
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&target).unwrap();
+        let mut diag = IndexDiagnostics::default();
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            true,
+            &mut diag,
+        ) {
+            Err(DuplicateError::Io(text)) => assert!(text.contains("link.bin")),
+            other => panic!("expected Io variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_match_strict_source_changed_errors() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        fs::write(&source, b"different").unwrap();
+        let mut diag = IndexDiagnostics::default();
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            true,
+            &mut diag,
+        ) {
+            Err(DuplicateError::SourceChanged(text)) => assert!(text.contains("s.bin")),
+            other => panic!("expected SourceChanged variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_match_without_duplicates_accepts_fresh_signatures() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        let mut diag = IndexDiagnostics::default();
+        let matched = verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            false,
+            &mut diag,
+        )
+        .unwrap();
+        assert!(matched);
+        assert_eq!(diag.strict_compare_bytes_read, 0);
+    }
+
+    #[test]
+    fn verify_match_without_duplicates_stale_candidate_errors() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        fs::write(&candidate, b"different").unwrap();
+        let mut diag = IndexDiagnostics::default();
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            false,
+            &mut diag,
+        ) {
+            Err(DuplicateError::CandidateChanged(text)) => assert!(text.contains("c.bin")),
+            other => panic!("expected CandidateChanged variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_match_without_duplicates_missing_candidate_errors() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate = dir.path().join("c.bin");
+        let candidate_sig = source_sig.clone();
+        let mut diag = IndexDiagnostics::default();
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            false,
+            &mut diag,
+        ) {
+            Err(DuplicateError::Io(text)) => assert!(text.contains("c.bin")),
+            other => panic!("expected Io variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_match_without_duplicates_source_changed_errors() {
+        let dir = tempdir().unwrap();
+        let source = write_bytes(dir.path(), "s.bin", b"same");
+        let candidate = write_bytes(dir.path(), "c.bin", b"same");
+        let source_sig = signature_of_regular_file(&source).unwrap();
+        let candidate_sig = signature_of_regular_file(&candidate).unwrap();
+        fs::write(&source, b"different").unwrap();
+        let mut diag = IndexDiagnostics::default();
+        match verify_candidate_match(
+            &source,
+            &source_sig,
+            &candidate,
+            &candidate_sig,
+            false,
+            &mut diag,
+        ) {
+            Err(DuplicateError::SourceChanged(text)) => assert!(text.contains("s.bin")),
+            other => panic!("expected SourceChanged variant, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_batch {
+    use super::*;
+    use crate::scan::scan_destination;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    #[test]
+    fn stale_cached_candidates_flush_digest_batch() {
+        let dest = tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        for i in 0..DIGEST_BATCH {
+            fs::write(dest.path().join(format!("f{i:02}.jpg")), b"aaaa").unwrap();
+        }
+        idx.reconcile(&scan_destination(dest.path()).unwrap(), false)
+            .unwrap();
+        let source_digest = *blake3::hash(b"zzzz").as_bytes();
+        for i in 0..DIGEST_BATCH {
+            let relative = format!("f{i:02}.jpg");
+            let row = idx
+                .row_for_path(Path::new(&relative))
+                .unwrap()
+                .expect("reconciled row");
+            idx.cache_digest(Path::new(&relative), &row.signature, &source_digest)
+                .unwrap();
+        }
+        // Every indexed candidate grows from 4 to 5 bytes, so each cached
+        // signature is stale and must be recomputed before acceptance.
+        for i in 0..DIGEST_BATCH {
+            fs::write(dest.path().join(format!("f{i:02}.jpg")), b"bbbbb").unwrap();
+        }
+
+        let srcdir = tempdir().unwrap();
+        let source = srcdir.path().join("s.jpg");
+        fs::write(&source, b"zzzz").unwrap();
+        let sig = signature_of_regular_file(&source).unwrap();
+        let mut diag = IndexDiagnostics::default();
+
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(source_digest)
+            }
+        );
+        assert_eq!(diag.source_hash_bytes_read, 4);
+        assert_eq!(diag.destination_digests_computed, DIGEST_BATCH as u64);
+        assert_eq!(diag.destination_hash_bytes_read, (DIGEST_BATCH * 5) as u64);
+        let recomputed = *blake3::hash(b"bbbbb").as_bytes();
+        for i in 0..DIGEST_BATCH {
+            let row = idx
+                .row_for_path(Path::new(&format!("f{i:02}.jpg")))
+                .unwrap()
+                .expect("recomputed row");
+            assert_eq!(row.digest, Some(recomputed));
+            assert_eq!(row.signature.size_bytes, 5);
+        }
+    }
+
+    #[test]
+    fn uncached_candidates_flush_digest_batch() {
+        let dest = tempdir().unwrap();
+        // One more than DIGEST_BATCH so the batch flush fires mid-loop and a
+        // leftover entry remains for the final flush.
+        let count = DIGEST_BATCH + 1;
+        let mut idx = Index::open_in_memory().unwrap();
+        for i in 0..count {
+            fs::write(
+                dest.path().join(format!("g{i:02}.jpg")),
+                format!("{i:04}").as_bytes(),
+            )
+            .unwrap();
+        }
+        idx.reconcile(&scan_destination(dest.path()).unwrap(), false)
+            .unwrap();
+
+        let srcdir = tempdir().unwrap();
+        let source = srcdir.path().join("s.jpg");
+        fs::write(&source, b"zzzz").unwrap();
+        let sig = signature_of_regular_file(&source).unwrap();
+        let mut diag = IndexDiagnostics::default();
+
+        let outcome =
+            check_duplicate(dest.path(), &source, &sig, &mut idx, false, &mut diag).unwrap();
+        assert_eq!(
+            outcome,
+            DuplicateOutcome::Unique {
+                preflight_digest: Some(*blake3::hash(b"zzzz").as_bytes())
+            }
+        );
+        assert_eq!(diag.destination_digests_computed, count as u64);
+        assert_eq!(diag.destination_hash_bytes_read, (count * 4) as u64);
+        for i in 0..count {
+            let relative = format!("g{i:02}.jpg");
+            let row = idx
+                .row_for_path(Path::new(&relative))
+                .unwrap()
+                .expect("hashed row");
+            assert_eq!(
+                row.digest,
+                Some(*blake3::hash(format!("{i:04}").as_bytes()).as_bytes())
+            );
+        }
     }
 }

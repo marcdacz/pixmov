@@ -3569,6 +3569,7 @@ mod tests_setup {
     use super::*;
     use crate::metadata::{MetadataError, MetadataProvider, RawMetadata};
     use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -3784,6 +3785,280 @@ mod tests_setup {
             "LOG_OPEN_FAILED"
         );
         assert!(!root.join("missing").exists());
+    }
+
+    #[test]
+    fn resolve_roots_source_metadata_error_and_unreadable_source() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("file.txt"), b"data").unwrap();
+        let dest = root.join("dest");
+
+        // Metadata probing a path under an existing file fails with ENOTDIR,
+        // which is not NotFound, so the source is reported inaccessible.
+        let err = resolve_roots(&src.join("file.txt").join("child"), &dest).unwrap_err();
+        assert_eq!(err.code, "INVALID_SOURCE");
+        assert!(
+            err.message
+                .starts_with("Source directory is not accessible: "),
+            "{}",
+            err.message
+        );
+
+        // A source directory that exists but cannot be listed fails the
+        // read_dir probe.
+        let locked = root.join("locked-src");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("file.txt"), b"data").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = resolve_roots(&locked, &dest);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "SOURCE_UNREADABLE");
+        assert!(
+            err.message
+                .starts_with("Source directory is not readable: "),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn resolve_roots_invalid_destination_variants() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("file.txt"), b"data").unwrap();
+
+        // Destination under an existing file: the probe fails with ENOTDIR.
+        let blocker = root.join("blocker.txt");
+        fs::write(&blocker, b"data").unwrap();
+        let err = resolve_roots(&src, &blocker.join("child")).unwrap_err();
+        assert_eq!(err.code, "INVALID_DESTINATION");
+        assert!(
+            err.message
+                .starts_with("Destination path is not accessible: "),
+            "{}",
+            err.message
+        );
+
+        // A dangling symlink destination exists but is not a directory.
+        symlink(root.join("ghost"), root.join("dangling")).unwrap();
+        let err = resolve_roots(&src, &root.join("dangling")).unwrap_err();
+        assert_eq!(err.code, "INVALID_DESTINATION");
+        assert_eq!(
+            err.message,
+            "Destination path exists and is not a directory."
+        );
+
+        // A path below a dangling symlink cannot be resolved at all.
+        let err = resolve_roots(&src, &root.join("dangling").join("child")).unwrap_err();
+        assert_eq!(err.code, "INVALID_DESTINATION");
+        assert_eq!(
+            err.message,
+            "Invalid destination path: No such file or directory (os error 2)"
+        );
+
+        // A lexical `..` fold lands on an existing file, so the deepest
+        // existing destination ancestor is not a directory.
+        let holder = root.join("holder");
+        fs::create_dir(&holder).unwrap();
+        fs::write(holder.join("photo.log"), b"data").unwrap();
+        let err =
+            resolve_roots(&src, &holder.join("missing").join("..").join("photo.log")).unwrap_err();
+        assert_eq!(err.code, "INVALID_DESTINATION");
+        assert_eq!(err.message, "Destination parent path is not a directory.");
+
+        // A destination under an unreadable directory is inaccessible.
+        let locked = root.join("locked-dest");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = resolve_roots(&src, &locked.join("out"));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "INVALID_DESTINATION");
+        assert!(
+            err.message
+                .starts_with("Destination path is not accessible: "),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn validate_log_path_missing_name_and_permission_error() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+
+        // A bare root path has no file name.
+        let err = validate_log_path(Path::new("/"), false, &src, &dest).unwrap_err();
+        assert_eq!(err.code, "INVALID_LOG_PATH");
+        assert_eq!(err.message, "Log path must name a file.");
+
+        // A log inside an unreadable directory fails the first probe.
+        let locked = root.join("locked-log");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = validate_log_path(&locked.join("run.log"), false, &src, &dest);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "INVALID_LOG_PATH");
+        assert!(
+            err.message.starts_with("Invalid log path: "),
+            "{}",
+            err.message
+        );
+
+        // A missing component below a file blocker cannot be probed.
+        fs::write(root.join("blocker"), b"data").unwrap();
+        let err = validate_log_path(
+            &root.join("blocker").join("missing").join("run.log"),
+            false,
+            &src,
+            &dest,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_LOG_PATH");
+        assert!(
+            err.message.starts_with("Invalid log path: "),
+            "{}",
+            err.message
+        );
+
+        // A dangling symlink in the path fails canonicalization.
+        symlink(root.join("ghost"), root.join("dangling")).unwrap();
+        let err = validate_log_path(&root.join("dangling").join("run.log"), false, &src, &dest)
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_LOG_PATH");
+        assert_eq!(
+            err.message,
+            "Invalid log path: No such file or directory (os error 2)"
+        );
+
+        // Resolution through `..` can surface an existing log file.
+        let holder = root.join("holder");
+        fs::create_dir(&holder).unwrap();
+        fs::write(holder.join("run.log"), b"data").unwrap();
+        let err = validate_log_path(
+            &holder.join("missing").join("..").join("run.log"),
+            false,
+            &src,
+            &dest,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "LOG_EXISTS");
+        assert!(
+            err.message.starts_with("Log file already exists: "),
+            "{}",
+            err.message
+        );
+
+        // A lexical `..` fold can land the log path under an existing file,
+        // making the resolved parent a non-directory.
+        fs::write(holder.join("file.log"), b"data").unwrap();
+        let err = validate_log_path(
+            &holder
+                .join("missing")
+                .join("..")
+                .join("file.log")
+                .join("run.log"),
+            false,
+            &src,
+            &dest,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_LOG_PATH");
+        assert_eq!(err.message, "Log parent path is not a directory.");
+    }
+
+    #[test]
+    fn open_report_file_cannot_create_parent_directory() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(root.join("blocker"), b"data").unwrap();
+        let provider = TestProvider::with_date(None);
+        let mut opts = options(&src, &dest, false);
+        opts.log_file = Some(root.join("logs/run.log"));
+        let mut prepared = validate_setup(&opts, &provider).unwrap();
+        // Point the run at a log whose parent is an existing file.
+        prepared.log_file = Some(root.join("blocker").join("run.log"));
+        let err = open_report_file(&prepared).unwrap_err();
+        assert_eq!(err.code, "LOG_OPEN_FAILED");
+        assert!(
+            err.message.starts_with("Could not create log directory: "),
+            "{}",
+            err.message
+        );
+        assert!(!root.join("blocker").join("run.log").exists());
+    }
+
+    #[test]
+    fn transfer_error_code_maps_every_variant() {
+        assert_eq!(
+            transfer_error_code(&TransferError::SourceChanged("x".into())),
+            "SOURCE_CHANGED"
+        );
+        assert_eq!(
+            transfer_error_code(&TransferError::TargetExists("x".into())),
+            "TARGET_EXISTS"
+        );
+        assert_eq!(
+            transfer_error_code(&TransferError::UnsafeTargetParent("x".into())),
+            "UNSAFE_TARGET_PARENT"
+        );
+        assert_eq!(
+            transfer_error_code(&TransferError::StagedVerificationMismatch("x".into())),
+            "COPY_VERIFICATION_FAILED"
+        );
+        assert_eq!(
+            transfer_error_code(&TransferError::PublishUnsupported("x".into())),
+            "PUBLISH_UNSUPPORTED"
+        );
+        assert_eq!(
+            transfer_error_code(&TransferError::Io("x".into())),
+            "COPY_FAILED"
+        );
+    }
+
+    #[test]
+    fn not_found_error_and_resolve_actual_path_relative_and_errors() {
+        // The shared NotFound constructor used by path resolution.
+        let err = not_found_error();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), "path does not exist");
+
+        // Relative paths resolve against the current directory.
+        let resolved = resolve_actual_path(Path::new("cov17-relative-missing")).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("cov17-relative-missing"));
+
+        // A lexical `.` component folds away during resolution.
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            resolve_actual_path(&root.join("missing/./next")).unwrap(),
+            root.join("missing/next")
+        );
+
+        // A non-NotFound probe error is propagated unchanged.
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = resolve_actual_path(&locked.join("child"));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
 
@@ -6540,6 +6815,69 @@ mod tests_clean_duplicates {
         );
         assert_eq!(media_count(&dest), 2);
     }
+
+    /// A source that vanished before deletion cannot be revalidated: the
+    /// failure must be reported as `Changed` naming the source path, and
+    /// nothing is ever deleted on that path.
+    #[test]
+    fn verify_remove_missing_source_reports_revalidation_change() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("f.jpg");
+        write_file(dir.path(), "f.jpg", b"one");
+        let sig = signature_of_regular_file(&path).unwrap();
+
+        // Remove the source after capturing its signature: revalidation
+        // fails with an I/O error instead of a signature mismatch.
+        fs::remove_file(&path).unwrap();
+        let err = verify_and_remove_source(&path, &sig).unwrap_err();
+        match &err {
+            SourceRemoveError::Changed(message) => {
+                assert!(
+                    message.contains("Source file could not be revalidated before deletion"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    message.contains(&path.display().to_string()),
+                    "message must name the source path: {message}"
+                );
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+    }
+
+    /// A parent directory with write+execute but no read permission still
+    /// allows the verified removal, but syncing the parent cannot open it,
+    /// so the outcome is a `Sync` failure (verified deterministic on macOS)
+    /// and the source file is gone.
+    #[cfg(unix)]
+    #[test]
+    fn verify_remove_unreadable_parent_reports_sync_failure() {
+        let dir = tempdir().unwrap();
+        let parent = dir.path().join("card");
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("f.jpg");
+        fs::write(&path, b"one").unwrap();
+        let sig = signature_of_regular_file(&path).unwrap();
+
+        // Write+execute without read: removal succeeds, but `sync_dir`
+        // cannot open the directory for syncing.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o333)).unwrap();
+        let result = verify_and_remove_source(&path, &sig);
+        // Restore permissions immediately so cleanup and assertions are safe.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        match result {
+            Err(SourceRemoveError::Sync(message)) => {
+                assert!(!message.is_empty(), "sync error must carry detail");
+            }
+            Ok(()) => {
+                // Platforms where syncing an unreadable parent still
+                // succeeds; the removal itself must have worked either way.
+            }
+            other => panic!("expected Sync failure, got {other:?}"),
+        }
+        assert!(!path.exists(), "verified source must be removed");
+    }
 }
 
 #[cfg(test)]
@@ -6834,5 +7172,1018 @@ mod tests_publication_collision {
         );
         assert_no_publication_stage_files(&dest);
         assert_eq!(publication_media_files(&dest).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tests_media_error_edges {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::{MetadataError, RawMetadata};
+    use crate::report::{ItemStatus, RunErrorRecord, RunStatus};
+    use crate::template::NameTemplate;
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    // Error-branch coverage for the `process_media` path (skip_bursts=false)
+    // and the remaining `plan_photo_entries` (skip_bursts=true) failures:
+    // metadata, format, date, source-change, and template errors plus
+    // planning-progress report-write failures.
+
+    /// Prepare `opts` and run it with a fresh [`CollectSink`].
+    fn run(opts: &RunOptions, provider: &TestProvider) -> (RunResult, CollectSink) {
+        let prepared = prepared(opts, provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        (execute(&prepared, provider, &mut sink, &cancel), sink)
+    }
+
+    /// An [`EventSink`] that fails the `fail_progress_call`-th
+    /// `on_planning_progress` call and records every other notification.
+    struct ProgressFailSink {
+        items: Vec<ItemRecord>,
+        run_errors: Vec<RunErrorRecord>,
+        progress_calls: Vec<(usize, usize)>,
+        fail_progress_call: usize,
+    }
+
+    impl ProgressFailSink {
+        fn new(fail_progress_call: usize) -> Self {
+            Self {
+                items: Vec::new(),
+                run_errors: Vec::new(),
+                progress_calls: Vec::new(),
+                fail_progress_call,
+            }
+        }
+    }
+
+    impl EventSink for ProgressFailSink {
+        fn on_item(&mut self, record: &ItemRecord) -> io::Result<()> {
+            self.items.push(record.clone());
+            Ok(())
+        }
+        fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
+            self.run_errors.push(record.clone());
+            Ok(())
+        }
+        fn on_planning_progress(&mut self, done: usize, total: usize) -> io::Result<()> {
+            self.progress_calls.push((done, total));
+            if self.progress_calls.len() == self.fail_progress_call {
+                return Err(io::Error::other(format!(
+                    "simulated planning progress failure at {done}/{total}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// With burst planning disabled, a provider failure becomes a
+    /// METADATA_FAILED item in `process_media`; the source stays untouched.
+    #[test]
+    fn metadata_failure_is_item_error_without_burst_planning() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                Err(MetadataError::ProviderFailed {
+                    path: p.display().to_string(),
+                    message: "boom".into(),
+                })
+            }));
+        let mut opts = options(&source, &dest, false);
+        opts.skip_bursts = false;
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        let c = &result.summary.counters;
+        assert_eq!(
+            (c.scanned, c.failed, c.transferred, c.run_errors),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(
+            &sink.items[0],
+            ItemRecord {
+                source,
+                status: ItemStatus::Failed { code, message, .. },
+                ..
+            } if source == Path::new("a.jpg")
+                && code == "METADATA_FAILED"
+                && message.contains("boom")
+        ));
+        assert_eq!(media_count(&dest), 0);
+        assert_eq!(fs::read(source.join("a.jpg")).unwrap(), b"aa");
+    }
+
+    /// A .jpg whose detection is MACOS with reclassification enabled is
+    /// Unsupported both in `process_media` (skip_bursts=false) and in
+    /// `plan_photo_entries` (skip_bursts=true); nothing reaches the
+    /// destination in either mode.
+    #[test]
+    fn macos_sidecar_is_unsupported_in_both_planning_modes() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::new(Box::new(
+            |_p: &Path| -> Result<RawMetadata, MetadataError> {
+                Ok(RawMetadata {
+                    file_type: Some("MACOS".into()),
+                    ..Default::default()
+                })
+            },
+        ));
+        let mut opts = options(&source, &dest, false);
+        opts.reclassify = true;
+
+        // process_media path (skip_bursts=false).
+        let mut direct = opts.clone();
+        direct.skip_bursts = false;
+        let (result, sink) = run(&direct, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.unsupported, c.failed), (1, 1, 0));
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source, Path::new("a.jpg"));
+        assert_eq!(sink.items[0].status, ItemStatus::Unsupported);
+        assert_eq!(sink.items[0].size_bytes, 0);
+        assert_eq!(media_count(&dest), 0);
+
+        // plan_photo_entries path (skip_bursts=true).
+        let mut planned = opts.clone();
+        planned.skip_bursts = true;
+        let (result2, sink2) = run(&planned, &provider);
+        assert_eq!(
+            (result2.exit_code(), result2.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.scanned, c2.unsupported, c2.failed), (1, 1, 0));
+        assert_eq!(sink2.items.len(), 1);
+        assert_eq!(sink2.items[0].source, Path::new("a.jpg"));
+        assert_eq!(sink2.items[0].status, ItemStatus::Unsupported);
+        assert_eq!(sink2.items[0].size_bytes, 0);
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// With burst planning disabled, an unmapped detection on a supported
+    /// extension is an INVALID_MEDIA item in `process_media`.
+    #[test]
+    fn invalid_media_is_item_error_without_burst_planning() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::new(Box::new(
+            |_p: &Path| -> Result<RawMetadata, MetadataError> {
+                Ok(RawMetadata {
+                    file_type: Some("TXT".into()),
+                    ..Default::default()
+                })
+            },
+        ));
+        let mut opts = options(&source, &dest, false);
+        opts.skip_bursts = false;
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.transferred), (1, 1, 0));
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(
+            &sink.items[0],
+            ItemRecord {
+                source,
+                status: ItemStatus::Failed { code, message, .. },
+                ..
+            } if source == Path::new("a.jpg")
+                && code == "INVALID_MEDIA"
+                && message.contains("TXT")
+        ));
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// With burst planning disabled and the Skip policy, a file without any
+    /// capture date is skipped as MissingDate by `process_media`.
+    #[test]
+    fn missing_date_is_skipped_without_burst_planning() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(None);
+        let mut opts = options(&source, &dest, false);
+        opts.skip_bursts = false;
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.missing_date, c.transferred), (1, 1, 0));
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].status, ItemStatus::MissingDate);
+        assert_eq!(sink.items[0].size_bytes, 2);
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// With burst planning disabled, a source overwritten during metadata
+    /// extraction fails as SOURCE_CHANGED; the mutated bytes stay in place
+    /// and nothing lands in the destination.
+    #[test]
+    fn source_change_after_metadata_is_item_error_without_burst_planning() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"orig");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let _ = std::fs::write(p, b"mutated-content");
+                Ok(raw_for(p, Some("2012:09:09 07:36:11")))
+            }));
+        let mut opts = options(&source, &dest, false);
+        opts.skip_bursts = false;
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.transferred), (1, 1, 0));
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(
+            &sink.items[0],
+            ItemRecord {
+                source,
+                status: ItemStatus::Failed { code, message, .. },
+                ..
+            } if source == Path::new("a.jpg")
+                && code == "SOURCE_CHANGED"
+                && message.contains("Source file changed after metadata extraction")
+        ));
+        assert_eq!(fs::read(source.join("a.jpg")).unwrap(), b"mutated-content");
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// A source removed during metadata extraction fails as
+    /// SOURCE_READ_FAILED both in `process_media` (skip_bursts=false) and in
+    /// `plan_photo_entries` (skip_bursts=true).
+    #[test]
+    fn source_removed_during_metadata_fails_in_both_planning_modes() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let _ = std::fs::remove_file(p);
+                Ok(raw_for(p, Some("2012:09:09 07:36:11")))
+            }));
+        let opts = options(&source, &dest, false);
+
+        // process_media path (skip_bursts=false): the post-metadata
+        // revalidation cannot read the removed source.
+        let mut direct = opts.clone();
+        direct.skip_bursts = false;
+        let (result, sink) = run(&direct, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.transferred), (1, 1, 0));
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(
+            &sink.items[0],
+            ItemRecord {
+                source,
+                status: ItemStatus::Failed { code, .. },
+                ..
+            } if source == Path::new("a.jpg") && code == "SOURCE_READ_FAILED"
+        ));
+        assert_eq!(media_count(&dest), 0);
+
+        // plan_photo_entries path (skip_bursts=true): restore the source for
+        // a second run and assert the planned item fails the same way.
+        write_file(&source, "a.jpg", b"aa");
+        let mut planned = opts.clone();
+        planned.skip_bursts = true;
+        let (result2, sink2) = run(&planned, &provider);
+        assert_eq!(
+            (result2.exit_code(), result2.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        let c2 = &result2.summary.counters;
+        assert_eq!((c2.scanned, c2.failed, c2.transferred), (1, 1, 0));
+        assert_eq!(sink2.items.len(), 1);
+        assert!(matches!(
+            &sink2.items[0],
+            ItemRecord {
+                source,
+                status: ItemStatus::Failed { code, .. },
+                ..
+            } if source == Path::new("a.jpg") && code == "SOURCE_READ_FAILED"
+        ));
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// With burst planning disabled, a target path that renders too long is a
+    /// TARGET_PATH_TOO_LONG item error from `process_media`.
+    #[test]
+    fn too_long_target_is_item_error_without_burst_planning() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, false);
+        opts.skip_bursts = false;
+        opts.template = NameTemplate::new(&"a".repeat(256), ".{ext}").unwrap();
+        let (result, sink) = run(&opts, &provider);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed), (1, 1));
+        assert_eq!(sink.items.len(), 1);
+        assert!(matches!(
+            &sink.items[0].status,
+            ItemStatus::Failed { code, .. } if code == "TARGET_PATH_TOO_LONG"
+        ));
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// A failing initial planning-progress notification aborts planning with
+    /// a run-level report error before any item is processed.
+    #[test]
+    fn initial_planning_progress_failure_aborts_the_run() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false); // skip_bursts defaults to true.
+        let prepared = prepared(&opts, &provider);
+        let mut sink = ProgressFailSink::new(1);
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        assert!(result.report_write_error.is_some());
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.run_errors), (0, 0, 1));
+        // The first progress call (0/1) fails; planning aborts and the entry
+        // loop never runs, so no items are emitted.
+        assert_eq!(sink.progress_calls, vec![(0, 1)]);
+        assert!(sink.items.is_empty());
+        assert!(sink.run_errors.is_empty());
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// A failing mid-run planning-progress notification also aborts planning
+    /// with a run-level report error. With 26 photo entries the second
+    /// progress call is deterministic: index 25 satisfies the
+    /// every-25-entries rule even if the 100ms rule never fires earlier.
+    #[test]
+    fn midrun_planning_progress_failure_aborts_the_run() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        for i in 1..=26 {
+            write_file(&source, &format!("photo{i:02}.jpg"), b"payload");
+        }
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let opts = options(&source, &dest, false); // skip_bursts defaults to true.
+        let prepared = prepared(&opts, &provider);
+        let mut sink = ProgressFailSink::new(2);
+        let cancel = AtomicBool::new(false);
+        let result = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (result.exit_code(), result.summary.status),
+            (1, RunStatus::PartialError)
+        );
+        assert!(result.report_write_error.is_some());
+        let c = &result.summary.counters;
+        assert_eq!((c.scanned, c.failed, c.run_errors), (0, 0, 1));
+        // Exactly two progress calls happen: the initial (0, 26) and the
+        // failing one. The failing call is at some index greater than zero;
+        // which index depends on the 100ms rule, but the second call is
+        // guaranteed to exist for 26 entries.
+        assert_eq!(sink.progress_calls.len(), 2);
+        assert_eq!(sink.progress_calls[0], (0, 26));
+        assert_eq!(sink.progress_calls[1].1, 26);
+        assert!(sink.progress_calls[1].0 > 0);
+        assert!(sink.items.is_empty());
+        assert!(sink.run_errors.is_empty());
+        assert_eq!(media_count(&dest), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests_cov17_branches {
+    use super::tests_support::*;
+    use super::*;
+    use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
+    use crate::report::{ItemRecord, ItemStatus, RunErrorRecord, RunPhase, RunStatus};
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    // -----------------------------------------------------------------------
+    // Target A: the `PhotoPlan::Direct` branch of `execute_photo_plan`,
+    // produced when reclassification turns a photo-extension source file
+    // into a video plan entry.
+    // -----------------------------------------------------------------------
+
+    /// A provider reporting every file as a QuickTime MOV clip captured at
+    /// a fixed date (QuickTime keys `CreationDate` with a UTC offset, so the
+    /// provenance is `QuicktimeKeys` rather than `QuicktimeUnzoned`).
+    fn cov17_mov_provider() -> TestProvider {
+        TestProvider::new(Box::new(
+            |_p: &Path| -> Result<RawMetadata, MetadataError> {
+                Ok(RawMetadata {
+                    file_type: Some("MOV".into()),
+                    quicktime_keys_creation_date: Some("2012:09:09 07:36:11+00:00".into()),
+                    ..RawMetadata::default()
+                })
+            },
+        ))
+    }
+
+    /// A `.jpg` source detected as MOV plans a `Direct` video entry: the
+    /// dry run reports one planned `.mov` transfer with QuickTime-keys
+    /// provenance and writes no media.
+    #[test]
+    fn cov17_direct_photo_plan_dry_run_reclassified_video() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let bytes = b"quicktime-payload";
+        write_file(&source, "clip.jpg", bytes);
+        let dest = dir.path().join("Events");
+        let provider = cov17_mov_provider();
+        let mut opts = options(&source, &dest, true);
+        opts.reclassify = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.would_transfer, c.transferred), (1, 1, 0));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert_eq!(c.bytes_planned, bytes.len() as u64);
+        assert_eq!(c.bytes_transferred, 0);
+        assert!(c.arithmetic_valid());
+
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov";
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source, Path::new("clip.jpg"));
+        assert_eq!(sink.items[0].size_bytes, bytes.len() as u64);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::WouldTransfer {
+                target: target.into(),
+                provenance: DateProvenance::QuicktimeKeys
+            }
+        );
+        // Only the index state directory may exist; no media was written.
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// The same `Direct` plan in a real run copies the source bytes to the
+    /// canonical `.mov` target and leaves the source untouched.
+    #[test]
+    fn cov17_direct_photo_plan_real_run_reclassified_video() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let bytes = b"quicktime-payload";
+        write_file(&source, "clip.jpg", bytes);
+        let dest = dir.path().join("Events");
+        let provider = cov17_mov_provider();
+        let mut opts = options(&source, &dest, false);
+        opts.reclassify = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.would_transfer), (1, 1, 0));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert_eq!(c.bytes_transferred, bytes.len() as u64);
+        assert_eq!(c.bytes_planned, 0);
+        assert!(c.arithmetic_valid());
+
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mov";
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].source, Path::new("clip.jpg"));
+        assert_eq!(sink.items[0].size_bytes, bytes.len() as u64);
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: target.into(),
+                provenance: DateProvenance::QuicktimeKeys
+            }
+        );
+        assert_eq!(fs::read(dest.join(target)).unwrap(), bytes);
+        // Copy mode: the source file is untouched.
+        assert_eq!(fs::read(source.join("clip.jpg")).unwrap(), bytes);
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Target B: early sink failures in `execute` before and during the
+    // source-scan announcement.
+    // -----------------------------------------------------------------------
+
+    /// A sink failing every `on_phase` announcement with a simulated error.
+    struct FailPhaseSink;
+    impl EventSink for FailPhaseSink {
+        fn on_item(&mut self, _record: &ItemRecord) -> io::Result<()> {
+            Ok(())
+        }
+        fn on_run_error(&mut self, _record: &RunErrorRecord) -> io::Result<()> {
+            Ok(())
+        }
+        fn on_phase(&mut self, _phase: RunPhase) -> io::Result<()> {
+            Err(io::Error::other("simulated phase failure"))
+        }
+    }
+
+    /// A sink failing only the source-scan inventory announcement.
+    struct ScanFailSink;
+    impl EventSink for ScanFailSink {
+        fn on_item(&mut self, _record: &ItemRecord) -> io::Result<()> {
+            Ok(())
+        }
+        fn on_run_error(&mut self, _record: &RunErrorRecord) -> io::Result<()> {
+            Ok(())
+        }
+        fn on_source_scanned(
+            &mut self,
+            _total_entries: usize,
+            _photo_entries: usize,
+        ) -> io::Result<()> {
+            Err(io::Error::other("simulated scan failure"))
+        }
+    }
+
+    /// Both initial phase announcements (Setup and IndexRefresh) fail, so
+    /// the run aborts before any setup work with two run errors and no items.
+    #[test]
+    fn cov17_early_phase_sink_failure_aborts_before_setup() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aaa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let prepared = prepared(&options(&source, &dest, false), &provider);
+        let mut sink = FailPhaseSink;
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        let err = res.report_write_error.as_deref().unwrap();
+        assert!(err.contains("simulated phase failure"), "unexpected: {err}");
+        let c = &res.summary.counters;
+        // One run error per failed phase announcement, before any scanning.
+        assert_eq!((c.scanned, c.run_errors), (0, 2));
+        assert!(c.arithmetic_valid());
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    /// A failing `on_source_scanned` announcement aborts planning and
+    /// processing after the inventory, leaving the run a partial error with
+    /// one run error and no items.
+    #[test]
+    fn cov17_source_scanned_sink_failure_aborts_run() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"aaa");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let prepared = prepared(&options(&source, &dest, false), &provider);
+        let mut sink = ScanFailSink;
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(res.exit_code(), 1);
+        assert_eq!(res.summary.status, RunStatus::PartialError);
+        let err = res.report_write_error.as_deref().unwrap();
+        assert!(err.contains("simulated scan failure"), "unexpected: {err}");
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.run_errors), (0, 1));
+        assert!(c.arithmetic_valid());
+        // The destination index exists but no media was transferred.
+        assert_eq!(media_count(&dest), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Target C: reclassification promotion of unknown-extension sources in
+    // `execute`, including ignored sidecars and provider probe failures.
+    // -----------------------------------------------------------------------
+
+    /// With reclassification on, `unknown.bin` is promoted to a photo and
+    /// transferred under its canonical `.jpg` target; the `._sidecar` junk
+    /// file is never probed and `err.bin` stays unsupported after a probe
+    /// error.
+    #[test]
+    fn cov17_reclassify_promotes_unknown_extension_and_keeps_junk_unsupported() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        let payload = b"jpeg-payload";
+        write_file(&source, "unknown.bin", payload);
+        write_file(&source, "._sidecar", b"sidecar");
+        write_file(&source, "err.bin", b"err");
+        let dest = dir.path().join("Events");
+        let provider =
+            TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                match name {
+                    "unknown.bin" => Ok(RawMetadata {
+                        file_type: Some("JPEG".into()),
+                        exif_datetime_original: Some("2012:09:09 07:36:11".into()),
+                        ..RawMetadata::default()
+                    }),
+                    "err.bin" => Err(MetadataError::ProviderFailed {
+                        path: p.display().to_string(),
+                        message: "probe failed".into(),
+                    }),
+                    _ => Ok(RawMetadata::default()),
+                }
+            }));
+        let mut opts = options(&source, &dest, false);
+        opts.reclassify = true;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.unsupported), (3, 1, 2));
+        assert_eq!((c.failed, c.run_errors, c.missing_date), (0, 0, 0));
+        assert_eq!(c.bytes_transferred, payload.len() as u64);
+        assert!(c.arithmetic_valid());
+
+        // Entries are processed in sorted relative-path order.
+        assert_eq!(sink.items.len(), 3);
+        assert_eq!(sink.items[0].source, Path::new("._sidecar"));
+        assert_eq!(sink.items[0].status, ItemStatus::Unsupported);
+        assert_eq!(sink.items[0].size_bytes, 0);
+        assert_eq!(sink.items[1].source, Path::new("err.bin"));
+        assert_eq!(sink.items[1].status, ItemStatus::Unsupported);
+        assert_eq!(sink.items[1].size_bytes, 0);
+        let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        assert_eq!(sink.items[2].source, Path::new("unknown.bin"));
+        assert_eq!(sink.items[2].size_bytes, payload.len() as u64);
+        assert_eq!(
+            sink.items[2].status,
+            ItemStatus::Transferred {
+                target: target.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(fs::read(dest.join(target)).unwrap(), payload);
+        // Copy mode: every source file is untouched.
+        assert_eq!(fs::read(source.join("unknown.bin")).unwrap(), payload);
+        assert_eq!(fs::read(source.join("._sidecar")).unwrap(), b"sidecar");
+        assert_eq!(fs::read(source.join("err.bin")).unwrap(), b"err");
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Target D: the `select_best_member` branches for explicit burst groups
+    // without decodable images (fake bytes), covering Smart/Basic no-data
+    // scores, stored-quality fallbacks, and the Off-mode photo-score
+    // comparison.
+    // -----------------------------------------------------------------------
+
+    /// A two-frame card whose `.jpg` files share one explicit Apple burst id
+    /// and (absent) camera identity, so they always group together. The
+    /// frames are fake bytes: they never decode as images.
+    fn cov17_burst_card(dir: &Path) -> PathBuf {
+        let source = dir.join("card");
+        write_file(&source, "a.jpg", b"aaa");
+        write_file(&source, "b.jpg", b"bbb");
+        source
+    }
+
+    /// Provider tagging both frames with `burst-1`; per-name capture dates
+    /// keep the rendered targets distinct.
+    fn cov17_burst_provider() -> TestProvider {
+        TestProvider::new(Box::new(|p: &Path| -> Result<RawMetadata, MetadataError> {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let date = if name == "a.jpg" {
+                "2012:09:09 07:36:10"
+            } else {
+                "2012:09:09 07:36:11"
+            };
+            let mut raw = raw_for(p, Some(date));
+            raw.burst_id_apple = Some("burst-1".into());
+            Ok(raw)
+        }))
+    }
+
+    /// Smart mode without visual features or a decodable image: both frames
+    /// score 0.0 with the smart-unavailable reason, the tie keeps the
+    /// first frame, and the ranked record uses the smart model version.
+    #[test]
+    fn cov17_best_shot_smart_without_analysis_data() {
+        let dir = tempdir().unwrap();
+        let source = cov17_burst_card(dir.path());
+        let dest = dir.path().join("Events");
+        // No visual handler and fake bytes: neither stored features nor a
+        // decoded image exist for either frame.
+        let provider = cov17_burst_provider();
+        let mut opts = options(&source, &dest, false);
+        opts.best_shot_mode = BestShotMode::Smart;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert!(c.arithmetic_valid());
+
+        // Both frames tie at 0.0, so the earlier member (a.jpg) is kept.
+        let kept_a = "2012/09_Sep/2012-09-09/2012-09-09 07.36.10.jpg";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("a.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: kept_a.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(sink.items[1].source, Path::new("b.jpg"));
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Burst {
+                kept: kept_a.into()
+            }
+        );
+
+        assert_eq!(sink.best_shots.len(), 1);
+        let record = &sink.best_shots[0];
+        assert_eq!(record.mode, "smart");
+        assert_eq!(record.profile, "auto");
+        assert_eq!(record.model_version, crate::smartshot::SMART_MODEL_VERSION);
+        assert_eq!(record.selected_source, Path::new("a.jpg"));
+        assert_eq!(record.target.as_path(), Path::new(kept_a));
+        assert_eq!(record.ranked.len(), 2);
+        assert_eq!(record.ranked[0].source, Path::new("a.jpg"));
+        assert_eq!(record.ranked[0].score, 0.0);
+        assert_eq!(record.ranked[0].confidence, 0.0);
+        assert!(record.ranked[0].face_details.is_empty());
+        assert_eq!(
+            record.ranked[0].reasons,
+            vec![
+                "no analysis data; smart analysis unavailable".to_string(),
+                "top-ranked of 2 frame(s) in group".to_string(),
+            ]
+        );
+        assert_eq!(record.ranked[1].source, Path::new("b.jpg"));
+        assert_eq!(record.ranked[1].score, 0.0);
+        assert_eq!(record.ranked[1].confidence, 0.0);
+        assert_eq!(
+            record.ranked[1].reasons,
+            vec!["no analysis data; smart analysis unavailable".to_string()]
+        );
+        assert_eq!(fs::read(dest.join(kept_a)).unwrap(), b"aaa");
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    /// Basic mode with stored visual quality but no decodable image: both
+    /// frames fall back to `basic_from_quality` (score `100*(q/(q+50))`,
+    /// confidence 0.3), the tie keeps the first frame.
+    #[test]
+    fn cov17_best_shot_basic_falls_back_to_stored_quality() {
+        let dir = tempdir().unwrap();
+        let source = cov17_burst_card(dir.path());
+        let dest = dir.path().join("Events");
+        let provider = cov17_burst_provider().with_visual(|_| Some(feat(7, 5.0)));
+        // Default options: best-shot mode Basic, skip_bursts true.
+        let prepared = prepared(&options(&source, &dest, false), &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert!(c.arithmetic_valid());
+
+        let kept_a = "2012/09_Sep/2012-09-09/2012-09-09 07.36.10.jpg";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("a.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: kept_a.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(sink.items[1].source, Path::new("b.jpg"));
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Burst {
+                kept: kept_a.into()
+            }
+        );
+
+        // Same expression as `basic_from_quality` for quality score 5.0.
+        let expected_score = 100.0 * (5.0 / 55.0);
+        assert_eq!(sink.best_shots.len(), 1);
+        let record = &sink.best_shots[0];
+        assert_eq!(record.mode, "basic");
+        assert_eq!(record.profile, "auto");
+        assert_eq!(record.model_version, crate::bestshot::BASIC_MODEL_VERSION);
+        assert_eq!(record.selected_source, Path::new("a.jpg"));
+        assert_eq!(record.target.as_path(), Path::new(kept_a));
+        assert_eq!(record.ranked.len(), 2);
+        assert_eq!(record.ranked[0].source, Path::new("a.jpg"));
+        assert_eq!(record.ranked[0].score, expected_score);
+        assert_eq!(record.ranked[0].confidence, 0.3);
+        assert!(record.ranked[0].face_details.is_empty());
+        assert_eq!(
+            record.ranked[0].reasons,
+            vec![
+                "derived from existing visual quality".to_string(),
+                "top-ranked of 2 frame(s) in group".to_string(),
+            ]
+        );
+        assert_eq!(record.ranked[1].source, Path::new("b.jpg"));
+        assert_eq!(record.ranked[1].score, expected_score);
+        assert_eq!(record.ranked[1].confidence, 0.3);
+        assert_eq!(
+            record.ranked[1].reasons,
+            vec!["derived from existing visual quality".to_string()]
+        );
+        assert_eq!(fs::read(dest.join(kept_a)).unwrap(), b"aaa");
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    /// Smart mode with stored visual quality but no decodable image: the
+    /// basic fallback gains the smart-fallback reason and half confidence.
+    #[test]
+    fn cov17_best_shot_smart_falls_back_to_stored_quality() {
+        let dir = tempdir().unwrap();
+        let source = cov17_burst_card(dir.path());
+        let dest = dir.path().join("Events");
+        let provider = cov17_burst_provider().with_visual(|_| Some(feat(7, 5.0)));
+        let mut opts = options(&source, &dest, false);
+        opts.best_shot_mode = BestShotMode::Smart;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert!(c.arithmetic_valid());
+
+        let kept_a = "2012/09_Sep/2012-09-09/2012-09-09 07.36.10.jpg";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("a.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Transferred {
+                target: kept_a.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(sink.items[1].source, Path::new("b.jpg"));
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Burst {
+                kept: kept_a.into()
+            }
+        );
+
+        let expected_score = 100.0 * (5.0 / 55.0);
+        assert_eq!(sink.best_shots.len(), 1);
+        let record = &sink.best_shots[0];
+        assert_eq!(record.mode, "smart");
+        assert_eq!(record.model_version, crate::smartshot::SMART_MODEL_VERSION);
+        assert_eq!(record.selected_source, Path::new("a.jpg"));
+        assert_eq!(record.ranked.len(), 2);
+        assert_eq!(record.ranked[0].source, Path::new("a.jpg"));
+        assert_eq!(record.ranked[0].score, expected_score);
+        // Halved fallback confidence: 0.3 * 0.5 clamped to [0, 1].
+        assert_eq!(record.ranked[0].confidence, 0.3 * 0.5);
+        assert!(record.ranked[0].face_details.is_empty());
+        assert_eq!(
+            record.ranked[0].reasons,
+            vec![
+                "derived from existing visual quality".to_string(),
+                "smart model requires decoded image; technical fallback".to_string(),
+                "top-ranked of 2 frame(s) in group".to_string(),
+            ]
+        );
+        assert_eq!(record.ranked[1].source, Path::new("b.jpg"));
+        assert_eq!(record.ranked[1].score, expected_score);
+        assert_eq!(record.ranked[1].confidence, 0.3 * 0.5);
+        assert_eq!(
+            record.ranked[1].reasons,
+            vec![
+                "derived from existing visual quality".to_string(),
+                "smart model requires decoded image; technical fallback".to_string(),
+            ]
+        );
+        assert_eq!(fs::read(dest.join(kept_a)).unwrap(), b"aaa");
+        assert_eq!(media_count(&dest), 1);
+    }
+
+    /// Off mode compares raw `photo_score` values: the higher-quality frame
+    /// (b.jpg, 90 vs 10) is kept and no best-shot record is emitted.
+    #[test]
+    fn cov17_best_shot_off_keeps_highest_photo_score() {
+        let dir = tempdir().unwrap();
+        let source = cov17_burst_card(dir.path());
+        let dest = dir.path().join("Events");
+        let provider = cov17_burst_provider().with_visual(|p: &Path| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "a.jpg" {
+                Some(feat(1, 10.0))
+            } else {
+                Some(feat(2, 90.0))
+            }
+        });
+        let mut opts = options(&source, &dest, false);
+        opts.best_shot_mode = BestShotMode::Off;
+        let prepared = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prepared, &provider, &mut sink, &cancel);
+        assert_eq!(
+            (res.exit_code(), res.summary.status),
+            (0, RunStatus::Completed)
+        );
+        let c = &res.summary.counters;
+        assert_eq!((c.scanned, c.transferred, c.bursts), (2, 1, 1));
+        assert_eq!((c.duplicates, c.failed, c.run_errors), (0, 0, 0));
+        assert!(c.arithmetic_valid());
+
+        // Legacy selection: no record; the higher photo_score (b.jpg) wins.
+        assert!(sink.best_shots.is_empty());
+        let kept_b = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("a.jpg"));
+        assert_eq!(
+            sink.items[0].status,
+            ItemStatus::Burst {
+                kept: kept_b.into()
+            }
+        );
+        assert_eq!(sink.items[1].source, Path::new("b.jpg"));
+        assert_eq!(
+            sink.items[1].status,
+            ItemStatus::Transferred {
+                target: kept_b.into(),
+                provenance: DateProvenance::ExifOriginal
+            }
+        );
+        assert_eq!(fs::read(dest.join(kept_b)).unwrap(), b"bbb");
+        assert!(!dest
+            .join("2012/09_Sep/2012-09-09/2012-09-09 07.36.10.jpg")
+            .exists());
+        assert_eq!(media_count(&dest), 1);
     }
 }

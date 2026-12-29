@@ -428,6 +428,35 @@ where
     })
 }
 
+/// Worker body shared by [`run_tui`] and its tests: build the [`WorkerSink`],
+/// execute the prepared run, and write the report footer when reporting
+/// succeeded. Returns the run result plus any footer write error.
+fn run_tui_worker(
+    prepared: &PreparedRun,
+    provider: &(dyn MetadataProvider + Send + Sync),
+    cancel: &AtomicBool,
+    log_file: Option<File>,
+    tx: SyncSender<TuiEvent>,
+    priority_tx: Sender<TuiEvent>,
+    dropped: Arc<AtomicUsize>,
+) -> (RunResult, Option<String>) {
+    let mut sink = WorkerSink {
+        tx,
+        priority_tx,
+        dropped,
+        log_file,
+        log_level: prepared.log_level,
+    };
+    let result = execute(prepared, provider, &mut sink, cancel);
+    let mut footer_error = None;
+    if result.report_write_error.is_none() {
+        if let Err(err) = sink.write_footer(&result.summary) {
+            footer_error = Some(err.to_string());
+        }
+    }
+    (result, footer_error)
+}
+
 /// Run `prepared` interactively: a worker thread executes the run and pushes
 /// events to the TUI, while this thread polls input, folds events into the
 /// application state, and redraws. Returns the run result plus any report
@@ -454,21 +483,15 @@ pub fn run_tui(
         cancel,
         app,
         move |tx, priority_tx, dropped| {
-            let mut sink = WorkerSink {
+            run_tui_worker(
+                prepared,
+                provider,
+                cancel,
+                log_file,
                 tx,
                 priority_tx,
                 dropped,
-                log_file,
-                log_level: prepared.log_level,
-            };
-            let result = execute(prepared, provider, &mut sink, cancel);
-            let mut footer_error = None;
-            if result.report_write_error.is_none() {
-                if let Err(err) = sink.write_footer(&result.summary) {
-                    footer_error = Some(err.to_string());
-                }
-            }
-            (result, footer_error)
+            )
         },
     )
 }
@@ -476,13 +499,18 @@ pub fn run_tui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::model::{ActivityFilter, TuiStatus};
     use chrono::Utc;
-    use pixmov_core::config::OperationMode;
-    use pixmov_core::metadata::DateProvenance;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use pixmov_core::bestshot::{BestShotMode, BestShotProfile};
+    use pixmov_core::config::{MissingDatePolicy, OperationMode};
+    use pixmov_core::engine::{validate_setup, RunOptions};
+    use pixmov_core::metadata::{DateProvenance, MetadataError, RawMetadata};
     use pixmov_core::report::{
         BestShotFrameRecord, BestShotRecord, IndexDiagnostics, ItemStatus, RunCounters, RunStatus,
         Timings,
     };
+    use pixmov_core::template::NameTemplate;
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::Receiver;
@@ -493,6 +521,22 @@ mod tests {
         Receiver<TuiEvent>,
         Arc<AtomicUsize>,
     );
+
+    /// Serializes the tests that mutate the process-global panic hook or that
+    /// panic deliberately. `TerminalSession::enter_with`'s failure path holds
+    /// its hook-slot mutex across `std::panic::set_hook`, while a panic firing
+    /// through the installed session hook takes that slot mutex under the
+    /// global hook table's read lock; running a deliberate panic concurrently
+    /// with that failure path can invert the two lock orders and deadlock.
+    /// Keeping the hook-sensitive tests sequential removes the overlap
+    /// without changing what either test verifies.
+    static HOOK_SENSITIVE_TESTS: Mutex<()> = Mutex::new(());
+
+    fn lock_hook_sensitive_tests() -> std::sync::MutexGuard<'static, ()> {
+        HOOK_SENSITIVE_TESTS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
 
     fn transferred() -> ItemRecord {
         ItemRecord {
@@ -559,6 +603,10 @@ mod tests {
             (KeyCode::Esc, none, Some(TuiKey::Escape)),
             (KeyCode::Up, none, Some(TuiKey::Up)),
             (KeyCode::Down, none, Some(TuiKey::Down)),
+            (KeyCode::PageUp, none, Some(TuiKey::PageUp)),
+            (KeyCode::PageDown, none, Some(TuiKey::PageDown)),
+            (KeyCode::Home, none, Some(TuiKey::Home)),
+            (KeyCode::End, none, Some(TuiKey::End)),
             (KeyCode::Char('c'), ctrl, Some(TuiKey::Cancel)),
             (KeyCode::Char('c'), none, None),
             (KeyCode::Char('q'), none, Some(TuiKey::Quit)),
@@ -735,6 +783,37 @@ mod tests {
         assert!(content.ends_with('\n'));
     }
 
+    #[test]
+    fn worker_sink_report_line_and_footer_without_log_or_when_disallowed() {
+        // A disallowed line is skipped even when a log file is present.
+        let named = tempfile::NamedTempFile::new().unwrap();
+        let (mut sink, _rx, _prx, _dropped) =
+            make_sink(4, LogLevel::Info, Some(File::create(named.path()).unwrap()));
+        sink.write_report_line("suppressed", false).unwrap();
+        assert!(read_file(named.path()).is_empty());
+
+        // An allowed line and the footer both succeed without a log file.
+        let (mut plain, _rx2, _prx2, _dropped2) = make_sink(4, LogLevel::Info, None);
+        plain.write_report_line("x", true).unwrap();
+        plain.write_footer(&summary(RunStatus::Completed)).unwrap();
+    }
+
+    #[test]
+    fn worker_sink_on_run_error_writes_report_line_to_log_file() {
+        // Errors are allowed at the Info level: the record reaches the
+        // priority channel and its report line lands in the log file.
+        let named = tempfile::NamedTempFile::new().unwrap();
+        let (mut sink, _rx, prx, _dropped) =
+            make_sink(4, LogLevel::Info, Some(File::create(named.path()).unwrap()));
+        sink.on_run_error(&RunErrorRecord {
+            code: "E2".into(),
+            message: "disk full".into(),
+        })
+        .unwrap();
+        assert!(matches!(prx.try_recv(), Ok(TuiEvent::RunError(_))));
+        assert_eq!(read_file(named.path()), "RUN ERROR [E2] disk full\n");
+    }
+
     /// Fake terminal operations recording each call name in a shared log;
     /// `fail_enter_alt_hide` makes the alternate-screen entry fail.
     struct FakeTerminalOps {
@@ -783,6 +862,9 @@ mod tests {
 
     #[test]
     fn terminal_session_startup_failure_after_raw_mode_restores_terminal_and_panic_hook() {
+        // Serialized with the deliberate worker-panic test; see
+        // HOOK_SENSITIVE_TESTS for the lock-order rationale.
+        let _hook_guard = lock_hook_sensitive_tests();
         let old_hook = std::panic::take_hook();
         let sentinel_fired = Arc::new(AtomicBool::new(false));
         let probe_flag = Arc::clone(&sentinel_fired);
@@ -880,6 +962,93 @@ mod tests {
         }
     }
 
+    /// One TUI state snapshot recorded per successful draw by
+    /// [`SnapshotUiSession`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DrawSnapshot {
+        filter: ActivityFilter,
+        show_help: bool,
+        follow: bool,
+        activity_len: usize,
+        scanned: u64,
+        status: TuiStatus,
+    }
+
+    /// UI session recording a [`DrawSnapshot`] for every successful draw and
+    /// failing the draw numbered `fail_at` (1-based) to exercise draw-failure
+    /// paths. On drop it restores the terminal through the shared restore
+    /// helper, so restoration is observable when `run_ui_loop` consumes it.
+    struct SnapshotUiSession {
+        ops: FakeTerminalOps,
+        draws: Arc<AtomicUsize>,
+        snapshots: Arc<Mutex<Vec<DrawSnapshot>>>,
+        fail_at: Option<usize>,
+    }
+
+    impl UiSession for SnapshotUiSession {
+        fn draw(&mut self, app: &mut TuiApp) -> Result<(), String> {
+            let number = self.draws.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_at == Some(number) {
+                return Err("simulated draw failure".to_string());
+            }
+            self.snapshots.lock().unwrap().push(DrawSnapshot {
+                filter: app.filter,
+                show_help: app.show_help,
+                follow: app.follow,
+                activity_len: app.activity.len(),
+                scanned: app.counters.scanned,
+                status: app.status,
+            });
+            Ok(())
+        }
+    }
+
+    impl Drop for SnapshotUiSession {
+        fn drop(&mut self) {
+            restore_terminal_with(&self.ops);
+        }
+    }
+
+    /// Input fake replaying a scripted event list. Polling reports a pending
+    /// event only while the script has unread events; reading the last event
+    /// sets the shared `exhausted` flag, letting a gated worker know the loop
+    /// consumed the whole script before the worker returns.
+    struct ScriptedInput {
+        events: Vec<Event>,
+        index: usize,
+        exhausted: Arc<AtomicBool>,
+    }
+
+    impl ScriptedInput {
+        fn new(events: Vec<Event>) -> Self {
+            Self {
+                events,
+                index: 0,
+                exhausted: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        /// A shared handle to the exhausted flag, for gating workers.
+        fn exhausted(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.exhausted)
+        }
+    }
+
+    impl UiInput for ScriptedInput {
+        fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+            Ok(self.index < self.events.len())
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            let event = self.events[self.index].clone();
+            self.index += 1;
+            if self.index >= self.events.len() {
+                self.exhausted.store(true, Ordering::SeqCst);
+            }
+            Ok(event)
+        }
+    }
+
     /// Build a worker closure that records its start, waits (bounded by two
     /// seconds) for `cancel` to flip, records the cancel value it observed,
     /// and then returns a valid interrupted run result.
@@ -929,6 +1098,59 @@ mod tests {
             dry_run: false,
             operation: OperationMode::Copy,
         })
+    }
+
+    /// Build a run summary with `status` and otherwise default payloads.
+    fn summary(status: RunStatus) -> RunSummary {
+        RunSummary {
+            status,
+            dry_run: false,
+            operation: OperationMode::Copy,
+            counters: RunCounters::default(),
+            diagnostics: IndexDiagnostics::default(),
+            timings: Timings::default(),
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+        }
+    }
+
+    /// Build a worker return tuple: a run result with `status` and no
+    /// report-write or footer error.
+    fn summary_result(status: RunStatus) -> (RunResult, Option<String>) {
+        (
+            RunResult {
+                summary: summary(status),
+                report_write_error: None,
+            },
+            None,
+        )
+    }
+
+    /// Build one key press event for the scripted input fake.
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    /// Build a worker closure that waits (bounded by two seconds) until
+    /// `gate` flips, then returns a valid summary with `status`. Keeps the
+    /// worker alive while scripted input is processed, so the event loop
+    /// reads the whole script before the worker finishes.
+    fn gated_worker(
+        gate: Arc<AtomicBool>,
+        status: RunStatus,
+    ) -> impl FnOnce(
+        SyncSender<TuiEvent>,
+        Sender<TuiEvent>,
+        Arc<AtomicUsize>,
+    ) -> (RunResult, Option<String>)
+           + Send {
+        move |_tx, _priority_tx, _dropped| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            summary_result(status)
+        }
     }
 
     #[test]
@@ -1047,6 +1269,453 @@ mod tests {
             call_log.lock().unwrap().clone(),
             vec!["disable_raw", "leave_alt_show"],
             "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_quit_on_finished_run_exits_without_cancel() {
+        // A quit on an already finished run exits cleanly: no cancellation,
+        // no worker wait beyond the scripted input gate.
+        let mut app = test_app();
+        app.finish(&summary(RunStatus::Completed));
+        let cancel = AtomicBool::new(false);
+        let mut input = ScriptedInput::new(vec![key_event(KeyCode::Char('q'), KeyModifiers::NONE)]);
+        let exhausted = input.exhausted();
+        let worker = gated_worker(exhausted, RunStatus::Completed);
+
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: None,
+        };
+
+        let (result, footer_error) =
+            run_ui_loop(session, &mut input, &cancel, app, worker).unwrap();
+        assert_eq!(result.exit_code(), 0);
+        assert_eq!(result.summary.status, RunStatus::Completed);
+        assert!(footer_error.is_none());
+        assert!(
+            !cancel.load(Ordering::SeqCst),
+            "quitting a finished run must not cancel"
+        );
+        // Exactly the initial draw and the final draw: the exit key breaks
+        // the loop before any further iteration.
+        assert_eq!(draws.load(Ordering::SeqCst), 2);
+        let snaps = snapshots.lock().unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[1].status, TuiStatus::Completed);
+        assert_eq!(snaps[1].scanned, 0);
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_cancel_key_cancels_worker_and_returns_interrupted() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker = controlled_worker(
+            Arc::clone(&cancel),
+            Arc::clone(&started),
+            Arc::clone(&observed_cancel),
+        );
+
+        let mut input =
+            ScriptedInput::new(vec![key_event(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: None,
+        };
+
+        let (result, footer_error) =
+            run_ui_loop(session, &mut input, cancel.as_ref(), test_app(), worker).unwrap();
+        assert_eq!(result.exit_code(), 130);
+        assert_eq!(result.summary.status, RunStatus::Interrupted);
+        assert!(footer_error.is_none());
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "Ctrl+C must set the shared cancel flag"
+        );
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "the worker must observe the cancellation"
+        );
+        assert!(started.load(Ordering::SeqCst));
+        let snaps = snapshots.lock().unwrap();
+        assert!(!snaps.is_empty(), "at least one frame must be drawn");
+        assert_eq!(
+            snaps.last().unwrap().status,
+            TuiStatus::Interrupted,
+            "the final frame must show the interrupted status"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_first_draw_failure_cancels_and_restores_terminal() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker = controlled_worker(
+            Arc::clone(&cancel),
+            Arc::clone(&started),
+            Arc::clone(&observed_cancel),
+        );
+
+        let mut input = ScriptedInput::new(vec![]);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: Some(1),
+        };
+
+        let outcome = run_ui_loop(session, &mut input, cancel.as_ref(), test_app(), worker);
+        let err = match outcome {
+            Ok(_) => panic!("a draw failure must abort the event loop"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("simulated draw failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "a draw failure must cancel the worker"
+        );
+        assert!(observed_cancel.load(Ordering::SeqCst));
+        assert_eq!(draws.load(Ordering::SeqCst), 1, "only the failed draw");
+        assert!(
+            snapshots.lock().unwrap().is_empty(),
+            "a failed draw must not record a snapshot"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_final_draw_failure_reports_error_without_cancel() {
+        // The worker returns as soon as one frame was drawn, so the loop
+        // breaks before any further in-loop draw; the second draw is the
+        // post-join final draw, whose failure must not cancel the run.
+        let cancel = AtomicBool::new(false);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: Some(2),
+        };
+        let worker_draws = Arc::clone(&draws);
+        let worker = move |_tx, _priority_tx, _dropped| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while worker_draws.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            summary_result(RunStatus::Completed)
+        };
+
+        let mut input = ScriptedInput::new(vec![]);
+        let outcome = run_ui_loop(session, &mut input, &cancel, test_app(), worker);
+        let err = match outcome {
+            Ok(_) => panic!("a final draw failure must abort the event loop"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("simulated draw failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !cancel.load(Ordering::SeqCst),
+            "the final draw does not cancel a finished run"
+        );
+        assert_eq!(draws.load(Ordering::SeqCst), 2);
+        assert_eq!(snapshots.lock().unwrap().len(), 1);
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_worker_panic_is_reported_and_restores_terminal() {
+        // Serialized with the startup-failure hook test; see
+        // HOOK_SENSITIVE_TESTS. This worker panic is the deliberate panic the
+        // guard protects: it fires the process-global hook, and running it
+        // concurrently with `TerminalSession::enter_with`'s failure path
+        // (which holds the hook-slot mutex across `set_hook`) can invert the
+        // hook-table and slot-mutex lock orders and deadlock. No sentinel hook
+        // is installed here; the default hook keeps the panic message contained
+        // to captured test output.
+        let _hook_guard = lock_hook_sensitive_tests();
+        let cancel = AtomicBool::new(false);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: None,
+        };
+        let worker = |_tx, _priority_tx, _dropped| -> (RunResult, Option<String>) {
+            panic!("simulated worker panic");
+        };
+
+        let mut input = ScriptedInput::new(vec![]);
+        let outcome = run_ui_loop(session, &mut input, &cancel, test_app(), worker);
+        let err = match outcome {
+            Ok(_) => panic!("a worker panic must abort the event loop"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("TUI worker panicked"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !cancel.load(Ordering::SeqCst),
+            "a worker panic must not cancel; the worker is already gone"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_scripts_keys_through_loop_branches() {
+        // Exercises the resize branch, the unmapped-event branches (mouse and
+        // an unmapped key), the filter key, and the help key.
+        let cancel = AtomicBool::new(false);
+        let mut input = ScriptedInput::new(vec![
+            Event::Resize(80, 24),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            key_event(KeyCode::Char('f'), KeyModifiers::NONE),
+            key_event(KeyCode::Char('?'), KeyModifiers::NONE),
+            key_event(KeyCode::Char('z'), KeyModifiers::NONE),
+        ]);
+        let exhausted = input.exhausted();
+        let worker = gated_worker(exhausted, RunStatus::Completed);
+
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: None,
+        };
+
+        let (result, footer_error) =
+            run_ui_loop(session, &mut input, &cancel, test_app(), worker).unwrap();
+        assert_eq!(result.exit_code(), 0);
+        assert!(footer_error.is_none());
+        assert!(!cancel.load(Ordering::SeqCst));
+        let snaps = snapshots.lock().unwrap();
+        assert!(
+            snaps
+                .iter()
+                .any(|s| s.filter == ActivityFilter::Copied && s.show_help),
+            "the filter and help keys must be visible in a later frame: {snaps:?}"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    #[test]
+    fn run_ui_loop_worker_events_reach_final_state() {
+        // The worker pushes one item event and one phase event after the
+        // first frame; both must be folded into the final frame's state.
+        let cancel = AtomicBool::new(false);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = SnapshotUiSession {
+            ops,
+            draws: Arc::clone(&draws),
+            snapshots: Arc::clone(&snapshots),
+            fail_at: None,
+        };
+        let worker_draws = Arc::clone(&draws);
+        let worker = move |tx: SyncSender<TuiEvent>,
+                           priority_tx: Sender<TuiEvent>,
+                           _dropped: Arc<AtomicUsize>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while worker_draws.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = tx.try_send(TuiEvent::Item(transferred()));
+            let _ = priority_tx.send(TuiEvent::Phase(RunPhase::Processing));
+            let (mut result, footer_error) = summary_result(RunStatus::Completed);
+            result.summary.counters = RunCounters {
+                scanned: 1,
+                transferred: 1,
+                bytes_transferred: 10,
+                ..RunCounters::default()
+            };
+            (result, footer_error)
+        };
+
+        let mut input = ScriptedInput::new(vec![]);
+        let (result, footer_error) =
+            run_ui_loop(session, &mut input, &cancel, test_app(), worker).unwrap();
+        assert_eq!(result.exit_code(), 0);
+        assert!(footer_error.is_none());
+        let snaps = snapshots.lock().unwrap();
+        let last = snaps.last().expect("the loop must draw a final frame");
+        assert_eq!(last.activity_len, 1, "the item event must reach the log");
+        assert_eq!(last.scanned, 1, "the final counters must be applied");
+        assert_eq!(last.status, TuiStatus::Completed);
+        assert!(snaps.len() >= 2, "initial frame plus final frame");
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+    }
+
+    /// Metadata provider that reports availability and returns empty raw
+    /// metadata; the worker test's empty source never triggers `read_raw`.
+    struct AlwaysOkProvider;
+
+    impl MetadataProvider for AlwaysOkProvider {
+        fn check_available(&self) -> Result<(), MetadataError> {
+            Ok(())
+        }
+
+        fn read_raw(&self, _path: &Path) -> Result<RawMetadata, MetadataError> {
+            Ok(RawMetadata::default())
+        }
+    }
+
+    #[test]
+    fn run_tui_worker_executes_prepared_run_and_writes_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+
+        let options = RunOptions {
+            source: src,
+            destination: dst,
+            dry_run: true,
+            verify_duplicates: false,
+            clean_source_duplicates: false,
+            reclassify: false,
+            skip_bursts: true,
+            rebuild_index: false,
+            log_file: None,
+            log_level: LogLevel::Info,
+            missing_date: MissingDatePolicy::Skip,
+            mode: OperationMode::Copy,
+            template: NameTemplate::new(
+                "{YYYY}/{MM}_{MMM}/{YYYY}-{MM}-{DD}",
+                "{YYYY}-{MM}-{DD} {HH}.{mm}.{ss}.{ext}",
+            )
+            .unwrap(),
+            burst_window_seconds: 2.0,
+            burst_threshold: 12,
+            best_shot_mode: BestShotMode::Basic,
+            best_shot_profile: BestShotProfile::Auto,
+        };
+        let provider = AlwaysOkProvider;
+        let prepared = validate_setup(&options, &provider).unwrap();
+
+        // Without a log file the dry run completes with exit code 0 and no
+        // footer error; phase events still reach the priority channel, and
+        // the empty source yields no item events.
+        let (tx, rx) = mpsc::sync_channel(UI_CHANNEL_CAPACITY);
+        let (priority_tx, prx) = mpsc::channel();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dropped_obs = Arc::clone(&dropped);
+        let cancel = AtomicBool::new(false);
+        let (result, footer_error) = run_tui_worker(
+            &prepared,
+            &provider,
+            &cancel,
+            None,
+            tx,
+            priority_tx,
+            dropped,
+        );
+        assert_eq!(result.exit_code(), 0);
+        assert_eq!(result.summary.status, RunStatus::Completed);
+        assert!(footer_error.is_none());
+        assert!(matches!(prx.try_recv(), Ok(TuiEvent::Phase(_))));
+        // The worker sink (and its sender) is dropped when the worker
+        // returns, so an empty bounded channel reads as Disconnected; either
+        // way an empty source must deliver no item events.
+        assert!(
+            rx.try_recv().is_err(),
+            "an empty source must yield no item events"
+        );
+        assert_eq!(dropped_obs.load(Ordering::Relaxed), 0);
+
+        // A read-only log file fails the footer write, which the worker
+        // reports without failing the run itself.
+        let named = tempfile::NamedTempFile::new().unwrap();
+        let read_only = File::open(named.path()).unwrap();
+        let (tx2, rx2) = mpsc::sync_channel(UI_CHANNEL_CAPACITY);
+        let (priority_tx2, _prx2) = mpsc::channel();
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (result2, footer_error2) = run_tui_worker(
+            &prepared,
+            &provider,
+            &cancel,
+            Some(read_only),
+            tx2,
+            priority_tx2,
+            dropped2,
+        );
+        assert_eq!(result2.summary.status, RunStatus::Completed);
+        let footer_err = footer_error2.expect("a read-only log file must fail the footer write");
+        assert!(!footer_err.is_empty());
+        assert!(
+            rx2.try_recv().is_err(),
+            "an empty source must yield no item events"
         );
     }
 }
