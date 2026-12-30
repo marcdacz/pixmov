@@ -61,7 +61,7 @@ pub(crate) fn portable_relative_path(path: PathBuf) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
         let units: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -220,6 +220,7 @@ mod tests {
         // other units, including unpaired surrogates.
         #[cfg(windows)]
         {
+            use std::ffi::OsString;
             use std::os::windows::ffi::{OsStrExt, OsStringExt};
             // "a\b\uD800/c" -> "a/b\uD800/c"
             let units: Vec<u16> = vec![0x61, 0x5C, 0x62, 0xD800, 0x2F, 0x63];

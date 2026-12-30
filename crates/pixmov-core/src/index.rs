@@ -1808,7 +1808,7 @@ mod test_support {
 #[cfg(test)]
 mod tests_state {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use crate::test_support::{symlink_dir, symlink_file};
 
     #[test]
     fn paths_and_blob_roundtrip() {
@@ -1819,12 +1819,27 @@ mod tests_state {
         assert_eq!(relative_to_blob(Path::new("a/b.jpg")), b"a/b.jpg".to_vec());
         let plain = PathBuf::from("a/b.jpg");
         assert_eq!(relative_from_blob(relative_to_blob(&plain)), plain);
+        // Unix paths are arbitrary byte strings and must roundtrip through
+        // the blob encoding byte-for-byte, even when the bytes are not
+        // valid UTF-8.
         #[cfg(unix)]
         {
             use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt;
-            let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'b', 0xff, b'.']));
+            let raw: Vec<u8> = vec![b'b', 0xff, b'.'];
+            let non_utf8 = PathBuf::from(OsString::from_vec(raw.clone()));
+            assert_eq!(crate::platform_path::path_to_bytes(&non_utf8), raw);
             assert_eq!(relative_from_blob(relative_to_blob(&non_utf8)), non_utf8);
+        }
+        // Windows paths are UTF-16 sequences that may contain unpaired
+        // surrogate code units. U+D800 is stored as its 3-byte WTF-8 form
+        // 0xED 0xA0 0x80 and must roundtrip losslessly.
+        #[cfg(windows)]
+        {
+            let raw: Vec<u8> = vec![b'b', 0xED, 0xA0, 0x80, b'.'];
+            let path = crate::platform_path::path_from_bytes(&raw);
+            assert_eq!(crate::platform_path::path_to_bytes(&path), raw);
+            assert_eq!(relative_from_blob(relative_to_blob(&path)), path);
         }
     }
 
@@ -1892,11 +1907,10 @@ mod tests_state {
             Err(IndexError::UnsafeState(_))
         ));
         fs::remove_dir(state_dir(dest).join("sub")).unwrap();
-        symlink(
-            state_dir(dest).join(INDEX_FILE_NAME),
-            state_dir(dest).join("link"),
-        )
-        .unwrap();
+        symlink_file(
+            &state_dir(dest).join(INDEX_FILE_NAME),
+            &state_dir(dest).join("link"),
+        );
         assert!(matches!(
             validate_state_dir(dest),
             Err(IndexError::UnsafeState(_))
@@ -1912,7 +1926,7 @@ mod tests_state {
         let tmp3 = tempfile::tempdir().unwrap();
         let real = tmp3.path().join("real");
         fs::create_dir(&real).unwrap();
-        symlink(&real, state_dir(tmp3.path())).unwrap();
+        symlink_dir(&real, &state_dir(tmp3.path()));
         assert!(matches!(
             validate_state_dir(tmp3.path()),
             Err(IndexError::UnsafeState(_))
@@ -1937,7 +1951,7 @@ mod tests_state {
         let tmp3 = tempfile::tempdir().unwrap();
         let real = tmp3.path().join("real");
         fs::create_dir(&real).unwrap();
-        symlink(&real, state_dir(tmp3.path())).unwrap();
+        symlink_dir(&real, &state_dir(tmp3.path()));
         assert!(matches!(
             ensure_state_dir(tmp3.path()),
             Err(IndexError::UnsafeState(_))
@@ -1948,7 +1962,7 @@ mod tests_state {
 #[cfg(test)]
 mod tests_lock {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use crate::test_support::symlink_dir;
 
     #[test]
     fn lock_is_exclusive_and_released() {
@@ -1968,7 +1982,7 @@ mod tests_lock {
         let other = tempfile::tempdir().unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
-        symlink(other.path(), state_dir(tmp.path())).unwrap();
+        symlink_dir(other.path(), &state_dir(tmp.path()));
         assert!(matches!(
             acquire_lock(tmp.path()),
             Err(IndexError::UnsafeState(_))
@@ -1977,7 +1991,7 @@ mod tests_lock {
         let tmp2 = tempfile::tempdir().unwrap();
         let dir = state_dir(tmp2.path());
         fs::create_dir(&dir).unwrap();
-        symlink(other.path(), dir.join(LOCK_FILE_NAME)).unwrap();
+        symlink_dir(other.path(), &dir.join(LOCK_FILE_NAME));
         assert!(matches!(
             acquire_lock(tmp2.path()),
             Err(IndexError::UnsafeState(_))
@@ -2143,7 +2157,6 @@ mod tests_open {
         assert!(validate_state_dir(dest).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn migrates_v1_database_to_v3_preserving_rows() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2174,6 +2187,42 @@ mod tests_open {
                 rusqlite::params![&b"clip.mov"[..], &[7u8; 32][..]],
             )
             .unwrap();
+        }
+        // Legacy v1-v4 indexes predate the platform marker and were only
+        // ever produced by Unix builds. A Windows build refuses the foreign
+        // index on both open paths before any migration touches the file.
+        if cfg!(windows) {
+            for rebuild in [false, true] {
+                match Index::open_persistent(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+                match open_for_dry_run(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+            }
+            // The refusal leaves the legacy database untouched: the schema
+            // version is unchanged and no index_meta table was created.
+            assert_eq!(raw_user_version(&index_path(dest)), 1);
+            let conn = Connection::open(index_path(dest)).unwrap();
+            let has_meta: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='index_meta'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_meta, 0);
+            return;
         }
         let idx = Index::open_persistent(dest, false).unwrap();
         let row = idx.row_for_path(Path::new("clip.mov")).unwrap().unwrap();
@@ -2222,7 +2271,6 @@ mod tests_open {
         assert!(validate_state_dir(dest).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn migrates_v2_database_to_v3_preserving_features() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2265,6 +2313,42 @@ mod tests_open {
                 rusqlite::params![&b"clip.mov"[..], &[7u8; 32][..], &b"kept.jpg"[..],],
             )
             .unwrap();
+        }
+        // Legacy v1-v4 indexes predate the platform marker and were only
+        // ever produced by Unix builds. A Windows build refuses the foreign
+        // index on both open paths before any migration touches the file.
+        if cfg!(windows) {
+            for rebuild in [false, true] {
+                match Index::open_persistent(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+                match open_for_dry_run(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+            }
+            // The refusal leaves the legacy database untouched: the schema
+            // version is unchanged and no index_meta table was created.
+            assert_eq!(raw_user_version(&index_path(dest)), 2);
+            let conn = Connection::open(index_path(dest)).unwrap();
+            let has_meta: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='index_meta'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_meta, 0);
+            return;
         }
         let idx = Index::open_persistent(dest, false).unwrap();
         let row = idx.row_for_path(Path::new("clip.mov")).unwrap().unwrap();
@@ -2314,7 +2398,6 @@ mod tests_open {
         assert!(validate_state_dir(dest).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn migrates_v3_database_to_v4_preserving_features() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2363,6 +2446,42 @@ mod tests_open {
                 rusqlite::params![&b"clip.mov"[..], &[7u8; 32][..], &b"kept.jpg"[..]],
             )
             .unwrap();
+        }
+        // Legacy v1-v4 indexes predate the platform marker and were only
+        // ever produced by Unix builds. A Windows build refuses the foreign
+        // index on both open paths before any migration touches the file.
+        if cfg!(windows) {
+            for rebuild in [false, true] {
+                match Index::open_persistent(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+                match open_for_dry_run(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+            }
+            // The refusal leaves the legacy database untouched: the schema
+            // version is unchanged and no index_meta table was created.
+            assert_eq!(raw_user_version(&index_path(dest)), 3);
+            let conn = Connection::open(index_path(dest)).unwrap();
+            let has_meta: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='index_meta'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_meta, 0);
+            return;
         }
         let idx = Index::open_persistent(dest, false).unwrap();
         let row = idx.row_for_path(Path::new("clip.mov")).unwrap().unwrap();
@@ -2413,7 +2532,6 @@ mod tests_open {
         assert!(validate_state_dir(dest).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn migrates_v4_database_to_v5_stamping_platform_marker() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2458,6 +2576,42 @@ mod tests_open {
                 rusqlite::params![&b"clip.mov"[..], &[7u8; 32][..]],
             )
             .unwrap();
+        }
+        // Legacy v1-v4 indexes predate the platform marker and were only
+        // ever produced by Unix builds. A Windows build refuses the foreign
+        // index on both open paths before any migration touches the file.
+        if cfg!(windows) {
+            for rebuild in [false, true] {
+                match Index::open_persistent(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+                match open_for_dry_run(dest, rebuild) {
+                    Err(IndexError::PlatformMismatch { found, expected }) => {
+                        assert_eq!(found, "unix");
+                        assert_eq!(expected, "windows");
+                    }
+                    Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                    Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+                }
+            }
+            // The refusal leaves the legacy database untouched: the schema
+            // version is unchanged and no index_meta table was created.
+            assert_eq!(raw_user_version(&index_path(dest)), 4);
+            let conn = Connection::open(index_path(dest)).unwrap();
+            let has_meta: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='index_meta'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_meta, 0);
+            return;
         }
         let idx = Index::open_persistent(dest, false).unwrap();
         let row = idx.row_for_path(Path::new("clip.mov")).unwrap().unwrap();
@@ -2900,8 +3054,8 @@ mod tests_queries {
 mod tests_dry_run {
     use super::test_support::{entry, sig};
     use super::*;
+    use crate::test_support::symlink_dir;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::symlink;
 
     fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         let mut out = BTreeMap::new();
@@ -3025,7 +3179,7 @@ mod tests_dry_run {
         let other = tempfile::tempdir().unwrap();
         let dest2 = tmp2.path().join("dest2");
         fs::create_dir(&dest2).unwrap();
-        symlink(other.path(), state_dir(&dest2)).unwrap();
+        symlink_dir(other.path(), &state_dir(&dest2));
         assert!(matches!(
             open_for_dry_run(&dest2, false),
             Err(IndexError::UnsafeState(_))
