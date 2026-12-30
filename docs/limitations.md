@@ -12,8 +12,11 @@
   publication falls back or fails closed with `PUBLISH_UNSUPPORTED` on
   unsupported volumes. File identity uses volume serial number plus file index,
   and creation time is an identity hint rather than ctime change detection;
-  same-size/same-mtime changes rely on digest verification. Reusing an index
-  across platforms is refused with `INDEX_PLATFORM_MISMATCH`.
+  same-size/same-mtime changes rely on digest verification. On Windows,
+  verified deletion also re-hashes the source (and the existing destination
+  copy for duplicate cleanup) immediately before removal, so same-size/same-mtime
+  source changes are refused instead of deleted. Reusing an index across
+  platforms is refused with `INDEX_PLATFORM_MISMATCH`.
 - Windows has no PTY-based equivalent of `scripts/tui_smoke.py`; native
   Ctrl-Break cancellation and TestBackend render-loop tests are used instead.
   Symlink tests require the runner to hold symlink privilege, and test

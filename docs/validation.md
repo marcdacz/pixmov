@@ -39,11 +39,11 @@ python3 -m unittest discover -s scripts/tests
 
 With the COV-10 through COV-14 refactoring work completed on top of COV-17
 and COV-18, the 90% production unit gate passes: unit production coverage is
-7,187 / 7,944 lines (90.47%), and the unit gate command exits 0, printing
-`Production line gate (90.00%): PASS`. Full workspace coverage is 7,231 /
-7,944 (91.02%) and also passes the 90% gate. The raw LLVM summary including
-inline tests is 21,641 / 22,720 (95.25%) unit and 21,794 / 22,828 (95.47%)
-workspace. The workspace annotated LLVM cross-check verified all 22,495
+7,219 / 7,971 lines (90.57%), and the unit gate command exits 0, printing
+`Production line gate (90.00%): PASS`. Full workspace coverage is 7,258 /
+7,971 (91.06%) and also passes the 90% gate. The raw LLVM summary including
+inline tests is 21,805 / 22,885 (95.28%) unit and 21,844 / 22,885 (95.45%)
+workspace. The workspace annotated LLVM cross-check verified all 22,552
 instrumented lines. The Python script tests under `scripts/tests` pass (14
 tests). Pass `--branch` on a nightly toolchain to print experimental branch
 outcomes (informational only, not gated); the bundled `cargo-llvm-cov`
