@@ -146,46 +146,6 @@ pub(crate) fn unreadable_dir(path: &Path) -> RestoreGuard {
     }
 }
 
-/// Make `path` inaccessible for metadata probes and return a guard
-/// restoring access on drop.
-///
-/// On Unix the directory permissions are set to mode `0o000`, matching
-/// [`unreadable_dir`]. On Windows an `icacls` deny ACE blocks read
-/// attributes/access for Everyone on the directory itself; metadata probes
-/// inside it then fail, and drop removes the deny ACE. Unlike
-/// [`unreadable_dir`], traversal is not denied, so the exact probe error
-/// kind may vary by platform; callers should derive expectations from a
-/// native probe when it matters.
-pub(crate) fn inaccessible_dir(path: &Path) -> RestoreGuard {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).unwrap().permissions().mode();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        RestoreGuard {
-            path: path.to_path_buf(),
-            mode,
-        }
-    }
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("icacls")
-            .arg(path)
-            .arg("/deny")
-            .arg("*S-1-1-0:(R)")
-            .status()
-            .unwrap();
-        assert!(
-            status.success(),
-            "icacls deny failed for {}",
-            path.display()
-        );
-        RestoreGuard {
-            restore: RestoreAction::Acl(path.to_path_buf()),
-        }
-    }
-}
-
 /// Make `path` undeletable and return a guard restoring deletion on drop.
 ///
 /// On Unix the parent directory is locked to mode `0o555` so removing the

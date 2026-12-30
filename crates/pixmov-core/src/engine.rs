@@ -3643,7 +3643,7 @@ mod tests_setup {
     use super::tests_support::*;
     use super::*;
     use crate::metadata::{MetadataError, MetadataProvider, RawMetadata};
-    use crate::test_support::{inaccessible_dir, symlink_dir, symlink_file, unreadable_dir};
+    use crate::test_support::{symlink_dir, symlink_file, unreadable_dir};
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -3972,35 +3972,17 @@ mod tests_setup {
             assert_eq!(err.message, "Destination parent path is not a directory.");
         }
 
-        // A destination under an inaccessible directory is rejected. The
-        // exact branch depends on the platform probe error kind: a non-
-        // NotFound outer probe fails the accessibility check directly, while
-        // a NotFound outer probe fails the inner ancestor resolution.
-        let locked = root.join("locked-dest");
-        fs::create_dir(&locked).unwrap();
-        let guard = inaccessible_dir(&locked);
-        let probe_result = fs::symlink_metadata(locked.join("out"));
-        let result = resolve_roots(&src, &locked.join("out"));
-        drop(guard);
-        let err = result.unwrap_err();
+        // An invalid path (embedded NUL) fails the destination probe with a
+        // non-NotFound error, which is mapped to inaccessible.
+        let invalid_dest = root.join("bad\0dest");
+        let err = resolve_roots(&src, &invalid_dest).unwrap_err();
         assert_eq!(err.code, "INVALID_DESTINATION");
-        match &probe_result {
-            Err(probe_err) if probe_err.kind() != std::io::ErrorKind::NotFound => {
-                assert!(
-                    err.message
-                        .starts_with("Destination path is not accessible: "),
-                    "{}",
-                    err.message
-                );
-            }
-            _ => {
-                assert!(
-                    err.message.starts_with("Invalid destination path: "),
-                    "{}",
-                    err.message
-                );
-            }
-        }
+        assert!(
+            err.message
+                .starts_with("Destination path is not accessible: "),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -4017,13 +3999,9 @@ mod tests_setup {
         assert_eq!(err.code, "INVALID_LOG_PATH");
         assert_eq!(err.message, "Log path must name a file.");
 
-        // A log inside an inaccessible directory fails the first probe.
-        let locked = root.join("locked-log");
-        fs::create_dir(&locked).unwrap();
-        let guard = inaccessible_dir(&locked);
-        let result = validate_log_path(&locked.join("run.log"), false, &src, &dest);
-        drop(guard);
-        let err = result.unwrap_err();
+        // The first probe fails with a non-NotFound error (invalid path),
+        // which is mapped to INVALID_LOG_PATH.
+        let err = validate_log_path(&root.join("bad\0run.log"), false, &src, &dest).unwrap_err();
         assert_eq!(err.code, "INVALID_LOG_PATH");
         assert!(
             err.message.starts_with("Invalid log path: "),
@@ -4167,13 +4145,9 @@ mod tests_setup {
         );
 
         // A non-NotFound probe error is propagated unchanged.
-        let locked = root.join("locked");
-        fs::create_dir(&locked).unwrap();
-        let guard = inaccessible_dir(&locked);
-        let result = resolve_actual_path(&locked.join("child"));
-        drop(guard);
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let err = resolve_actual_path(&root.join("bad\0child")).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!err.to_string().is_empty());
     }
 }
 
