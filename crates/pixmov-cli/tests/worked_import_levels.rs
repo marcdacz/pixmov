@@ -5,8 +5,7 @@
 
 mod common;
 
-use common::{assert_all, fresh_worked_fixture, run};
-use std::os::unix::fs::PermissionsExt;
+use common::{assert_all, fresh_worked_fixture, run, unreadable_file};
 
 /// Count item lines in a log: lines starting with PLAN, COPY, SKIP, ERROR.
 fn item_line_count(log: &str) -> usize {
@@ -138,7 +137,7 @@ fn failure_all_levels() {
     for (level, expected) in [("info", 7), ("skipped", 4), ("issues", 5), ("error", 1)] {
         let (_root, card, events, tmp) = fresh_worked_fixture();
         let broken = card.join("b/IMG_0002.jpg");
-        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_file(&broken);
         let log = tmp.join(format!("fail-{level}.log"));
         let out = run(&[
             card.to_str().unwrap(),
@@ -178,7 +177,7 @@ fn failure_all_levels() {
             "fail {level} log",
         );
         assert_eq!(item_line_count(&text), expected, "level {level}");
-        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(guard);
     }
 }
 

@@ -4,8 +4,7 @@
 
 mod common;
 
-use common::{assert_all, fresh_worked_fixture, media_count, run, snapshot};
-use std::os::unix::fs::PermissionsExt;
+use common::{assert_all, fresh_worked_fixture, media_count, run, snapshot, unreadable_file};
 
 /// Default-template target folder for the fixture capture date.
 const TARGET_DIR: &str = "2012/09_Sep/2012-09-09";
@@ -17,7 +16,7 @@ fn failure_variant_and_retry() {
     let broken = card.join("b/IMG_0002.jpg");
 
     // 1. Unreadable source image: the run ends partial-error with exit code 1.
-    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let guard = unreadable_file(&broken);
     let logf = tmp.join("fail.log");
     let out = run(&[
         card.to_str().unwrap(),
@@ -91,7 +90,7 @@ fn failure_variant_and_retry() {
     );
 
     // 2. Restore read access and retry: the run completes with the missing file.
-    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(guard);
     let logr = tmp.join("retry.log");
     let out = run(&[
         card.to_str().unwrap(),

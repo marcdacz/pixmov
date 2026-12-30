@@ -9,9 +9,10 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
-use common::{burst_fixture, find_event, json_lines, media_snapshot, run, s};
+use common::{burst_fixture, find_event, json_lines, media_snapshot, run, s, undeletable_file};
 
 /// Exact destination target path for the `similar_a.jpg`/`similar_b.jpg`
 /// burst fixture pair under the provider capture date.
@@ -246,22 +247,23 @@ fn move_mode_config_file_and_invalid_mode() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn move_delete_failure_exits_partial_and_keeps_source() {
-    use std::os::unix::fs::PermissionsExt;
-    // A read-only card directory only blocks source removal for an
+    // On Unix a read-only card directory only blocks source removal for an
     // unprivileged user; root bypasses directory write permissions.
-    match root_uid_status() {
-        Some(true) => {
-            eprintln!("SKIP move_delete_failure_exits_partial_and_keeps_source: permission-based test requires an unprivileged user (uid != 0)");
-            return;
+    #[cfg(unix)]
+    {
+        match root_uid_status() {
+            Some(true) => {
+                eprintln!("SKIP move_delete_failure_exits_partial_and_keeps_source: permission-based test requires an unprivileged user (uid != 0)");
+                return;
+            }
+            None => {
+                eprintln!("SKIP move_delete_failure_exits_partial_and_keeps_source: cannot determine effective uid; permission-based assertion unsupported in this environment");
+                return;
+            }
+            Some(false) => {}
         }
-        None => {
-            eprintln!("SKIP move_delete_failure_exits_partial_and_keeps_source: cannot determine effective uid; permission-based assertion unsupported in this environment");
-            return;
-        }
-        Some(false) => {}
     }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -269,12 +271,12 @@ fn move_delete_failure_exits_partial_and_keeps_source() {
     std::fs::create_dir(&card).unwrap();
     copy("similar_a.jpg", &card);
     let dest = root.join("Events");
-    // A read-only card directory lets the copy succeed but blocks the source
+    // Holding the source file lets the copy succeed but blocks the source
     // removal that move mode performs after publication.
-    std::fs::set_permissions(&card, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let guard = undeletable_file(&card.join("similar_a.jpg"));
     let out = run(&[s(&card), s(&dest), "--mode", "move", "--output", "plain"]);
-    // Restore write access before any assertion so tempdir cleanup works.
-    std::fs::set_permissions(&card, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Release the source before any assertion so tempdir cleanup works.
+    drop(guard);
     assert_eq!(
         out.status.code(),
         Some(1),

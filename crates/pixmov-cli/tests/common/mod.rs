@@ -195,3 +195,89 @@ pub fn assert_ordered(text: &str, needles: &[&str], what: &str) {
         prev = Some(pos);
     }
 }
+
+/// RAII guard that restores the state changed by [`unreadable_file`] or
+/// [`undeletable_file`] when dropped. On Unix it stores the affected path and
+/// its original permissions and restores them in `Drop`, ignoring errors. On
+/// Windows it holds an open file handle; dropping the guard closes the handle
+/// and releases the sharing restriction it imposed.
+pub struct RestoreGuard {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    original: std::fs::Permissions,
+    #[cfg(windows)]
+    _handle: std::fs::File,
+}
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // Best effort: ignore errors so guard cleanup cannot fail while a
+            // test is already panicking.
+            let _ = std::fs::set_permissions(&self.path, self.original.clone());
+        }
+        // On Windows the held `File` field closes itself when the guard drops.
+    }
+}
+
+/// Make `path` unreadable for other processes until the returned guard is
+/// dropped. Unix sets the mode to `0o000` and the guard restores the original
+/// permissions; Windows holds an open handle with share mode `0`, so other
+/// opens of the file fail, and dropping the guard closes the handle.
+pub fn unreadable_file(path: &Path) -> RestoreGuard {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        RestoreGuard {
+            path: path.to_path_buf(),
+            original,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Share mode 0 denies read and write sharing: any other open of the
+        // file (including the pixmov child process) fails while we hold it.
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        RestoreGuard { _handle: handle }
+    }
+}
+
+/// Make deleting `path` fail until the returned guard is dropped. Unix sets
+/// the parent directory mode to `0o555` and the guard restores the original
+/// permissions; Windows holds a handle with `FILE_SHARE_READ | FILE_SHARE_WRITE`
+/// (no `FILE_SHARE_DELETE`), so the file can still be read and copied but not
+/// deleted, and dropping the guard closes the handle.
+pub fn undeletable_file(path: &Path) -> RestoreGuard {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = path.parent().unwrap();
+        let original = std::fs::metadata(parent).unwrap().permissions();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        RestoreGuard {
+            path: parent.to_path_buf(),
+            original,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Without FILE_SHARE_DELETE the file cannot be deleted while this
+        // handle is open, but readers and writers can still open it.
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(path)
+            .unwrap();
+        RestoreGuard { _handle: handle }
+    }
+}
