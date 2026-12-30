@@ -4009,21 +4009,24 @@ mod tests_setup {
             err.message
         );
 
-        // A missing component below a file blocker cannot be probed.
+        // A missing component below a file blocker cannot be probed. On
+        // Windows the native probe reports NotFound (not ENOTDIR like Unix),
+        // so validate_log_path falls through the ancestor loop and returns
+        // the "Log parent path is not a directory." branch instead.
         fs::write(root.join("blocker"), b"data").unwrap();
-        let err = validate_log_path(
-            &root.join("blocker").join("missing").join("run.log"),
-            false,
-            &src,
-            &dest,
-        )
-        .unwrap_err();
+        let blocker_path = root.join("blocker").join("missing").join("run.log");
+        let probe_kind = fs::symlink_metadata(&blocker_path).unwrap_err().kind();
+        let err = validate_log_path(&blocker_path, false, &src, &dest).unwrap_err();
         assert_eq!(err.code, "INVALID_LOG_PATH");
-        assert!(
-            err.message.starts_with("Invalid log path: "),
-            "{}",
-            err.message
-        );
+        if probe_kind == std::io::ErrorKind::NotFound {
+            assert_eq!(err.message, "Log parent path is not a directory.");
+        } else {
+            assert!(
+                err.message.starts_with("Invalid log path: "),
+                "{}",
+                err.message
+            );
+        }
 
         // A dangling symlink in the path fails canonicalization.
         symlink_file(&root.join("ghost"), &root.join("dangling"));
