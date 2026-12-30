@@ -50,10 +50,5 @@
 - File permissions, birthtime, ACLs, xattrs, hard-link topology and empty
   directory mirroring are not preserved.
 
-## Out of scope
-
-- Pixierge application integration is intentionally out of scope for this
-  standalone tool.
-
 ---
 [Documentation](../README.md#documentation) · [Pixmov](../README.md)
