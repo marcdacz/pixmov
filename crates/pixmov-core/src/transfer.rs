@@ -1,14 +1,13 @@
 //! Name-collision handling and case-sensitivity probing for transfers.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs;
 use std::fs::{File, FileTimes};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::duplicate::hash_file;
+use crate::platform_path::{path_from_bytes, path_to_bytes};
 use crate::report::IndexDiagnostics;
 use crate::scan::DestinationEntry;
 use crate::scan::{signature_of_regular_file, FileSignature};
@@ -76,15 +75,19 @@ pub fn with_collision_suffix(relative: &Path, n: u32) -> PathBuf {
 /// (whose default APFS volumes are case-insensitive) and `false` elsewhere.
 pub fn detect_case_insensitive(dest_root: &Path, entries: &[DestinationEntry]) -> bool {
     for entry in entries {
-        let bytes = entry.relative_path.as_os_str().as_bytes();
+        // Flip the first ASCII alphabetic byte of the platform path bytes.
+        // ASCII bytes are single-byte, self-synchronizing units in both the
+        // Unix raw-byte and the Windows WTF-8 encodings, so flipping one is
+        // safe and never corrupts a multi-byte sequence.
+        let bytes = path_to_bytes(&entry.relative_path);
         if let Some(pos) = bytes.iter().position(|b| b.is_ascii_alphabetic()) {
-            let mut flipped = bytes.to_vec();
+            let mut flipped = bytes;
             flipped[pos] = if flipped[pos].is_ascii_uppercase() {
                 flipped[pos].to_ascii_lowercase()
             } else {
                 flipped[pos].to_ascii_uppercase()
             };
-            let flipped = PathBuf::from(OsString::from_vec(flipped));
+            let flipped = path_from_bytes(&flipped);
             if fs::symlink_metadata(dest_root.join(&flipped)).is_ok() {
                 return true;
             }
@@ -112,15 +115,41 @@ impl NameReservations {
     }
 
     /// Normalize a relative path for case-insensitive comparison.
+    ///
+    /// On Unix the raw path bytes are ASCII-lowercased byte-for-byte, which
+    /// matches what case-insensitive Unix filesystems (such as default APFS
+    /// volumes) fold. On Windows the path is lowercased per Unicode
+    /// character instead, since Windows folds case per character; see the
+    /// bounded limitation documented in that branch.
     fn key(&self, relative: &Path) -> PathBuf {
         if self.case_insensitive {
-            let lowered: Vec<u8> = relative
-                .as_os_str()
-                .as_bytes()
-                .iter()
-                .map(|b| b.to_ascii_lowercase())
-                .collect();
-            PathBuf::from(OsString::from_vec(lowered))
+            #[cfg(unix)]
+            {
+                let lowered: Vec<u8> = path_to_bytes(relative)
+                    .iter()
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect();
+                path_from_bytes(&lowered)
+            }
+            #[cfg(windows)]
+            {
+                // Windows file systems fold case per Unicode character, so
+                // ASCII-byte lowercasing would miss non-ASCII names such as
+                // "Ünïcode.jpg". Bounded limitation: `to_string_lossy` maps
+                // unpaired-surrogate code units to U+FFFD, so two distinct
+                // names that are lossy-equal could share a reservation key.
+                // This only affects in-run reservation bookkeeping for
+                // generated target names; the on-disk occupancy check in
+                // `reserve_target` still uses the real candidate path.
+                // Separators are preserved because the lossy string keeps
+                // them and `PathBuf::from` reparses the same components.
+                let lowered: String = relative
+                    .to_string_lossy()
+                    .chars()
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                PathBuf::from(lowered)
+            }
         } else {
             relative.to_path_buf()
         }
@@ -183,7 +212,11 @@ pub fn validate_relative_target(relative: &Path) -> Result<(), TransferError> {
         }
     }
     if let Some(Component::Normal(name)) = relative.components().next() {
-        if name.as_bytes().eq_ignore_ascii_case(b".pixmov") {
+        // `as_encoded_bytes` yields the platform's lossless path bytes
+        // (raw bytes on Unix, WTF-8 on Windows); ASCII bytes are identical
+        // in both encodings, so the ASCII case-insensitive comparison is
+        // unaffected.
+        if name.as_encoded_bytes().eq_ignore_ascii_case(b".pixmov") {
             return Err(TransferError::UnsafeTargetParent(
                 relative.display().to_string(),
             ));
@@ -251,10 +284,31 @@ pub fn validate_target_parent_existing(
 }
 
 /// Flush directory metadata for `path` to stable storage.
+///
+/// On Unix the directory is opened read-only and flushed with `sync_all`.
+/// On Windows, opening a directory handle requires
+/// `FILE_FLAG_BACKUP_SEMANTICS`; the handle is then flushed with `sync_all`
+/// (`FlushFileBuffers`).
 pub fn sync_dir(path: &Path) -> Result<(), TransferError> {
-    fs::File::open(path)
-        .and_then(|f| f.sync_all())
-        .map_err(io_transfer)
+    #[cfg(unix)]
+    {
+        fs::File::open(path)
+            .and_then(|f| f.sync_all())
+            .map_err(io_transfer)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // `fs::File::open` cannot open directories on Windows; the
+        // backup-semantics flag is required to obtain a directory handle.
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .and_then(|f| f.sync_all())
+            .map_err(io_transfer)
+    }
 }
 
 /// Copy from `reader` to `writer` in 64 KiB chunks, hashing with BLAKE3 as
@@ -301,23 +355,91 @@ pub fn verify_staged_file(
     Ok(())
 }
 
-/// Publish a staged file by hard-linking it onto `target_path` without
-/// clobbering an existing target.
+/// Publish a staged file onto `target_path` atomically without clobbering an
+/// existing target.
 ///
 /// Fails with [`TransferError::TargetExists`] if the target is already
 /// present, and with [`TransferError::PublishUnsupported`] on platforms or
-/// filesystems where the link operation cannot guarantee no-clobber
-/// publication.
+/// filesystems where the operation cannot guarantee no-clobber publication.
+///
+/// On Unix the staged file is hard-linked onto the target, which is atomic
+/// and fails if the target already exists. On Windows a hard link is tried
+/// first and, when the volume does not support hard links, a same-volume
+/// `MoveFileExW` move without `MOVEFILE_REPLACE_EXISTING` is used instead.
+/// Neither path ever replaces an existing target, and neither deletes the
+/// staged file; staging cleanup stays with the caller.
 pub fn publish_no_clobber(stage_path: &Path, target_path: &Path) -> Result<(), TransferError> {
-    match fs::hard_link(stage_path, target_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(TransferError::TargetExists(
+    #[cfg(unix)]
+    {
+        match fs::hard_link(stage_path, target_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(TransferError::TargetExists(
+                target_path.display().to_string(),
+            )),
+            Err(e) if matches!(e.raw_os_error(), Some(1) | Some(45) | Some(95)) => {
+                Err(TransferError::PublishUnsupported(e.to_string()))
+            }
+            Err(e) => Err(io_transfer(e)),
+        }
+    }
+    #[cfg(windows)]
+    {
+        match fs::hard_link(stage_path, target_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(TransferError::TargetExists(
+                target_path.display().to_string(),
+            )),
+            // Hard links are unavailable on some volumes (for example FAT or
+            // exFAT, or some network shares). Fall back to a same-volume
+            // move that refuses to replace an existing target.
+            Err(_) => move_file_ex_no_replace(stage_path, target_path),
+        }
+    }
+}
+
+/// Move `stage_path` onto `target_path` with `MoveFileExW`, never replacing
+/// an existing target.
+///
+/// The flags argument is `0`, so `MOVEFILE_REPLACE_EXISTING` is not set and
+/// an existing target makes the call fail with `ERROR_ALREADY_EXISTS`
+/// instead of being overwritten.
+#[cfg(windows)]
+fn move_file_ex_no_replace(stage_path: &Path, target_path: &Path) -> Result<(), TransferError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    // MoveFileExW takes null-terminated wide strings.
+    let src: Vec<u16> = stage_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = target_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        // ERROR_ALREADY_EXISTS: the target appeared between the failed hard
+        // link and this move. Never overwrite it.
+        Some(183) => Err(TransferError::TargetExists(
             target_path.display().to_string(),
         )),
-        Err(e) if matches!(e.raw_os_error(), Some(1) | Some(45) | Some(95)) => {
+        // ERROR_INVALID_FUNCTION (1), ERROR_ACCESS_DENIED (5),
+        // ERROR_NOT_SUPPORTED (50) and ERROR_INVALID_PARAMETER (87) mean
+        // this filesystem cannot guarantee no-clobber publication here.
+        // Fail closed with PublishUnsupported rather than risk an unsafe
+        // retry; a permission denial is treated the same way because the
+        // operation cannot be completed or proven safe.
+        Some(1) | Some(5) | Some(50) | Some(87) => {
             Err(TransferError::PublishUnsupported(e.to_string()))
         }
-        Err(e) => Err(io_transfer(e)),
+        _ => Err(io_transfer(e)),
     }
 }
 
@@ -390,7 +512,16 @@ pub fn copy_file_verified(
 
     verify_staged_file(stage.path(), &digest, size, diagnostics)?;
     publish_no_clobber(stage.path(), target_path)?;
-    stage.close().map_err(io_transfer)?;
+    // Removing the staged file completes publication. On Unix the target is
+    // a hard link, so the stage entry still exists here and `close()`
+    // removes it. On Windows the `MoveFileExW` fallback moves the stage file
+    // onto the target, so the stage path is already gone and `close()`
+    // reports NotFound, which is the expected outcome of a successful move.
+    match stage.close() {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_transfer(e)),
+    }
     sync_dir(target_parent)?;
 
     Ok(CopyResult {
@@ -403,6 +534,7 @@ pub fn copy_file_verified(
 mod tests_names {
     use super::*;
     use crate::scan::{DestinationEntry, FileSignature};
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -453,6 +585,8 @@ mod tests_names {
         fs::create_dir(dest.join("d.jpg")).unwrap();
         fs::write(dest.join("b.jpg"), b"x").unwrap();
         fs::write(dest.join("b__2.jpg"), b"x").unwrap();
+        // Symlinks count as occupied; symlink creation is Unix-only here.
+        #[cfg(unix)]
         symlink(dest.join("a.jpg"), dest.join("link.jpg")).unwrap();
 
         let mut r = NameReservations::new(true);
@@ -468,6 +602,7 @@ mod tests_names {
             r.reserve_target(dest, Path::new("b.jpg")).unwrap(),
             Path::new("b__3.jpg")
         );
+        #[cfg(unix)]
         assert_eq!(
             r.reserve_target(dest, Path::new("link.jpg")).unwrap(),
             Path::new("link__2.jpg")
@@ -518,15 +653,20 @@ mod tests_names {
         assert!(dest.join("a").join("b").is_dir());
 
         fs::write(dest.join("f"), b"x").unwrap();
-        symlink(dest.join("a"), dest.join("link")).unwrap();
         assert!(matches!(
             prepare_target_parent(dest, Path::new("f/x.jpg")),
             Err(TransferError::UnsafeTargetParent(_))
         ));
-        assert!(matches!(
-            prepare_target_parent(dest, Path::new("link/x.jpg")),
-            Err(TransferError::UnsafeTargetParent(_))
-        ));
+        // Symlinked intermediate directories are rejected; symlink creation
+        // is Unix-only here.
+        #[cfg(unix)]
+        {
+            symlink(dest.join("a"), dest.join("link")).unwrap();
+            assert!(matches!(
+                prepare_target_parent(dest, Path::new("link/x.jpg")),
+                Err(TransferError::UnsafeTargetParent(_))
+            ));
+        }
 
         assert!(validate_target_parent_existing(dest, Path::new("missing/dir/c.jpg")).is_ok());
         assert!(!dest.join("missing").exists());
@@ -535,6 +675,7 @@ mod tests_names {
             validate_target_parent_existing(dest, Path::new("f/x.jpg")),
             Err(TransferError::UnsafeTargetParent(_))
         ));
+        #[cfg(unix)]
         assert!(matches!(
             validate_target_parent_existing(dest, Path::new("link/x.jpg")),
             Err(TransferError::UnsafeTargetParent(_))
@@ -680,6 +821,10 @@ mod tests_primitives {
         let target = dir.join("target.jpg");
         assert!(publish_no_clobber(&stage1, &target).is_ok());
         assert_eq!(fs::read(&target).unwrap(), b"data");
+        // On Unix the target is a hard link, so the stage file remains in
+        // place. On Windows the hard-link fallback may move the stage file
+        // onto the target instead, so its presence is not guaranteed.
+        #[cfg(unix)]
         assert!(stage1.exists());
 
         let stage2 = dir.join("stage2");
@@ -688,8 +833,12 @@ mod tests_primitives {
         assert!(matches!(e, TransferError::TargetExists(_)));
         assert_eq!(fs::read(&target).unwrap(), b"data");
 
+        // A missing source fails on both platforms without touching the
+        // target directory: Unix maps ENOENT to Io, Windows maps the failed
+        // hard link and MoveFileExW fallback (ERROR_FILE_NOT_FOUND) to Io.
         let e = publish_no_clobber(&dir.join("nope"), &dir.join("new.jpg")).unwrap_err();
         assert!(matches!(e, TransferError::Io(_)));
+        assert!(!dir.join("new.jpg").exists());
     }
 
     #[test]

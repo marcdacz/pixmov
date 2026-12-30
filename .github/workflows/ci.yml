@@ -66,8 +66,18 @@ jobs:
       - name: Install ExifTool (Linux)
         if: runner.os == 'Linux'
         run: |
+          # Build official ExifTool 13.68 from the GitHub tag archive. Ubuntu
+          # apt ships 12.76, which fails the Matroska fixture expectations,
+          # while the macOS runners use 13.68 via Homebrew.
           sudo apt-get update
-          sudo apt-get install -y libimage-exiftool-perl
+          sudo apt-get install -y make perl
+          curl -fsSL -o /tmp/exiftool-13.68.tar.gz \
+            https://github.com/exiftool/exiftool/archive/refs/tags/13.68.tar.gz
+          tar -xzf /tmp/exiftool-13.68.tar.gz -C /tmp
+          cd /tmp/exiftool-13.68
+          perl Makefile.PL
+          make
+          sudo make install
       - name: Install ExifTool (Windows)
         if: runner.os == 'Windows'
         run: choco install exiftool -y

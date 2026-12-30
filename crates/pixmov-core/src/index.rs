@@ -1,11 +1,10 @@
 //! Destination fingerprint index (part 1): error type, reserved state directory
 //! layout, and the path/blob helpers shared by the SQLite index layers.
 
-use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use crate::platform_path::{path_from_bytes, path_to_bytes};
 use crate::scan::FileSignature;
 
 /// Name of the reserved per-destination state directory.
@@ -82,14 +81,15 @@ pub fn lock_path(dest: &Path) -> PathBuf {
     state_dir(dest).join(LOCK_FILE_NAME)
 }
 
-/// Serialize a relative path to its raw bytes for storage in the index.
+/// Serialize a relative path to its raw platform bytes for storage in the
+/// index (raw OS bytes on Unix, WTF-8 on Windows).
 pub fn relative_to_blob(path: &Path) -> Vec<u8> {
-    path.as_os_str().as_bytes().to_vec()
+    path_to_bytes(path)
 }
 
-/// Reconstruct a relative path from raw bytes stored in the index.
+/// Reconstruct a relative path from raw platform bytes stored in the index.
 pub fn relative_from_blob(bytes: Vec<u8>) -> PathBuf {
-    PathBuf::from(OsString::from_vec(bytes))
+    path_from_bytes(&bytes)
 }
 
 /// One indexed media file: its relative path, scan signature, and cached digest.
@@ -1160,7 +1160,7 @@ impl Index {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(IndexError::map_sqlite)?;
         let mut paths: Vec<PathBuf> = rows.into_iter().map(relative_from_blob).collect();
-        paths.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
+        paths.sort_by_key(|a| path_to_bytes(a));
         Ok(paths)
     }
 
@@ -1622,12 +1622,7 @@ impl Index {
             .map_err(IndexError::map_sqlite)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(IndexError::map_sqlite)?;
-        anchors.sort_by(|a, b| {
-            a.relative_path
-                .as_os_str()
-                .as_bytes()
-                .cmp(b.relative_path.as_os_str().as_bytes())
-        });
+        anchors.sort_by_key(|a| path_to_bytes(&a.relative_path));
         Ok(anchors)
     }
 }
@@ -1669,9 +1664,13 @@ mod tests_state {
         assert_eq!(lock_path(dest), state_dir(dest).join(LOCK_FILE_NAME));
         assert_eq!(relative_to_blob(Path::new("a/b.jpg")), b"a/b.jpg".to_vec());
         let plain = PathBuf::from("a/b.jpg");
-        let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'b', 0xff, b'.']));
-        for p in [&plain, &non_utf8] {
-            assert_eq!(relative_from_blob(relative_to_blob(p)), *p);
+        assert_eq!(relative_from_blob(relative_to_blob(&plain)), plain);
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'b', 0xff, b'.']));
+            assert_eq!(relative_from_blob(relative_to_blob(&non_utf8)), non_utf8);
         }
     }
 
