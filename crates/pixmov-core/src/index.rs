@@ -14,7 +14,22 @@ pub const INDEX_FILE_NAME: &str = "index.sqlite3";
 /// Name of the write lock file inside the state directory.
 pub const LOCK_FILE_NAME: &str = "lock";
 /// Schema version written by this build of pixmov.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+
+/// Platform marker recorded in the `index_meta` table for indexes created by
+/// this build. Legacy v1-v4 indexes predate the marker and were only ever
+/// produced by Unix builds, so a legacy index found by a non-Unix build is
+/// foreign and is refused instead of migrated.
+fn current_platform() -> &'static str {
+    #[cfg(windows)]
+    {
+        "windows"
+    }
+    #[cfg(not(windows))]
+    {
+        "unix"
+    }
+}
 
 /// Errors surfaced by destination fingerprint index operations.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +40,15 @@ pub enum IndexError {
         "Destination fingerprint index uses unsupported schema version {0}. Refusing to modify it."
     )]
     UnsupportedSchema(i64),
+    #[error(
+        "Destination fingerprint index was created on {found}, but this build runs on \
+         {expected}. Refusing to use or migrate it across platforms. Use a fresh destination \
+         index, or run a build for the {found} platform to reuse this index."
+    )]
+    PlatformMismatch {
+        found: String,
+        expected: &'static str,
+    },
     #[error("Destination fingerprint index is busy or locked by another process.")]
     Busy,
     #[error(
@@ -45,6 +69,7 @@ impl IndexError {
         match self {
             IndexError::Corrupt => "INDEX_CORRUPT",
             IndexError::UnsupportedSchema(_) => "INDEX_SCHEMA_UNSUPPORTED",
+            IndexError::PlatformMismatch { .. } => "INDEX_PLATFORM_MISMATCH",
             IndexError::Busy => "INDEX_BUSY",
             IndexError::Locked => "DESTINATION_LOCKED",
             IndexError::UnsafeState(_) => "STATE_DIR_UNSAFE",
@@ -225,7 +250,8 @@ pub fn acquire_lock(dest: &Path) -> Result<DestinationLock, IndexError> {
 use rusqlite::Connection;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// DDL creating the fingerprint index schema (one table and one index).
+/// DDL creating the fingerprint index schema (the media table, its size
+/// index, and the `index_meta` platform-marker table).
 pub const CREATE_SCHEMA_SQL: &str = "\
 CREATE TABLE media_files (
     relative_path BLOB NOT NULL PRIMARY KEY,
@@ -253,6 +279,14 @@ CREATE TABLE media_files (
     anchor_hash INTEGER
 );
 CREATE INDEX media_files_size_hash ON media_files (size_bytes, blake3);
+CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+/// DDL creating only the `index_meta` table. Kept separate from
+/// [`CREATE_SCHEMA_SQL`] so the v4-to-v5 migration can add the platform
+/// marker to legacy indexes without touching `media_files`.
+const CREATE_INDEX_META_SQL: &str = "\
+CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 /// Expected column names of `media_files` in schema v1, in order.
@@ -358,8 +392,12 @@ enum SchemaState {
     /// Valid schema v3 database; eligible for in-place migration to the
     /// current schema.
     V3,
-    /// Valid schema v4 database, current for this build.
+    /// Valid schema v4 database; eligible for in-place migration to the
+    /// current schema.
     V4,
+    /// Valid schema v5 database, current for this build. Carries the
+    /// `index_meta` platform marker that open paths verify before use.
+    V5,
 }
 
 /// Open a destination fingerprint index, in memory or persistently on disk.
@@ -381,10 +419,15 @@ impl Index {
         })
     }
 
-    /// Open (or create) the persistent index for `dest`. A schema v1, v2, or
-    /// v3 database is migrated in place to the current schema before use. When
-    /// `rebuild` is set, a corrupt existing index is moved aside and
-    /// recreated; an unsupported schema version is never recovered.
+    /// Open (or create) the persistent index for `dest`. A legacy schema v1
+    /// through v4 database is migrated in place to the current schema before
+    /// use, but only on the platform that produced it: legacy indexes were
+    /// Unix-only, and a non-Unix build refuses them with
+    /// [`IndexError::PlatformMismatch`] before modifying anything. A v5
+    /// database whose platform marker does not match this build is refused
+    /// the same way. When `rebuild` is set, a corrupt existing index is moved
+    /// aside and recreated; an unsupported schema version or a platform
+    /// mismatch is never recovered.
     pub fn open_persistent(dest: &Path, rebuild: bool) -> Result<Index, IndexError> {
         ensure_state_dir(dest)?;
         validate_state_dir(dest)?;
@@ -398,27 +441,48 @@ impl Index {
                             .map_err(IndexError::map_sqlite)?;
                         init_schema(&conn)?;
                     }
-                    Ok(SchemaState::V1) => {
+                    Ok(
+                        state @ (SchemaState::V1
+                        | SchemaState::V2
+                        | SchemaState::V3
+                        | SchemaState::V4),
+                    ) => {
+                        // Legacy indexes predate the platform marker and were
+                        // only ever produced by Unix builds. Refuse a foreign
+                        // platform before any migration touches the file.
+                        if cfg!(windows) {
+                            return Err(IndexError::PlatformMismatch {
+                                found: "unix".to_owned(),
+                                expected: current_platform(),
+                            });
+                        }
                         conn.execute_batch("PRAGMA journal_mode = DELETE;")
                             .map_err(IndexError::map_sqlite)?;
                         // Migrate before any rebuild-driven row deletion so a
                         // failed migration never discards existing data.
-                        migrate_v1_to_v2(&conn)?;
-                        migrate_v2_to_v3(&conn)?;
-                        migrate_v3_to_v4(&conn)?;
+                        if state == SchemaState::V1 {
+                            migrate_v1_to_v2(&conn)?;
+                        }
+                        if matches!(state, SchemaState::V1 | SchemaState::V2) {
+                            migrate_v2_to_v3(&conn)?;
+                        }
+                        if matches!(state, SchemaState::V1 | SchemaState::V2 | SchemaState::V3) {
+                            migrate_v3_to_v4(&conn)?;
+                        }
+                        migrate_v4_to_v5(&conn)?;
                     }
-                    Ok(SchemaState::V2) => {
-                        conn.execute_batch("PRAGMA journal_mode = DELETE;")
-                            .map_err(IndexError::map_sqlite)?;
-                        migrate_v2_to_v3(&conn)?;
-                        migrate_v3_to_v4(&conn)?;
-                    }
-                    Ok(SchemaState::V3) => {
-                        conn.execute_batch("PRAGMA journal_mode = DELETE;")
-                            .map_err(IndexError::map_sqlite)?;
-                        migrate_v3_to_v4(&conn)?;
-                    }
-                    Ok(SchemaState::V4) => {
+                    Ok(SchemaState::V5) => {
+                        // The stored marker must match the platform running
+                        // this build. A foreign index is never used or
+                        // migrated, even with rebuild set (rebuild only
+                        // covers Corrupt indexes).
+                        let found = read_index_platform(&conn)?.unwrap_or_default();
+                        if found != current_platform() {
+                            return Err(IndexError::PlatformMismatch {
+                                found,
+                                expected: current_platform(),
+                            });
+                        }
                         conn.execute_batch("PRAGMA journal_mode = DELETE;")
                             .map_err(IndexError::map_sqlite)?;
                     }
@@ -480,13 +544,19 @@ impl Index {
     }
 }
 
-/// Create the schema in an empty connection and stamp `user_version`.
+/// Create the schema in an empty connection, record the platform marker in
+/// `index_meta`, and stamp `user_version`.
 fn init_schema(conn: &Connection) -> Result<(), IndexError> {
     let tx = conn
         .unchecked_transaction()
         .map_err(IndexError::map_sqlite)?;
     tx.execute_batch(CREATE_SCHEMA_SQL)
         .map_err(IndexError::map_sqlite)?;
+    tx.execute(
+        "INSERT INTO index_meta (key, value) VALUES ('platform', ?1)",
+        params![current_platform()],
+    )
+    .map_err(IndexError::map_sqlite)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(IndexError::map_sqlite)?;
     tx.commit().map_err(IndexError::map_sqlite)?;
@@ -557,12 +627,47 @@ fn inspect_schema(conn: &Connection) -> Result<SchemaState, IndexError> {
     {
         return Err(IndexError::Corrupt);
     }
+    if version == 5 {
+        // v5 carries the platform marker; missing or invalid metadata is
+        // corruption. Whether a valid marker matches this platform is
+        // decided by the open paths, which return PlatformMismatch.
+        let platform = read_index_platform(conn)?;
+        if !matches!(platform.as_deref(), Some("unix") | Some("windows")) {
+            return Err(IndexError::Corrupt);
+        }
+    }
     match version {
         1 => Ok(SchemaState::V1),
         2 => Ok(SchemaState::V2),
         3 => Ok(SchemaState::V3),
-        _ => Ok(SchemaState::V4),
+        4 => Ok(SchemaState::V4),
+        // The version gate above rules out anything above SCHEMA_VERSION (5).
+        _ => Ok(SchemaState::V5),
     }
+}
+
+/// Read the platform marker recorded in `index_meta`. Returns `Ok(None)` when
+/// the table or the marker row is missing; the caller decides how to treat
+/// that case.
+fn read_index_platform(conn: &Connection) -> Result<Option<String>, IndexError> {
+    let has_meta = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='index_meta'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(IndexError::map_sqlite)?
+        > 0;
+    if !has_meta {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM index_meta WHERE key = 'platform'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(IndexError::map_sqlite)
 }
 
 /// Upgrade a schema v1 database in place to schema v2: add the new nullable
@@ -634,6 +739,29 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<(), IndexError> {
     Ok(())
 }
 
+/// Upgrade a schema v4 database in place to schema v5: create the
+/// `index_meta` table, record the `unix` platform marker, and stamp
+/// `user_version`, all in one transaction. Legacy v1-v4 indexes were only
+/// ever produced by Unix builds, so the marker records `unix` even though
+/// the migration only runs on Unix (non-Unix builds refuse legacy indexes
+/// before reaching this migration).
+fn migrate_v4_to_v5(conn: &Connection) -> Result<(), IndexError> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(IndexError::map_sqlite)?;
+    tx.execute_batch(CREATE_INDEX_META_SQL)
+        .map_err(IndexError::map_sqlite)?;
+    tx.execute(
+        "INSERT INTO index_meta (key, value) VALUES ('platform', 'unix')",
+        [],
+    )
+    .map_err(IndexError::map_sqlite)?;
+    tx.pragma_update(None, "user_version", 5)
+        .map_err(IndexError::map_sqlite)?;
+    tx.commit().map_err(IndexError::map_sqlite)?;
+    Ok(())
+}
+
 /// Move a corrupt index (and its journal, if present) aside into the state
 /// directory under a timestamped name. Returns the backup path.
 pub fn backup_corrupt_index(dest: &Path) -> Result<PathBuf, IndexError> {
@@ -670,8 +798,9 @@ use rusqlite::{params, OpenFlags};
 /// modifying destination state files or SQLite sidecars. When no usable cache
 /// exists, or it cannot be read consistently, a fresh in-memory index is
 /// returned instead. With `rebuild` set, a corrupt or unreadable cache
-/// degrades to in-memory instead of failing; unsupported schema versions
-/// always fail.
+/// degrades to in-memory instead of failing; unsupported schema versions and
+/// platform mismatches always fail, and rows are never copied across
+/// platforms.
 pub fn open_for_dry_run(dest: &Path, rebuild: bool) -> Result<Index, IndexError> {
     let state = state_dir(dest);
     match fs::symlink_metadata(&state) {
@@ -705,10 +834,34 @@ pub fn open_for_dry_run(dest: &Path, rebuild: bool) -> Result<Index, IndexError>
     match inspect_schema(&conn) {
         Ok(SchemaState::Fresh) => Index::open_in_memory(),
         Ok(state @ (SchemaState::V1 | SchemaState::V2 | SchemaState::V3 | SchemaState::V4)) => {
+            // Legacy indexes predate the platform marker and were only ever
+            // produced by Unix builds. A non-Unix build refuses them, and a
+            // dry run never copies rows across platforms.
+            if cfg!(windows) {
+                return Err(IndexError::PlatformMismatch {
+                    found: "unix".to_owned(),
+                    expected: current_platform(),
+                });
+            }
             if rebuild {
                 return Index::open_in_memory();
             }
             let mem = copy_index_rows(&conn, state)?;
+            drop(conn);
+            Ok(mem)
+        }
+        Ok(SchemaState::V5) => {
+            let found = read_index_platform(&conn)?.unwrap_or_default();
+            if found != current_platform() {
+                return Err(IndexError::PlatformMismatch {
+                    found,
+                    expected: current_platform(),
+                });
+            }
+            if rebuild {
+                return Index::open_in_memory();
+            }
+            let mem = copy_index_rows(&conn, SchemaState::V5)?;
             drop(conn);
             Ok(mem)
         }
@@ -742,7 +895,8 @@ SELECT relative_path, size_bytes, device_id, file_id, mtime_sec, mtime_nsec, \
  capture_time, camera_make, camera_model, camera_serial \
  FROM media_files";
 
-/// SELECT statement for schema v4 sources: all twenty-three columns.
+/// SELECT statement for schema v4 sources: all twenty-three columns. Schema
+/// v5 keeps the same `media_files` columns and reuses this statement.
 const COPY_SELECT_V4_SQL: &str = "\
 SELECT relative_path, size_bytes, device_id, file_id, mtime_sec, mtime_nsec, \
  ctime_sec, ctime_nsec, blake3, perceptual_hash, perceptual_algo, quality_score, \
@@ -781,8 +935,8 @@ struct CopiedRow {
     anchor_hash: Option<u64>,
 }
 
-/// Copy every row of a readable schema v1, v2, v3, or v4 index into a fresh
-/// in-memory index inside one transaction. Schema v4 sources carry all
+/// Copy every row of a readable schema v1 through v5 index into a fresh
+/// in-memory index inside one transaction. Schema v4 and v5 sources carry all
 /// twenty-three columns over, including the stored features, anchor
 /// metadata, and stored anchor hash; schema v3 sources carry the twenty-two
 /// v3 columns, with `anchor_hash` NULL in the copy; schema v2 sources carry
@@ -799,7 +953,7 @@ fn copy_index_rows(src: &Connection, state: SchemaState) -> Result<Index, IndexE
         SchemaState::V1 => COPY_SELECT_V1_SQL,
         SchemaState::V2 => COPY_SELECT_V2_SQL,
         SchemaState::V3 => COPY_SELECT_V3_SQL,
-        SchemaState::V4 => COPY_SELECT_V4_SQL,
+        SchemaState::V4 | SchemaState::V5 => COPY_SELECT_V4_SQL,
         SchemaState::Fresh => unreachable!("fresh schemas have no rows to copy"),
     };
     let mut select = src.prepare(select_sql).map_err(IndexError::map_sqlite)?;
@@ -842,13 +996,13 @@ fn copy_index_rows(src: &Connection, state: SchemaState) -> Result<Index, IndexE
                 copied.burst_id = row.get(15)?;
                 copied.relation = row.get(16)?;
                 copied.related_path = row.get(17)?;
-                if matches!(state, SchemaState::V3 | SchemaState::V4) {
+                if matches!(state, SchemaState::V3 | SchemaState::V4 | SchemaState::V5) {
                     copied.capture_time = row.get(18)?;
                     copied.camera_make = row.get(19)?;
                     copied.camera_model = row.get(20)?;
                     copied.camera_serial = row.get(21)?;
                 }
-                if state == SchemaState::V4 {
+                if matches!(state, SchemaState::V4 | SchemaState::V5) {
                     copied.anchor_hash = row.get::<_, Option<i64>>(22)?.map(|h| h as u64);
                 }
             }
@@ -1681,6 +1835,14 @@ mod tests_state {
             IndexError::UnsupportedSchema(3).code(),
             "INDEX_SCHEMA_UNSUPPORTED"
         );
+        assert_eq!(
+            IndexError::PlatformMismatch {
+                found: "windows".to_owned(),
+                expected: "unix",
+            }
+            .code(),
+            "INDEX_PLATFORM_MISMATCH"
+        );
         assert_eq!(IndexError::Busy.code(), "INDEX_BUSY");
         assert_eq!(IndexError::Locked.code(), "DESTINATION_LOCKED");
         assert_eq!(
@@ -1876,6 +2038,14 @@ mod tests_open {
             V4_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
         );
         drop(stmt);
+        let platform: String = conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'platform'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(platform, current_platform());
         drop(conn);
         assert_eq!(
             Index::open_persistent(dest, false)
@@ -1904,12 +2074,12 @@ mod tests_open {
         let dest = tmp.path();
         ensure_state_dir(dest).unwrap();
         let conn = Connection::open(index_path(dest)).unwrap();
-        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
         drop(conn);
         for rebuild in [false, true] {
             assert!(matches!(
                 Index::open_persistent(dest, rebuild),
-                Err(IndexError::UnsupportedSchema(5))
+                Err(IndexError::UnsupportedSchema(6))
             ));
         }
         assert!(index_path(dest).exists());
@@ -1973,6 +2143,7 @@ mod tests_open {
         assert!(validate_state_dir(dest).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn migrates_v1_database_to_v3_preserving_rows() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2039,10 +2210,19 @@ mod tests_open {
             V4_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
         );
         drop(stmt);
+        let platform: String = conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'platform'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(platform, "unix");
         drop(conn);
         assert!(validate_state_dir(dest).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn migrates_v2_database_to_v3_preserving_features() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2122,10 +2302,19 @@ mod tests_open {
             V4_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
         );
         drop(stmt);
+        let platform: String = conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'platform'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(platform, "unix");
         drop(conn);
         assert!(validate_state_dir(dest).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn migrates_v3_database_to_v4_preserving_features() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2212,8 +2401,215 @@ mod tests_open {
             V4_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
         );
         drop(stmt);
+        let platform: String = conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'platform'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(platform, "unix");
         drop(conn);
         assert!(validate_state_dir(dest).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrates_v4_database_to_v5_stamping_platform_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        ensure_state_dir(dest).unwrap();
+        {
+            let conn = Connection::open(index_path(dest)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE media_files (
+                    relative_path BLOB NOT NULL PRIMARY KEY,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    device_id TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    mtime_sec INTEGER NOT NULL,
+                    mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec >= 0 AND mtime_nsec <= 999999999),
+                    ctime_sec INTEGER NOT NULL,
+                    ctime_nsec INTEGER NOT NULL CHECK (ctime_nsec >= 0 AND ctime_nsec <= 999999999),
+                    blake3 BLOB CHECK (blake3 IS NULL OR length(blake3) = 32),
+                    perceptual_hash INTEGER,
+                    perceptual_algo TEXT,
+                    quality_score REAL,
+                    quality_sharpness REAL,
+                    quality_exposure REAL,
+                    quality_pixels INTEGER,
+                    burst_id TEXT,
+                    relation TEXT,
+                    related_path BLOB,
+                    capture_time TEXT,
+                    camera_make TEXT,
+                    camera_model TEXT,
+                    camera_serial TEXT,
+                    anchor_hash INTEGER
+                );
+                CREATE INDEX media_files_size_hash ON media_files (size_bytes, blake3);
+                PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_files (relative_path, size_bytes, device_id, file_id, \
+                 mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, blake3, anchor_hash) \
+                 VALUES (?1, 100, '1', '2', 1, 2, 3, 4, ?2, 4660)",
+                rusqlite::params![&b"clip.mov"[..], &[7u8; 32][..]],
+            )
+            .unwrap();
+        }
+        let idx = Index::open_persistent(dest, false).unwrap();
+        let row = idx.row_for_path(Path::new("clip.mov")).unwrap().unwrap();
+        assert_eq!(row.relative_path, PathBuf::from("clip.mov"));
+        assert_eq!(row.digest, Some([7u8; 32]));
+        // The migrated row keeps its anchor hash; every other feature stays
+        // NULL because the legacy schema never stored them.
+        assert_eq!(
+            idx.features_for_path(Path::new("clip.mov")).unwrap(),
+            Some(StoredFeatures {
+                anchor_hash: Some(4660),
+                ..StoredFeatures::default()
+            })
+        );
+        drop(idx);
+        assert_eq!(raw_user_version(&index_path(dest)), SCHEMA_VERSION);
+        let conn = Connection::open(index_path(dest)).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(media_files)").unwrap();
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            V4_COLUMNS.iter().map(|c| c.to_string()).collect::<Vec<_>>()
+        );
+        drop(stmt);
+        // The v4-to-v5 migration stamps the Unix marker: legacy indexes were
+        // only ever produced by Unix builds.
+        let platform: String = conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'platform'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(platform, "unix");
+        drop(conn);
+        assert!(validate_state_dir(dest).is_ok());
+    }
+
+    #[test]
+    fn foreign_platform_index_is_refused_without_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        let idx = Index::open_persistent(dest, false).unwrap();
+        drop(idx);
+        // Rewrite the marker to a platform other than the one running this
+        // build; both open paths must refuse the index fail-closed, even
+        // with rebuild set (rebuild only covers Corrupt indexes).
+        let foreign = if current_platform() == "unix" {
+            "windows"
+        } else {
+            "unix"
+        };
+        let conn = Connection::open(index_path(dest)).unwrap();
+        conn.execute(
+            "UPDATE index_meta SET value = ?1 WHERE key = 'platform'",
+            rusqlite::params![foreign],
+        )
+        .unwrap();
+        drop(conn);
+        let before = fs::read(index_path(dest)).unwrap();
+        for rebuild in [false, true] {
+            match Index::open_persistent(dest, rebuild) {
+                Err(IndexError::PlatformMismatch { found, expected }) => {
+                    assert_eq!(found, foreign);
+                    assert_eq!(expected, current_platform());
+                }
+                Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+            }
+            match open_for_dry_run(dest, rebuild) {
+                Err(IndexError::PlatformMismatch { found, expected }) => {
+                    assert_eq!(found, foreign);
+                    assert_eq!(expected, current_platform());
+                }
+                Ok(_) => panic!("expected PlatformMismatch, got a usable index"),
+                Err(other) => panic!("expected PlatformMismatch, got {other:?}"),
+            }
+        }
+        // Refusal never touches the index: same bytes, no rebuild backup.
+        assert_eq!(fs::read(index_path(dest)).unwrap(), before);
+        assert!(validate_state_dir(dest).is_ok());
+        let names: Vec<String> = fs::read_dir(state_dir(dest))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|n| !n.starts_with("index.sqlite3.corrupt.")));
+        assert_eq!(raw_user_version(&index_path(dest)), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn v5_platform_marker_corruption_is_corrupt_and_rebuildable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        let idx = Index::open_persistent(dest, false).unwrap();
+        drop(idx);
+        // An invalid marker value is corruption on both open paths.
+        for value in ["", "banana"] {
+            let conn = Connection::open(index_path(dest)).unwrap();
+            conn.execute(
+                "UPDATE index_meta SET value = ?1 WHERE key = 'platform'",
+                rusqlite::params![value],
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                Index::open_persistent(dest, false),
+                Err(IndexError::Corrupt)
+            ));
+            assert!(matches!(
+                open_for_dry_run(dest, false),
+                Err(IndexError::Corrupt)
+            ));
+            // Corrupt indexes are recoverable with rebuild: the index is
+            // backed up and re-created with a fresh valid marker.
+            let idx = Index::open_persistent(dest, true).unwrap();
+            assert_eq!(idx.count_rows().unwrap(), 0);
+            drop(idx);
+            assert_eq!(raw_user_version(&index_path(dest)), SCHEMA_VERSION);
+        }
+        // A v5 index missing the marker row is corrupt as well.
+        let conn = Connection::open(index_path(dest)).unwrap();
+        conn.execute("DELETE FROM index_meta WHERE key = 'platform'", [])
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            Index::open_persistent(dest, false),
+            Err(IndexError::Corrupt)
+        ));
+        // A v5 index without the index_meta table is corrupt too; rebuild
+        // recovers it and a dry run degrades to in-memory.
+        let idx = Index::open_persistent(dest, true).unwrap();
+        drop(idx);
+        let conn = Connection::open(index_path(dest)).unwrap();
+        conn.execute_batch("DROP TABLE index_meta;").unwrap();
+        drop(conn);
+        assert!(matches!(
+            Index::open_persistent(dest, false),
+            Err(IndexError::Corrupt)
+        ));
+        assert!(matches!(
+            open_for_dry_run(dest, false),
+            Err(IndexError::Corrupt)
+        ));
+        let dry = open_for_dry_run(dest, true).unwrap();
+        assert!(dry.is_in_memory());
+        assert_eq!(dry.count_rows().unwrap(), 0);
     }
 }
 
@@ -2615,15 +3011,15 @@ mod tests_dry_run {
         let dest = tmp.path();
         ensure_state_dir(dest).unwrap();
         let conn = Connection::open(index_path(dest)).unwrap();
-        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
         drop(conn);
         assert!(matches!(
             open_for_dry_run(dest, false),
-            Err(IndexError::UnsupportedSchema(5))
+            Err(IndexError::UnsupportedSchema(6))
         ));
         assert!(matches!(
             open_for_dry_run(dest, true),
-            Err(IndexError::UnsupportedSchema(5))
+            Err(IndexError::UnsupportedSchema(6))
         ));
         let tmp2 = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();

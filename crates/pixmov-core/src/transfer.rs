@@ -534,8 +534,33 @@ pub fn copy_file_verified(
 mod tests_names {
     use super::*;
     use crate::scan::{DestinationEntry, FileSignature};
+
+    /// Create a file symlink at `dst` pointing to `src`.
+    ///
+    /// Unix has a single `symlink` entry point for files and directories;
+    /// Windows splits symlink creation into the typed `symlink_file` and
+    /// `symlink_dir` calls. Windows symlink creation requires
+    /// `SeCreateSymbolicLinkPrivilege` or Developer Mode; GitHub-hosted
+    /// Windows runners run as administrators with UAC disabled, so the
+    /// privilege is held there.
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    fn symlink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    fn symlink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+
+    /// Create a directory symlink at `dst` pointing to the `src` directory.
+    #[cfg(unix)]
+    fn symlink_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    fn symlink_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(src, dst)
+    }
 
     #[test]
     fn collision_suffixes() {
@@ -570,7 +595,13 @@ mod tests_names {
                 ctime_nsec: 0,
             },
         }];
-        assert!(detect_case_insensitive(dest, &entries));
+        // Derive the expectation from the actual temp filesystem instead of
+        // assuming a platform default: the probe flips the first ASCII
+        // alphabetic byte of "a.jpg" and checks whether "A.jpg" exists. A
+        // case-insensitive filesystem matches the file just written (true);
+        // a case-sensitive filesystem does not (false).
+        let expected = fs::symlink_metadata(dest.join("A.jpg")).is_ok();
+        assert_eq!(detect_case_insensitive(dest, &entries), expected);
         assert_eq!(
             detect_case_insensitive(dest, &[]),
             cfg!(target_os = "macos")
@@ -585,9 +616,8 @@ mod tests_names {
         fs::create_dir(dest.join("d.jpg")).unwrap();
         fs::write(dest.join("b.jpg"), b"x").unwrap();
         fs::write(dest.join("b__2.jpg"), b"x").unwrap();
-        // Symlinks count as occupied; symlink creation is Unix-only here.
-        #[cfg(unix)]
-        symlink(dest.join("a.jpg"), dest.join("link.jpg")).unwrap();
+        // Symlinks count as occupied on every platform.
+        symlink_file(&dest.join("a.jpg"), &dest.join("link.jpg")).unwrap();
 
         let mut r = NameReservations::new(true);
         assert_eq!(
@@ -602,7 +632,6 @@ mod tests_names {
             r.reserve_target(dest, Path::new("b.jpg")).unwrap(),
             Path::new("b__3.jpg")
         );
-        #[cfg(unix)]
         assert_eq!(
             r.reserve_target(dest, Path::new("link.jpg")).unwrap(),
             Path::new("link__2.jpg")
@@ -657,16 +686,12 @@ mod tests_names {
             prepare_target_parent(dest, Path::new("f/x.jpg")),
             Err(TransferError::UnsafeTargetParent(_))
         ));
-        // Symlinked intermediate directories are rejected; symlink creation
-        // is Unix-only here.
-        #[cfg(unix)]
-        {
-            symlink(dest.join("a"), dest.join("link")).unwrap();
-            assert!(matches!(
-                prepare_target_parent(dest, Path::new("link/x.jpg")),
-                Err(TransferError::UnsafeTargetParent(_))
-            ));
-        }
+        // Symlinked intermediate directories are rejected on every platform.
+        symlink_dir(&dest.join("a"), &dest.join("link")).unwrap();
+        assert!(matches!(
+            prepare_target_parent(dest, Path::new("link/x.jpg")),
+            Err(TransferError::UnsafeTargetParent(_))
+        ));
 
         assert!(validate_target_parent_existing(dest, Path::new("missing/dir/c.jpg")).is_ok());
         assert!(!dest.join("missing").exists());
@@ -675,7 +700,6 @@ mod tests_names {
             validate_target_parent_existing(dest, Path::new("f/x.jpg")),
             Err(TransferError::UnsafeTargetParent(_))
         ));
-        #[cfg(unix)]
         assert!(matches!(
             validate_target_parent_existing(dest, Path::new("link/x.jpg")),
             Err(TransferError::UnsafeTargetParent(_))
@@ -821,10 +845,11 @@ mod tests_primitives {
         let target = dir.join("target.jpg");
         assert!(publish_no_clobber(&stage1, &target).is_ok());
         assert_eq!(fs::read(&target).unwrap(), b"data");
-        // On Unix the target is a hard link, so the stage file remains in
-        // place. On Windows the hard-link fallback may move the stage file
-        // onto the target instead, so its presence is not guaranteed.
-        #[cfg(unix)]
+        // The target is a hard link, so the stage file remains in place.
+        // Windows also hard-links successfully on normal NTFS volumes; the
+        // MoveFileExW fallback only applies to volumes without hard-link
+        // support (documented fallback semantics, not the path under test
+        // here), so the stage presence assertion is active everywhere.
         assert!(stage1.exists());
 
         let stage2 = dir.join("stage2");
