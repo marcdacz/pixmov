@@ -66,6 +66,22 @@ pub(crate) fn windows_stdout_file_body(path: &Path) -> String {
     )
 }
 
+/// Move `path`'s modification time 10 seconds into the future so a freshly
+/// rewritten file always yields a new [`crate::scan::FileSignature`].
+///
+/// Filesystems with coarse timestamp granularity (notably NTFS, whose ticks
+/// can swallow rapid same-length overwrites) may report an unchanged mtime
+/// for an immediate rewrite. Advancing the timestamp makes signature-change
+/// tests deterministic everywhere.
+pub(crate) fn advance_mtime(path: &Path) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    file.set_times(
+        std::fs::FileTimes::new().set_modified(modified + std::time::Duration::from_secs(10)),
+    )
+    .unwrap();
+}
+
 /// How a [`RestoreGuard`] restores access on Windows.
 #[cfg(windows)]
 enum RestoreAction {
@@ -117,6 +133,46 @@ pub(crate) fn unreadable_dir(path: &Path) -> RestoreGuard {
             .arg(path)
             .arg("/deny")
             .arg("*S-1-1-0:(RD,X)")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "icacls deny failed for {}",
+            path.display()
+        );
+        RestoreGuard {
+            restore: RestoreAction::Acl(path.to_path_buf()),
+        }
+    }
+}
+
+/// Make `path` inaccessible for metadata probes and return a guard
+/// restoring access on drop.
+///
+/// On Unix the directory permissions are set to mode `0o000`, matching
+/// [`unreadable_dir`]. On Windows an `icacls` deny ACE blocks read
+/// attributes/access for Everyone on the directory itself; metadata probes
+/// inside it then fail, and drop removes the deny ACE. Unlike
+/// [`unreadable_dir`], traversal is not denied, so the exact probe error
+/// kind may vary by platform; callers should derive expectations from a
+/// native probe when it matters.
+pub(crate) fn inaccessible_dir(path: &Path) -> RestoreGuard {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        RestoreGuard {
+            path: path.to_path_buf(),
+            mode,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg("*S-1-1-0:(R)")
             .status()
             .unwrap();
         assert!(

@@ -1025,15 +1025,41 @@ enum SourceRemoveError {
     Sync(String),
 }
 
+/// What the source's content must still match at deletion time.
+///
+/// Signatures alone cannot prove content equality on platforms with coarse
+/// timestamp granularity (NTFS ticks can swallow rapid same-length
+/// overwrites), so Windows re-checks the content against one of these
+/// expectations before deleting the source.
+///
+/// The payloads are only read by the Windows content check; on other
+/// platforms the variant construction is all that keeps the callers
+/// platform-neutral.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum SourceExpectation<'a> {
+    /// The source must still hash to this exact digest (move mode).
+    Digest(&'a [u8; 32]),
+    /// The source must still hash identically to the file at this
+    /// destination path (duplicate cleanup).
+    ExistingFile(&'a Path),
+}
+
 /// Re-check that `source_abs` still matches `expected`, then remove it and
 /// sync its parent directory.
 ///
 /// Used in move mode after a verified copy: the source is deleted only once
 /// the destination copy is published, cached, and reported. A source whose
 /// signature changed — or that cannot be revalidated — is never deleted.
+///
+/// On Windows the signature check is backed by a content check against
+/// `content`: coarse NTFS timestamps can keep the signature identical for a
+/// changed file, so the digest (or equality with an existing destination
+/// copy) is re-verified before deletion. On other platforms the signature
+/// check is sufficient and `content` is unused.
 fn verify_and_remove_source(
     source_abs: &Path,
     expected: &FileSignature,
+    content: SourceExpectation<'_>,
 ) -> Result<(), SourceRemoveError> {
     // Re-check the signature immediately before deletion. An unreadable
     // source cannot be revalidated safely, so it is treated as changed
@@ -1053,6 +1079,38 @@ fn verify_and_remove_source(
             )))
         }
     }
+    // On Windows a matching signature does not prove matching content:
+    // NTFS timestamp granularity can hide a same-length rewrite. Hash the
+    // source and compare it against the expected content before deletion.
+    #[cfg(windows)]
+    {
+        let (actual, _) = hash_file(source_abs).map_err(|e| {
+            SourceRemoveError::Changed(format!(
+                "Source file could not be revalidated before deletion: {}: {e}",
+                source_abs.display()
+            ))
+        })?;
+        let matches = match content {
+            SourceExpectation::Digest(expected_digest) => actual == *expected_digest,
+            SourceExpectation::ExistingFile(existing_abs) => {
+                let (existing_digest, _) = hash_file(existing_abs).map_err(|e| {
+                    SourceRemoveError::Changed(format!(
+                        "Existing destination copy could not be revalidated before deletion: {}: {e}",
+                        existing_abs.display()
+                    ))
+                })?;
+                actual == existing_digest
+            }
+        };
+        if !matches {
+            return Err(SourceRemoveError::Changed(format!(
+                "Source file content changed before deletion: {}",
+                source_abs.display()
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = content;
     fs::remove_file(source_abs).map_err(|e| SourceRemoveError::Delete(e.to_string()))?;
     // Flush the parent directory so the removal survives a crash. A path
     // without a parent directory needs no sync.
@@ -1099,7 +1157,12 @@ fn emit_duplicate_outcome(
     // revalidated; the verified destination copy is always kept.
     #[cfg(test)]
     test_hooks::before_duplicate_revalidate(source_abs);
-    match verify_and_remove_source(source_abs, source_sig) {
+    let existing_abs = state.prepared.destination_root.join(&existing);
+    match verify_and_remove_source(
+        source_abs,
+        source_sig,
+        SourceExpectation::ExistingFile(&existing_abs),
+    ) {
         Ok(()) => {
             let rec = ItemRecord {
                 source: source_relative.to_path_buf(),
@@ -1502,7 +1565,11 @@ fn copy_real(
                 // Remove the source only after the copy was published,
                 // cached, and reported; never rename, never delete
                 // directories.
-                if let Err(e) = verify_and_remove_source(source_abs, source_sig) {
+                if let Err(e) = verify_and_remove_source(
+                    source_abs,
+                    source_sig,
+                    SourceExpectation::Digest(&copy.digest),
+                ) {
                     let (code, detail) = match e {
                         SourceRemoveError::Changed(m) => ("SOURCE_CHANGED_BEFORE_DELETE", m),
                         SourceRemoveError::Delete(m) => ("SOURCE_DELETE_FAILED", m),
@@ -3576,7 +3643,7 @@ mod tests_setup {
     use super::tests_support::*;
     use super::*;
     use crate::metadata::{MetadataError, MetadataProvider, RawMetadata};
-    use crate::test_support::{symlink_dir, symlink_file, unreadable_dir};
+    use crate::test_support::{inaccessible_dir, symlink_dir, symlink_file, unreadable_dir};
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -3886,29 +3953,54 @@ mod tests_setup {
         );
 
         // A lexical `..` fold lands on an existing file, so the deepest
-        // existing destination ancestor is not a directory.
+        // existing destination ancestor is not a directory. Platform path
+        // handling of the `missing/..` fold differs: derive the expected
+        // message from the native probe result.
         let holder = root.join("holder");
         fs::create_dir(&holder).unwrap();
         fs::write(holder.join("photo.log"), b"data").unwrap();
-        let err =
-            resolve_roots(&src, &holder.join("missing").join("..").join("photo.log")).unwrap_err();
+        let lexical = holder.join("missing").join("..").join("photo.log");
+        let lexical_probe = fs::symlink_metadata(&lexical);
+        let err = resolve_roots(&src, &lexical).unwrap_err();
         assert_eq!(err.code, "INVALID_DESTINATION");
-        assert_eq!(err.message, "Destination parent path is not a directory.");
+        if lexical_probe.is_ok() {
+            assert_eq!(
+                err.message,
+                "Destination path exists and is not a directory."
+            );
+        } else {
+            assert_eq!(err.message, "Destination parent path is not a directory.");
+        }
 
-        // A destination under an unreadable directory is inaccessible.
+        // A destination under an inaccessible directory is rejected. The
+        // exact branch depends on the platform probe error kind: a non-
+        // NotFound outer probe fails the accessibility check directly, while
+        // a NotFound outer probe fails the inner ancestor resolution.
         let locked = root.join("locked-dest");
         fs::create_dir(&locked).unwrap();
-        let guard = unreadable_dir(&locked);
+        let guard = inaccessible_dir(&locked);
+        let probe_result = fs::symlink_metadata(locked.join("out"));
         let result = resolve_roots(&src, &locked.join("out"));
         drop(guard);
         let err = result.unwrap_err();
         assert_eq!(err.code, "INVALID_DESTINATION");
-        assert!(
-            err.message
-                .starts_with("Destination path is not accessible: "),
-            "{}",
-            err.message
-        );
+        match &probe_result {
+            Err(probe_err) if probe_err.kind() != std::io::ErrorKind::NotFound => {
+                assert!(
+                    err.message
+                        .starts_with("Destination path is not accessible: "),
+                    "{}",
+                    err.message
+                );
+            }
+            _ => {
+                assert!(
+                    err.message.starts_with("Invalid destination path: "),
+                    "{}",
+                    err.message
+                );
+            }
+        }
     }
 
     #[test]
@@ -3925,10 +4017,10 @@ mod tests_setup {
         assert_eq!(err.code, "INVALID_LOG_PATH");
         assert_eq!(err.message, "Log path must name a file.");
 
-        // A log inside an unreadable directory fails the first probe.
+        // A log inside an inaccessible directory fails the first probe.
         let locked = root.join("locked-log");
         fs::create_dir(&locked).unwrap();
-        let guard = unreadable_dir(&locked);
+        let guard = inaccessible_dir(&locked);
         let result = validate_log_path(&locked.join("run.log"), false, &src, &dest);
         drop(guard);
         let err = result.unwrap_err();
@@ -4077,7 +4169,7 @@ mod tests_setup {
         // A non-NotFound probe error is propagated unchanged.
         let locked = root.join("locked");
         fs::create_dir(&locked).unwrap();
-        let guard = unreadable_dir(&locked);
+        let guard = inaccessible_dir(&locked);
         let result = resolve_actual_path(&locked.join("child"));
         drop(guard);
         let err = result.unwrap_err();
@@ -6385,21 +6477,26 @@ mod tests_move {
         let path = dir.path().join("f.jpg");
         write_file(dir.path(), "f.jpg", b"one");
         let sig = signature_of_regular_file(&path).unwrap();
+        let digest_one = *blake3::hash(b"one").as_bytes();
 
-        // Overwrite with different content: the re-check must refuse
-        // deletion and leave the file in place.
+        // Overwrite with different content but WITHOUT advancing the
+        // modification time: on platforms with coarse timestamp granularity
+        // the signature can still match, so the content check must catch the
+        // change and refuse deletion, leaving the file in place.
         fs::write(&path, b"two").unwrap();
-        let err = verify_and_remove_source(&path, &sig).unwrap_err();
+        let err = verify_and_remove_source(&path, &sig, SourceExpectation::Digest(&digest_one))
+            .unwrap_err();
         assert!(
             matches!(err, SourceRemoveError::Changed(_)),
             "expected Changed, got {err:?}"
         );
         assert!(path.exists(), "changed source must not be removed");
 
-        // With a matching signature the file is removed.
+        // With a matching signature and digest the file is removed.
         fs::write(&path, b"three").unwrap();
         let sig = signature_of_regular_file(&path).unwrap();
-        verify_and_remove_source(&path, &sig).unwrap();
+        let digest_three = *blake3::hash(b"three").as_bytes();
+        verify_and_remove_source(&path, &sig, SourceExpectation::Digest(&digest_three)).unwrap();
         assert!(!path.exists(), "verified source must be removed");
     }
 }
@@ -6844,11 +6941,13 @@ mod tests_clean_duplicates {
         let path = dir.path().join("f.jpg");
         write_file(dir.path(), "f.jpg", b"one");
         let sig = signature_of_regular_file(&path).unwrap();
+        let digest_one = *blake3::hash(b"one").as_bytes();
 
         // Remove the source after capturing its signature: revalidation
         // fails with an I/O error instead of a signature mismatch.
         fs::remove_file(&path).unwrap();
-        let err = verify_and_remove_source(&path, &sig).unwrap_err();
+        let err = verify_and_remove_source(&path, &sig, SourceExpectation::Digest(&digest_one))
+            .unwrap_err();
         match &err {
             SourceRemoveError::Changed(message) => {
                 assert!(
@@ -6876,12 +6975,13 @@ mod tests_clean_duplicates {
         let path = parent.join("f.jpg");
         fs::write(&path, b"one").unwrap();
         let sig = signature_of_regular_file(&path).unwrap();
+        let digest_one = *blake3::hash(b"one").as_bytes();
 
         // Block sync of the parent directory: removal inside succeeds, but
         // `sync_dir` cannot open the directory. Restore immediately so
         // cleanup and assertions are safe.
         let guard = sync_blocked_dir(&parent);
-        let result = verify_and_remove_source(&path, &sig);
+        let result = verify_and_remove_source(&path, &sig, SourceExpectation::Digest(&digest_one));
         drop(guard);
 
         match result {

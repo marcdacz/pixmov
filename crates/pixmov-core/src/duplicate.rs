@@ -831,6 +831,7 @@ mod tests_stale {
     use crate::index::Index;
     use crate::report::IndexDiagnostics;
     use crate::scan::scan_destination;
+    use crate::test_support::advance_mtime;
     use std::fs;
     use std::path::Path;
     use tempfile::tempdir;
@@ -847,6 +848,10 @@ mod tests_stale {
         idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_old)
             .unwrap();
         fs::write(dest.path().join("x.jpg"), b"new!").unwrap();
+        // Coarse timestamp filesystems may keep the signature identical for a
+        // rapid same-length overwrite; advance mtime so the new signature
+        // differs deterministically before the refresh.
+        advance_mtime(&dest.path().join("x.jpg"));
         idx.refresh_destination(&scan_destination(dest.path()).unwrap())
             .unwrap();
         let new_sig = signature_of_regular_file(&dest.path().join("x.jpg")).unwrap();
@@ -883,6 +888,9 @@ mod tests_stale {
         idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_old)
             .unwrap();
         fs::write(dest.path().join("x.jpg"), b"zzz!").unwrap();
+        // Advance mtime so the rewritten file's signature differs
+        // deterministically even on coarse timestamp filesystems.
+        advance_mtime(&dest.path().join("x.jpg"));
         idx.refresh_destination(&scan_destination(dest.path()).unwrap())
             .unwrap();
         let srcdir = tempdir().unwrap();
@@ -920,6 +928,9 @@ mod tests_stale {
         idx.cache_digest(Path::new("x.jpg"), &old_row.signature, &d_new)
             .unwrap();
         fs::write(dest.path().join("x.jpg"), b"old!").unwrap();
+        // Advance mtime so the rewritten file's signature differs
+        // deterministically even on coarse timestamp filesystems.
+        advance_mtime(&dest.path().join("x.jpg"));
         let new_sig = signature_of_regular_file(&dest.path().join("x.jpg")).unwrap();
         assert_ne!(new_sig, old_row.signature);
         let srcdir = tempdir().unwrap();
@@ -1164,10 +1175,28 @@ mod tests_helpers {
         let dest = tempdir().unwrap();
         fs::write(dest.path().join("blocker"), b"abc").unwrap();
         let mut idx = Index::open_in_memory().unwrap();
-        // A path component below a regular file yields ENOTDIR, which is not
-        // ErrorKind::NotFound, so the error is wrapped as DuplicateError::Io.
-        match candidate_signature(&mut idx, dest.path(), Path::new("blocker/child.jpg")) {
-            Err(DuplicateError::Io(text)) => assert!(text.contains("child.jpg")),
+        // A path component below a regular file fails differently per
+        // platform (e.g. ENOTDIR on Unix, possibly NotFound on Windows).
+        // Derive the expected outcome from the native probe error kind so
+        // the branch mapping stays exact.
+        let probe = dest.path().join("blocker").join("child.jpg");
+        let probe_kind = fs::symlink_metadata(&probe).unwrap_err().kind();
+        let result = candidate_signature(&mut idx, dest.path(), Path::new("blocker/child.jpg"));
+        if probe_kind == ErrorKind::NotFound {
+            assert_eq!(result.unwrap(), None);
+        } else {
+            match result {
+                Err(DuplicateError::Io(text)) => assert!(text.contains("child.jpg")),
+                other => panic!("expected Io variant, got {other:?}"),
+            }
+        }
+
+        // A path component with an embedded NUL byte is rejected by the OS
+        // on every platform with a non-NotFound error, so the error is
+        // wrapped as DuplicateError::Io naming the path.
+        let nul = Path::new("bad\0child.jpg");
+        match candidate_signature(&mut idx, dest.path(), nul) {
+            Err(DuplicateError::Io(text)) => assert!(text.contains("child"), "{text}"),
             other => panic!("expected Io variant, got {other:?}"),
         }
     }

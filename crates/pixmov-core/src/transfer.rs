@@ -997,6 +997,9 @@ mod tests_pipeline {
         fs::create_dir(&dest).unwrap();
         let sig = signature_of_regular_file(&src).unwrap();
         fs::write(&src, b"bbbb").unwrap();
+        // Advance mtime so the rewritten source's signature differs
+        // deterministically even on coarse timestamp filesystems.
+        crate::test_support::advance_mtime(&src);
         let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
         let target = parent.join("x.bin");
         let mut diag = IndexDiagnostics::default();
