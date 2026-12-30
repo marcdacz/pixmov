@@ -92,35 +92,18 @@ jobs:
       - name: TUI smoke test (macOS and Linux)
         if: runner.os != 'Windows'
         run: python3 scripts/tui_smoke.py --output target/tui-smoke.txt
-      # COV-16 placeholder: scripts/tui_smoke.py drives a real PTY and has no
-      # Windows equivalent yet. The native console test for Windows is pending
-      # the COV-16 portability work. Do not fake PTY behavior here.
-      - name: Windows native console test placeholder (pending COV-16)
+      # scripts/tui_smoke.py drives a real PTY, which has no Windows
+      # equivalent; Windows instead runs the native TestBackend console test
+      # below. Do not fake PTY behavior here.
+      - name: Windows console test (TestBackend render loop)
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Write-Host "Native console test equivalent is pending COV-16; the PTY-based TUI smoke check runs on macOS and Linux only."
+        run: cargo test --locked -p pixmov-cli --bin pixmov tui::run::tests::test_backend
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify non-empty test inventory
-        shell: bash
-        run: |
-          python - <<'PY'
-          import subprocess, sys
-
-          proc = subprocess.run(
-              ["cargo", "test", "--locked", "--workspace", "--", "--list"],
-              capture_output=True, text=True)
-          if proc.returncode != 0:
-              print(proc.stderr, file=sys.stderr)
-              sys.exit(proc.returncode)
-          count = sum(1 for line in proc.stdout.splitlines()
-                      if line.endswith(": test"))
-          print(f"Discovered {count} tests")
-          sys.exit(0 if count > 0 else 1)
-          PY
+      - name: Verify platform test inventory
+        run: python3 scripts/check_platform_test_inventory.py
 
   coverage:
     name: Coverage (production gate)
