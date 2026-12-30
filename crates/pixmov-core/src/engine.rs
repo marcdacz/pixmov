@@ -3576,8 +3576,7 @@ mod tests_setup {
     use super::tests_support::*;
     use super::*;
     use crate::metadata::{MetadataError, MetadataProvider, RawMetadata};
-    use std::os::unix::fs::symlink;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::{symlink_dir, symlink_file, unreadable_dir};
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -3617,7 +3616,7 @@ mod tests_setup {
             root.join("a/b")
         );
         fs::create_dir(root.join("real")).unwrap();
-        symlink(root.join("real"), root.join("link")).unwrap();
+        symlink_dir(&root.join("real"), &root.join("link"));
         assert_eq!(
             resolve_actual_path(&root.join("link/new.txt")).unwrap(),
             root.join("real/new.txt")
@@ -3665,7 +3664,7 @@ mod tests_setup {
         let realdest = dir.path().join("realdest");
         fs::create_dir(&realdest).unwrap();
         let linkdest = dir.path().join("linkdest");
-        symlink(&realdest, &linkdest).unwrap();
+        symlink_dir(&realdest, &linkdest);
         let (_source_root, dest_root) = resolve_roots(&src, &linkdest).unwrap();
         assert_eq!(dest_root, fs::canonicalize(&realdest).unwrap());
         let (_source_root, dest_root) =
@@ -3804,25 +3803,30 @@ mod tests_setup {
         fs::write(src.join("file.txt"), b"data").unwrap();
         let dest = root.join("dest");
 
-        // Metadata probing a path under an existing file fails with ENOTDIR,
-        // which is not NotFound, so the source is reported inaccessible.
-        let err = resolve_roots(&src.join("file.txt").join("child"), &dest).unwrap_err();
+        // Metadata probing a path under an existing file fails with a
+        // platform-specific error (ENOTDIR on Unix), which is not NotFound,
+        // so the source is reported inaccessible. Derive the expected
+        // message from the actual probe error kind to keep the branch
+        // mapping exact on every platform.
+        let probe = src.join("file.txt").join("child");
+        let probe_kind = fs::metadata(&probe).unwrap_err().kind();
+        let err = resolve_roots(&probe, &dest).unwrap_err();
         assert_eq!(err.code, "INVALID_SOURCE");
-        assert!(
-            err.message
-                .starts_with("Source directory is not accessible: "),
-            "{}",
-            err.message
-        );
+        let expected_prefix = if probe_kind == std::io::ErrorKind::NotFound {
+            "Source directory does not exist: "
+        } else {
+            "Source directory is not accessible: "
+        };
+        assert!(err.message.starts_with(expected_prefix), "{}", err.message);
 
         // A source directory that exists but cannot be listed fails the
         // read_dir probe.
         let locked = root.join("locked-src");
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("file.txt"), b"data").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_dir(&locked);
         let result = resolve_roots(&locked, &dest);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         let err = result.unwrap_err();
         assert_eq!(err.code, "SOURCE_UNREADABLE");
         assert!(
@@ -3841,20 +3845,28 @@ mod tests_setup {
         fs::create_dir(&src).unwrap();
         fs::write(src.join("file.txt"), b"data").unwrap();
 
-        // Destination under an existing file: the probe fails with ENOTDIR.
+        // Destination under an existing file: the probe fails with a
+        // platform-specific error. Derive the expected message from the
+        // actual probe error kind to keep the branch mapping exact.
         let blocker = root.join("blocker.txt");
         fs::write(&blocker, b"data").unwrap();
-        let err = resolve_roots(&src, &blocker.join("child")).unwrap_err();
+        let probe = blocker.join("child");
+        let probe_kind = fs::symlink_metadata(&probe).unwrap_err().kind();
+        let err = resolve_roots(&src, &probe).unwrap_err();
         assert_eq!(err.code, "INVALID_DESTINATION");
-        assert!(
-            err.message
-                .starts_with("Destination path is not accessible: "),
-            "{}",
-            err.message
-        );
+        if probe_kind == std::io::ErrorKind::NotFound {
+            assert_eq!(err.message, "Destination parent path is not a directory.");
+        } else {
+            assert!(
+                err.message
+                    .starts_with("Destination path is not accessible: "),
+                "{}",
+                err.message
+            );
+        }
 
         // A dangling symlink destination exists but is not a directory.
-        symlink(root.join("ghost"), root.join("dangling")).unwrap();
+        symlink_file(&root.join("ghost"), &root.join("dangling"));
         let err = resolve_roots(&src, &root.join("dangling")).unwrap_err();
         assert_eq!(err.code, "INVALID_DESTINATION");
         assert_eq!(
@@ -3867,7 +3879,10 @@ mod tests_setup {
         assert_eq!(err.code, "INVALID_DESTINATION");
         assert_eq!(
             err.message,
-            "Invalid destination path: No such file or directory (os error 2)"
+            format!(
+                "Invalid destination path: {}",
+                std::io::Error::from_raw_os_error(2)
+            )
         );
 
         // A lexical `..` fold lands on an existing file, so the deepest
@@ -3883,9 +3898,9 @@ mod tests_setup {
         // A destination under an unreadable directory is inaccessible.
         let locked = root.join("locked-dest");
         fs::create_dir(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_dir(&locked);
         let result = resolve_roots(&src, &locked.join("out"));
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         let err = result.unwrap_err();
         assert_eq!(err.code, "INVALID_DESTINATION");
         assert!(
@@ -3913,9 +3928,9 @@ mod tests_setup {
         // A log inside an unreadable directory fails the first probe.
         let locked = root.join("locked-log");
         fs::create_dir(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_dir(&locked);
         let result = validate_log_path(&locked.join("run.log"), false, &src, &dest);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         let err = result.unwrap_err();
         assert_eq!(err.code, "INVALID_LOG_PATH");
         assert!(
@@ -3941,13 +3956,13 @@ mod tests_setup {
         );
 
         // A dangling symlink in the path fails canonicalization.
-        symlink(root.join("ghost"), root.join("dangling")).unwrap();
+        symlink_file(&root.join("ghost"), &root.join("dangling"));
         let err = validate_log_path(&root.join("dangling").join("run.log"), false, &src, &dest)
             .unwrap_err();
         assert_eq!(err.code, "INVALID_LOG_PATH");
         assert_eq!(
             err.message,
-            "Invalid log path: No such file or directory (os error 2)"
+            format!("Invalid log path: {}", std::io::Error::from_raw_os_error(2))
         );
 
         // Resolution through `..` can surface an existing log file.
@@ -4062,9 +4077,9 @@ mod tests_setup {
         // A non-NotFound probe error is propagated unchanged.
         let locked = root.join("locked");
         fs::create_dir(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_dir(&locked);
         let result = resolve_actual_path(&locked.join("child"));
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         let err = result.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
@@ -4549,8 +4564,8 @@ mod tests_run_errors {
     use super::*;
     use crate::index::{ensure_state_dir, index_path, state_dir};
     use crate::report::{ItemStatus, RunStatus};
+    use crate::test_support::{unreadable_dir, RestoreGuard};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
@@ -4572,12 +4587,12 @@ mod tests_run_errors {
         (result, sink)
     }
 
-    fn locked_dir(parent: &Path, name: &str, file: &str) -> PathBuf {
+    fn locked_dir(parent: &Path, name: &str, file: &str) -> (PathBuf, RestoreGuard) {
         let dir = parent.join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(file), b"h").unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
-        dir
+        let guard = unreadable_dir(&dir);
+        (dir, guard)
     }
 
     fn state_names(dest: &Path) -> Vec<String> {
@@ -4652,11 +4667,11 @@ mod tests_run_errors {
     #[test]
     fn destination_inventory_incomplete_aborts() {
         let (_dir, source, dest) = scenario();
-        let locked = locked_dir(&dest, "locked", "x.jpg");
+        let (_locked, guard) = locked_dir(&dest, "locked", "x.jpg");
         let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
         let opts = options(&source, &dest, false);
         let (result, sink) = run(&opts, &provider);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         assert_eq!(
             (result.exit_code(), result.summary.status),
             (1, RunStatus::PartialError)
@@ -4672,12 +4687,12 @@ mod tests_run_errors {
         let dir = tempdir().unwrap();
         let source = dir.path().join("card");
         write_file(&source, "ok.jpg", b"ok");
-        let locked = locked_dir(&source, "locked", "hidden.jpg");
+        let (_locked, guard) = locked_dir(&source, "locked", "hidden.jpg");
         let dest = dir.path().join("Events");
         let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
         let opts = options(&source, &dest, false);
         let (result, sink) = run(&opts, &provider);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         assert_eq!(
             (result.exit_code(), result.summary.status),
             (1, RunStatus::PartialError)
@@ -4705,7 +4720,7 @@ mod tests_media_edges {
     use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
     use crate::report::{ItemStatus, RunStatus};
     use crate::template::NameTemplate;
-    use std::os::unix::fs::symlink;
+    use crate::test_support::symlink_dir;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
@@ -4853,7 +4868,7 @@ mod tests_media_edges {
         write_file(&source, "a.jpg", b"aa");
         let dest = dir.path().join("Events");
         fs::create_dir_all(dest.join("real")).unwrap();
-        symlink(dest.join("real"), dest.join("2012")).unwrap();
+        symlink_dir(&dest.join("real"), &dest.join("2012"));
         let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
         let opts = options(&source, &dest, false);
         let cancel = AtomicBool::new(false);
@@ -6160,7 +6175,7 @@ mod tests_move {
     use super::tests_support::*;
     use super::*;
     use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::undeletable_file;
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -6336,11 +6351,10 @@ mod tests_move {
         let mut sink = CollectSink::new();
         let cancel = AtomicBool::new(false);
 
-        // Make the source's parent directory read-only so removal fails.
-        let a_dir = source.join("a");
-        fs::set_permissions(&a_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Block removal of the source file; the verified copy must stay.
+        let guard = undeletable_file(&source.join("a/photo.jpg"));
         let res = execute(&prepared, &provider, &mut sink, &cancel);
-        fs::set_permissions(&a_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
 
         assert_eq!(res.exit_code(), 1);
         assert_eq!(res.summary.status, RunStatus::PartialError);
@@ -6396,8 +6410,7 @@ mod tests_clean_duplicates {
     use super::*;
     use crate::metadata::{DateProvenance, MetadataError, RawMetadata};
     use crate::report::{ItemStatus, RunStatus};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::{sync_blocked_dir, undeletable_file};
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -6588,7 +6601,6 @@ mod tests_clean_duplicates {
         assert_eq!(media_count(&dest), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn clean_source_duplicates_delete_failure_keeps_source_and_reports_error() {
         let dir = tempdir().unwrap();
@@ -6603,12 +6615,11 @@ mod tests_clean_duplicates {
         let mut sink = CollectSink::new();
         let cancel = AtomicBool::new(false);
 
-        // Make the duplicate source's parent directory read-only so removal
-        // fails; restore permissions before the temp directory is cleaned up.
-        let b_dir = source.join("b");
-        fs::set_permissions(&b_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Block removal of the duplicate source; the destination copy must
+        // stay. Restore before the temp directory is cleaned up.
+        let guard = undeletable_file(&source.join("b/two.jpg"));
         let res = execute(&prepared, &provider, &mut sink, &cancel);
-        fs::set_permissions(&b_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
 
         assert_eq!(res.exit_code(), 1);
         assert_eq!(res.summary.status, RunStatus::PartialError);
@@ -6853,11 +6864,10 @@ mod tests_clean_duplicates {
         }
     }
 
-    /// A parent directory with write+execute but no read permission still
-    /// allows the verified removal, but syncing the parent cannot open it,
-    /// so the outcome is a `Sync` failure (verified deterministic on macOS)
-    /// and the source file is gone.
-    #[cfg(unix)]
+    /// A parent directory blocked for sync still allows the verified
+    /// removal inside it, but syncing the parent cannot open it, so the
+    /// outcome is a `Sync` failure and the source file is gone. Platforms
+    /// where the sync still succeeds accept `Ok` as well.
     #[test]
     fn verify_remove_unreadable_parent_reports_sync_failure() {
         let dir = tempdir().unwrap();
@@ -6867,19 +6877,19 @@ mod tests_clean_duplicates {
         fs::write(&path, b"one").unwrap();
         let sig = signature_of_regular_file(&path).unwrap();
 
-        // Write+execute without read: removal succeeds, but `sync_dir`
-        // cannot open the directory for syncing.
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o333)).unwrap();
+        // Block sync of the parent directory: removal inside succeeds, but
+        // `sync_dir` cannot open the directory. Restore immediately so
+        // cleanup and assertions are safe.
+        let guard = sync_blocked_dir(&parent);
         let result = verify_and_remove_source(&path, &sig);
-        // Restore permissions immediately so cleanup and assertions are safe.
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
 
         match result {
             Err(SourceRemoveError::Sync(message)) => {
                 assert!(!message.is_empty(), "sync error must carry detail");
             }
             Ok(()) => {
-                // Platforms where syncing an unreadable parent still
+                // Platforms where syncing a blocked parent still
                 // succeeds; the removal itself must have worked either way.
             }
             other => panic!("expected Sync failure, got {other:?}"),

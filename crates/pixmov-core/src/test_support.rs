@@ -1,6 +1,6 @@
 //! Platform-portable helpers for unit tests that need symlinks or
-//! unreadable directories. Keeping these behind small helpers lets the
-//! test bodies stay platform-neutral.
+//! permission-blocked files and directories. Keeping these behind small
+//! helpers lets the test bodies stay platform-neutral.
 
 use std::path::{Path, PathBuf};
 
@@ -20,23 +20,40 @@ pub(crate) fn symlink_dir(original: &Path, link: &Path) {
     std::os::windows::fs::symlink_dir(original, link).unwrap();
 }
 
-/// Guard that makes a directory unreadable until it is dropped.
+/// How a [`RestoreGuard`] restores access on Windows.
+#[cfg(windows)]
+enum RestoreAction {
+    /// Remove the `*S-1-1-0` (Everyone) deny ACEs from this path with
+    /// `icacls /remove:d`.
+    Acl(PathBuf),
+    /// A held file handle; dropping it closes the handle and releases the
+    /// delete block. The field is intentionally never read: the guard only
+    /// exists to keep the handle open until drop.
+    #[allow(dead_code)]
+    File(std::fs::File),
+}
+
+/// Guard that blocks access to a path until it is dropped.
 ///
-/// On Unix the directory permissions are set to mode `0o000` and the
-/// captured permissions are restored on drop. On Windows an exclusive
-/// read handle to the directory is held open, so other opens (including
-/// directory traversal) fail until the guard is dropped and the handle
-/// is closed.
+/// On Unix the affected permissions are captured and restored on drop. On
+/// Windows the guard either removes an `icacls` deny ACE or drops a held
+/// file handle, depending on how access was blocked.
 pub(crate) struct RestoreGuard {
     #[cfg(unix)]
     path: PathBuf,
     #[cfg(unix)]
     mode: u32,
     #[cfg(windows)]
-    _file: std::fs::File,
+    restore: RestoreAction,
 }
 
 /// Make `path` unreadable and return a guard restoring access on drop.
+///
+/// On Unix the directory permissions are set to mode `0o000` and the
+/// captured permissions are restored on drop. On Windows an `icacls` deny
+/// ACE blocks read-data and traverse access for Everyone: metadata and
+/// canonicalize on the directory itself still succeed, while listing its
+/// contents and traversing into it fail (matching Unix mode `0o000`).
 pub(crate) fn unreadable_dir(path: &Path) -> RestoreGuard {
     #[cfg(unix)]
     {
@@ -50,17 +67,95 @@ pub(crate) fn unreadable_dir(path: &Path) -> RestoreGuard {
     }
     #[cfg(windows)]
     {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg("*S-1-1-0:(RD,X)")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "icacls deny failed for {}",
+            path.display()
+        );
+        RestoreGuard {
+            restore: RestoreAction::Acl(path.to_path_buf()),
+        }
+    }
+}
+
+/// Make `path` undeletable and return a guard restoring deletion on drop.
+///
+/// On Unix the parent directory is locked to mode `0o555` so removing the
+/// file fails; the captured permissions are restored on drop. On Windows the
+/// file is held open with `FILE_SHARE_READ | FILE_SHARE_WRITE` but without
+/// `FILE_SHARE_DELETE`, so reads and copies succeed while deletion fails;
+/// dropping the guard closes the handle.
+pub(crate) fn undeletable_file(path: &Path) -> RestoreGuard {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = path.parent().unwrap();
+        let mode = std::fs::metadata(parent).unwrap().permissions().mode();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        RestoreGuard {
+            path: parent.to_path_buf(),
+            mode,
+        }
+    }
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle;
-        // share_mode(0) blocks every other open of the directory.
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        // Without FILE_SHARE_DELETE any open requesting delete access
+        // (including `fs::remove_file`) fails while the handle is held.
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(path)
             .unwrap();
-        RestoreGuard { _file: file }
+        RestoreGuard {
+            restore: RestoreAction::File(file),
+        }
+    }
+}
+
+/// Block syncing of `path` while keeping child removal possible, and return
+/// a guard restoring access on drop.
+///
+/// On Unix the directory is locked to mode `0o333`: removal inside still
+/// succeeds, but `sync_dir`'s read-only open of the directory fails. On
+/// Windows an `icacls` deny ACE blocks write access for Everyone, so
+/// `sync_dir`'s `GENERIC_WRITE` directory open fails while removal of
+/// existing children succeeds; drop removes the deny ACE.
+pub(crate) fn sync_blocked_dir(path: &Path) -> RestoreGuard {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o333)).unwrap();
+        RestoreGuard {
+            path: path.to_path_buf(),
+            mode,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("icacls")
+            .arg(path)
+            .arg("/deny")
+            .arg("*S-1-1-0:(W)")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "icacls deny failed for {}",
+            path.display()
+        );
+        RestoreGuard {
+            restore: RestoreAction::Acl(path.to_path_buf()),
+        }
     }
 }
 
@@ -73,9 +168,18 @@ impl Drop for RestoreGuard {
                 std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
         }
         #[cfg(windows)]
-        {
-            // Dropping the held File closes the handle and releases the
-            // directory; nothing else to restore.
+        match &self.restore {
+            RestoreAction::Acl(path) => {
+                let _ = std::process::Command::new("icacls")
+                    .arg(path)
+                    .arg("/remove:d")
+                    .arg("*S-1-1-0")
+                    .status();
+            }
+            RestoreAction::File(_) => {
+                // Dropping the held File closes the handle and releases the
+                // delete block; nothing else to restore.
+            }
         }
     }
 }
