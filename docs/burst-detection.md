@@ -51,11 +51,14 @@ others are skipped as `SKIP <source> [burst] -> <kept target>` and counted under
 Perceptual hashes, quality metrics, explicit burst IDs, relation markers
 (`burst`/`similar`), burst anchor metadata (capture time and camera
 Make/Model/Serial) and the original inferred cluster anchor's dHash
-(`anchor_hash`) are stored on kept destination files in the schema-v4 index
-(`user_version = 4`).
+(`anchor_hash`) are stored on kept destination files in the schema-v5 index
+(`user_version = 5`).
 
-- v1/v2/v3 indexes migrate automatically; legacy `burst`/`similar` rows missing
-  anchor metadata are backfilled from the destination file on the next run.
+- v1-v4 indexes migrate automatically on Unix; a Windows build refuses legacy
+  v1-v4 indexes and any index whose platform marker differs from the running
+  platform with the stable code `INDEX_PLATFORM_MISMATCH`. Legacy
+  `burst`/`similar` rows missing anchor metadata are backfilled from the
+  destination file on the next run.
 - Existing destination burst/similar representatives act as anchors during
   planning, using the recorded cluster anchor hash (or the kept frame's hash for
   legacy rows). Frames in an inferred group stay classified as burst/similar on

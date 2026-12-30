@@ -30,8 +30,9 @@ filenames or source device paths.
 
 | Aspect | Behavior |
 | --- | --- |
-| Location and schema | `<DESTINATION>/.pixmov/index.sqlite3`, SQLite rollback journal, `user_version = 4`; `media_files` table keyed by native relative-path bytes, with a `media_files_size_hash` index on `(size_bytes, blake3)` |
-| Scan and reconcile | One recursive destination metadata scan per run; unchanged signatures (device, inode, size, mtime, ctime) reuse cached digests, changed signatures invalidate them, new files start with `NULL` digests, and stale paths are removed only after a complete scan |
+| Location and schema | `<DESTINATION>/.pixmov/index.sqlite3`, SQLite rollback journal, `user_version = 5`; the `media_files` table is keyed by native relative-path bytes (raw Unix bytes; lossless WTF-8 on Windows, with forward-slash relative separators), plus an `index_meta` table holding the `platform` marker (`unix` or `windows`) and a `media_files_size_hash` index on `(size_bytes, blake3)` |
+| Scan and reconcile | One recursive destination metadata scan per run; unchanged signatures (device identity, size, mtime, ctime) reuse cached digests, changed signatures invalidate them, new files start with `NULL` digests, and stale paths are removed only after a complete scan. On Windows the identity is the volume serial number plus a 64-bit file index from `GetFileInformationByHandle`; the ctime columns store the creation time as an identity hint because Windows has no ctime change time, and change detection still uses size, mtime, identity plus digest verification |
+| Migration and platform | v1-v4 indexes migrate in place to v5 on Unix and are stamped `platform = unix`. A Windows build refuses legacy v1-v4 indexes and any v5 index whose platform marker differs from the running platform with the stable code `INDEX_PLATFORM_MISMATCH`, and never migrates or rebuilds across platforms (even with `--rebuild-index`). Use a fresh destination index, or run a build for the matching platform to reuse an existing index |
 | Interrupted scan | Aborts before any transfer; rollback keeps the previous committed index state |
 | Dry runs | Read-only in-memory snapshot plus virtual entries for files planned in this run; never create or modify `.pixmov`, journals or sidecars. If the cache cannot be read consistently (for example a pending journal), build a temporary in-memory index from the destination filesystem |
 | Reserved paths | The top-level `.pixmov` directory is excluded from media discovery |
@@ -42,9 +43,13 @@ filenames or source device paths.
   (including directories, symlinks and case variants on case-insensitive
   filesystems), the smallest available suffix `__2`, `__3`, … is inserted before
   the extension.
-- Publication uses a hard link and never replaces an existing entry. If a path
-  becomes occupied mid-publish, Pixmov checks whether the new occupant is itself
-  a duplicate before retrying with the next suffix.
+- Publication never replaces an existing entry. Unix uses a hard link; Windows
+  tries a hard link first and falls back to a same-volume `MoveFileExW` move
+  without `MOVEFILE_REPLACE_EXISTING` when hard links are unavailable. Volumes
+  that support neither fail closed with `PUBLISH_UNSUPPORTED`, and Windows
+  directory sync uses `FlushFileBuffers` with `FILE_FLAG_BACKUP_SEMANTICS`. If
+  a path becomes occupied mid-publish, Pixmov checks whether the new occupant
+  is itself a duplicate before retrying with the next suffix.
 
 ## Rebuilding and corruption
 
@@ -54,8 +59,9 @@ filenames or source device paths.
   hint. A real `--rebuild-index` run moves the corrupt database and journal (if
   present) to a unique `.pixmov/index.sqlite3.corrupt.<timestamp>` backup and
   creates a fresh index.
-- Unknown or newer schema versions are refused and never modified, even with
-  `--rebuild-index`.
+- Unknown or newer schema versions and platform mismatches are refused and
+  never modified, even with `--rebuild-index`. Corrupt-index behavior is
+  unchanged.
 
 ## Diagnostics
 
