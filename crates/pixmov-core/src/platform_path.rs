@@ -47,6 +47,30 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     }
 }
 
+/// Rewrite the Windows path separator in `path` to `/`.
+///
+/// On non-Windows platforms the path is returned unchanged, because Unix
+/// filenames may legitimately contain backslashes. On Windows, every UTF-16
+/// backslash unit (0x5C) is rewritten to a forward slash (0x2F); all other
+/// code units, including unpaired surrogates, are preserved. This keeps the
+/// relative paths stored in the index in the portable `/` form.
+pub(crate) fn portable_relative_path(path: PathBuf) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        path
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| if unit == 0x5C { 0x2F } else { unit })
+            .collect();
+        PathBuf::from(OsString::from_wide(&units))
+    }
+}
+
 /// Encode UTF-16 code units as WTF-8 bytes.
 ///
 /// Valid surrogate pairs become standard 4-byte UTF-8 scalar encodings.
@@ -180,8 +204,31 @@ fn push_utf8(out: &mut Vec<u8>, scalar: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_from_bytes, path_to_bytes, wtf8_decode, wtf8_encode};
+    use super::{path_from_bytes, path_to_bytes, portable_relative_path, wtf8_decode, wtf8_encode};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn portable_relative_path_normalizes_separators() {
+        // Unix filenames may contain backslashes, so Unix paths are never
+        // rewritten.
+        #[cfg(unix)]
+        {
+            let path = PathBuf::from("a\\b\\c.jpg");
+            assert_eq!(portable_relative_path(path.clone()), path);
+        }
+        // Windows rewrites every backslash unit to `/` and preserves all
+        // other units, including unpaired surrogates.
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            // "a\b\uD800/c" -> "a/b\uD800/c"
+            let units: Vec<u16> = vec![0x61, 0x5C, 0x62, 0xD800, 0x2F, 0x63];
+            let path = PathBuf::from(OsString::from_wide(&units));
+            let out = portable_relative_path(path);
+            let got: Vec<u16> = out.as_os_str().encode_wide().collect();
+            assert_eq!(got, vec![0x61, 0x2F, 0x62, 0xD800, 0x2F, 0x63]);
+        }
+    }
 
     #[test]
     fn ascii_and_unicode_paths_roundtrip() {

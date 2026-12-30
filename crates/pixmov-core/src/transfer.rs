@@ -49,7 +49,9 @@ pub struct CopyResult {
 /// The file name is split on the last `.` into stem and extension. With an
 /// extension the result is `<stem>__<n>.<ext>`; without one it is
 /// `<stem>__<n>`. The suffix is applied to the file name only; parent
-/// directories are preserved.
+/// directories are preserved. The result is normalized to portable
+/// forward-slash separators (on Windows the path rewrite turns backslash
+/// joins into `/`; on Unix it is a no-op).
 pub fn with_collision_suffix(relative: &Path, n: u32) -> PathBuf {
     let name = relative
         .file_name()
@@ -63,7 +65,7 @@ pub fn with_collision_suffix(relative: &Path, n: u32) -> PathBuf {
         Some(ext) => format!("{stem}__{n}.{ext}"),
         None => format!("{stem}__{n}"),
     };
-    relative.with_file_name(new_name)
+    crate::platform_path::portable_relative_path(relative.with_file_name(new_name))
 }
 
 /// Probe whether the destination filesystem is case-insensitive.
@@ -287,8 +289,9 @@ pub fn validate_target_parent_existing(
 ///
 /// On Unix the directory is opened read-only and flushed with `sync_all`.
 /// On Windows, opening a directory handle requires
-/// `FILE_FLAG_BACKUP_SEMANTICS`; the handle is then flushed with `sync_all`
-/// (`FlushFileBuffers`).
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and `FlushFileBuffers` (which backs
+/// `sync_all`) requires the handle to have `GENERIC_WRITE` access; the
+/// directory is therefore opened for writing and flushed with `sync_all`.
 pub fn sync_dir(path: &Path) -> Result<(), TransferError> {
     #[cfg(unix)]
     {
@@ -302,8 +305,10 @@ pub fn sync_dir(path: &Path) -> Result<(), TransferError> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
         // `fs::File::open` cannot open directories on Windows; the
         // backup-semantics flag is required to obtain a directory handle.
+        // `FlushFileBuffers` (backing `sync_all`) requires GENERIC_WRITE on
+        // the handle, so the directory is opened for writing, not reading.
         fs::OpenOptions::new()
-            .read(true)
+            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .and_then(|f| f.sync_all())
@@ -576,6 +581,16 @@ mod tests_names {
             with_collision_suffix(Path::new("noext"), 2),
             Path::new("noext__2")
         );
+        // Nested collision targets keep exact forward-slash separators in
+        // their platform bytes on every platform: portable_relative_path
+        // rewrites Windows backslash joins to `/`, and Unix bytes are
+        // already slash-separated and unchanged by the rewrite.
+        let nested = with_collision_suffix(Path::new("2012/09/name.jpg"), 2);
+        assert_eq!(path_to_bytes(&nested), b"2012/09/name__2.jpg".to_vec());
+        assert!(!path_to_bytes(&nested).contains(&b'\\'));
+        let nested_tar = with_collision_suffix(Path::new("folder/a.tar.gz"), 3);
+        assert_eq!(path_to_bytes(&nested_tar), b"folder/a.tar__3.gz".to_vec());
+        assert!(!path_to_bytes(&nested_tar).contains(&b'\\'));
     }
 
     #[test]

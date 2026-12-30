@@ -12,6 +12,8 @@ pub mod report;
 pub mod scan;
 pub mod smartshot;
 pub mod template;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod transfer;
 
 pub fn version() -> &'static str {

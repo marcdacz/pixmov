@@ -737,15 +737,28 @@ mod tests_items {
         assert_eq!(escape_path(Path::new("日本/café x.jpg")), "日本/café x.jpg");
     }
 
-    #[cfg(unix)]
     #[test]
     fn escape_path_escapes_invalid_utf8_bytes() {
-        // Unix paths are arbitrary byte strings; invalid UTF-8 bytes are
-        // escaped as \xNN. Building such a path needs the Unix OsStrExt.
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        let p = |b: &'static [u8]| escape_path(Path::new(OsStr::from_bytes(b)));
-        assert_eq!(p(b"bad\xffname.jpg"), "bad\\xffname.jpg");
+        // Paths whose platform bytes are not valid UTF-8 are escaped as
+        // \xNN. Building such a path needs a platform-specific API.
+        #[cfg(unix)]
+        {
+            // Unix paths are arbitrary byte strings.
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let p = |b: &'static [u8]| escape_path(Path::new(OsStr::from_bytes(b)));
+            assert_eq!(p(b"bad\xffname.jpg"), "bad\\xffname.jpg");
+        }
+        #[cfg(windows)]
+        {
+            // Windows paths are UTF-16; the WTF-8 bytes 0xED 0xA0 0x80
+            // reconstruct the unpaired surrogate U+D800, which re-encodes
+            // back to the same three bytes and is escaped as \xNN.
+            let path = crate::platform_path::path_from_bytes(&[
+                b'b', b'a', b'd', b'/', 0xED, 0xA0, 0x80, b'.', b'j', b'p', b'g',
+            ]);
+            assert_eq!(escape_path(&path), "bad/\\xed\\xa0\\x80.jpg");
+        }
     }
 
     #[test]

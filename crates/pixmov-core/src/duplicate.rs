@@ -1260,7 +1260,6 @@ mod tests_helpers {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn verify_match_strict_non_regular_candidate_errors() {
         // A symlink whose target matches the source: the lockstep compare
@@ -1270,7 +1269,7 @@ mod tests_helpers {
         let source = write_bytes(dir.path(), "s.bin", b"same");
         let target = write_bytes(dir.path(), "target.bin", b"same");
         let candidate = dir.path().join("link.bin");
-        std::os::unix::fs::symlink(&target, &candidate).unwrap();
+        crate::test_support::symlink_file(&target, &candidate);
         let source_sig = signature_of_regular_file(&source).unwrap();
         let candidate_sig = signature_of_regular_file(&target).unwrap();
         let mut diag = IndexDiagnostics::default();
