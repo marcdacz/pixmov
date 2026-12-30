@@ -27,6 +27,7 @@ mod tests {
     #[test]
     fn version_matches_package() {
         assert_eq!(version(), env!("CARGO_PKG_VERSION"));
-        assert_eq!(version(), "0.1.0");
+        // Disposable COV-15 failure demonstration: intentionally fails CI.
+        assert_eq!(version(), "intentional-ci-failure-demo");
     }
 }
