@@ -139,6 +139,26 @@ fn io_error(err: std::io::Error) -> IndexError {
     IndexError::Io(err.to_string())
 }
 
+/// Whether an `fs2` lock error means another process already holds the lock
+/// (as opposed to a real I/O failure). Covers the platform-specific raw
+/// error codes each OS reports for lock contention.
+fn is_lock_contention_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    match err.raw_os_error() {
+        // Keep the raw Unix EWOULDBLOCK/EAGAIN code (35 on macOS); std
+        // usually maps it to ErrorKind::WouldBlock, but some paths expose
+        // only the raw code.
+        Some(35) => true,
+        #[cfg(windows)]
+        // Windows reports ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION
+        // (33) when another process holds a lock on the file.
+        Some(32) | Some(33) => true,
+        _ => false,
+    }
+}
+
 /// Verify the reserved state directory only contains pixmov-managed regular
 /// files. A missing state directory is fine (it has not been created yet).
 pub fn validate_state_dir(dest: &Path) -> Result<(), IndexError> {
@@ -233,7 +253,7 @@ pub fn acquire_lock(dest: &Path) -> Result<DestinationLock, IndexError> {
         .open(&lock_path)
         .map_err(io_error)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(35) {
+        if is_lock_contention_error(&err) {
             IndexError::Locked
         } else {
             IndexError::Io(err.to_string())
@@ -1956,6 +1976,35 @@ mod tests_state {
             ensure_state_dir(tmp3.path()),
             Err(IndexError::UnsafeState(_))
         ));
+    }
+
+    #[test]
+    fn lock_contention_error_detection() {
+        // WouldBlock always signals lock contention, on every platform.
+        assert!(is_lock_contention_error(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        // An unrelated raw error code (e.g. EIO/ERROR_ACCESS_DENIED) is not
+        // lock contention and must stay an I/O error.
+        assert!(!is_lock_contention_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        // Unix fs2 surfaces lock contention as raw EWOULDBLOCK (35).
+        #[cfg(unix)]
+        assert!(is_lock_contention_error(
+            &std::io::Error::from_raw_os_error(35)
+        ));
+        // Windows reports ERROR_SHARING_VIOLATION (32) or
+        // ERROR_LOCK_VIOLATION (33) for a locked destination file.
+        #[cfg(windows)]
+        {
+            assert!(is_lock_contention_error(
+                &std::io::Error::from_raw_os_error(32)
+            ));
+            assert!(is_lock_contention_error(
+                &std::io::Error::from_raw_os_error(33)
+            ));
+        }
     }
 }
 
