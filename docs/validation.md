@@ -75,7 +75,7 @@ three jobs:
 
 - **format** on `ubuntu-24.04` (15 minute timeout): Rust 1.100.1 with
   `rustfmt`, then `cargo fmt --all -- --check`.
-- **test** on a `fail-fast: false` matrix of `macos-14` (arm64),
+- **test** on a `fail-fast: false` matrix of `macos-15` (arm64),
   `ubuntu-24.04` (x86-64) and `windows-2022` (x86-64), 45 minute
   timeout: checkout, Rust 1.100.1 with `rustfmt` and `clippy`,
   `Swatinem/rust-cache@v2`, runner OS/architecture/commit logging,
@@ -88,7 +88,7 @@ three jobs:
   inventory check via `cargo test --locked --workspace -- --list`, and
   `python3 scripts/tui_smoke.py --output target/tui-smoke.txt` on
   macOS and Linux. Windows failures stay visible (no `continue-on-error`).
-- **coverage** on `macos-14` (60 minute timeout): Rust 1.100.1 with
+- **coverage** on `macos-15` (60 minute timeout): Rust 1.100.1 with
   `llvm-tools-preview`, `cargo-llvm-cov` pinned to 0.9.4, ExifTool via
   Homebrew, toolchain version logging, `python3 -m unittest discover -s
   scripts/tests`, `cargo llvm-cov clean --workspace`, then the unit and

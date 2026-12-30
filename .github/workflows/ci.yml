@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             arch: arm64
           - os: ubuntu-24.04
             arch: x86-64
@@ -114,7 +114,7 @@ jobs:
 
   coverage:
     name: Coverage (production gate)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
