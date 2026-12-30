@@ -327,6 +327,7 @@ pub fn extract_visual_features_with_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{script, windows_stdout_file_body};
     use chrono::NaiveDate;
     use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 
@@ -427,8 +428,6 @@ mod tests {
 
     #[test]
     fn extraction_previews_and_fallbacks() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let preview_path = dir.path().join("preview.png");
         let real_path = dir.path().join("real.png");
@@ -467,22 +466,20 @@ mod tests {
 
         // Fake exiftool serving preview bytes: the preview wins even though
         // the given path cannot be decoded at all.
-        let script = dir.path().join("fake-exiftool");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat \"{}\"\n", preview_path.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let preview_script = script(
+            dir.path(),
+            "fake-exiftool",
+            &format!("cat \"{}\"", preview_path.display()),
+            &windows_stdout_file_body(&preview_path),
+        );
         let previewed =
-            extract_visual_features(&script, Path::new("does-not-exist.jpg"), None).unwrap();
+            extract_visual_features(&preview_script, Path::new("does-not-exist.jpg"), None)
+                .unwrap();
         assert_eq!(previewed, features_from_bytes(&bytes, None));
         assert!(previewed.is_some());
 
         // Failing exiftool script: fall back to image decoding of the path.
-        let bad = dir.path().join("bad-exiftool");
-        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad = script(dir.path(), "bad-exiftool", "exit 1", "exit /b 1");
         let bad_fallback = extract_visual_features(&bad, &real_path, None).unwrap();
         assert_eq!(bad_fallback, features_from_path(&real_path, None));
         assert_eq!(
@@ -493,8 +490,6 @@ mod tests {
 
     #[test]
     fn analysis_image_loading_and_extraction() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let real_path = dir.path().join("real.png");
         let rgb = image::RgbImage::from_fn(32, 16, |x, y| {
@@ -537,26 +532,24 @@ mod tests {
         DynamicImage::ImageRgb8(preview)
             .save(&preview_path)
             .unwrap();
-        let script = dir.path().join("fake-exiftool");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat \"{}\"\n", preview_path.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let previewed = extract_analysis_image(&script, Path::new("does-not-exist.jpg"), None)
-            .expect("preview for absent original");
+        let preview_script = script(
+            dir.path(),
+            "fake-exiftool",
+            &format!("cat \"{}\"", preview_path.display()),
+            &windows_stdout_file_body(&preview_path),
+        );
+        let previewed =
+            extract_analysis_image(&preview_script, Path::new("does-not-exist.jpg"), None)
+                .expect("preview for absent original");
         assert_eq!((previewed.width(), previewed.height()), (10, 4));
         let junk_path = dir.path().join("junk.jpg");
         std::fs::write(&junk_path, b"not an image at all").unwrap();
         let previewed_junk =
-            extract_analysis_image(&script, &junk_path, None).expect("preview for junk");
+            extract_analysis_image(&preview_script, &junk_path, None).expect("preview for junk");
         assert_eq!((previewed_junk.width(), previewed_junk.height()), (10, 4));
 
         // Failing exiftool and an undecodable path: None, never panics.
-        let bad = dir.path().join("bad-exiftool");
-        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad = script(dir.path(), "bad-exiftool", "exit 1", "exit /b 1");
         assert_eq!(
             extract_analysis_image(&bad, Path::new("does-not-exist.jpg"), None),
             None
@@ -595,7 +588,6 @@ mod tests {
 
     #[test]
     fn raw_preview_tags_prefer_jpg_from_raw() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let png_path = dir.path().join("preview.png");
         let img = image::RgbImage::from_fn(32, 16, |x, y| {
@@ -604,23 +596,27 @@ mod tests {
         DynamicImage::ImageRgb8(img).save(&png_path).unwrap();
         // Script only serves a preview for -JpgFromRaw, recording the tag it
         // was asked for. This proves RAW detection selects the RAW tag order.
-        let script = dir.path().join("fake-exiftool");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$2\" >> \"{}\"\nif [ \"$2\" = \"-JpgFromRaw\" ]; then cat \"{}\"; fi\n",
-                dir.path().join("tags.log").display(),
+        let log_path = dir.path().join("tags.log");
+        let script = script(
+            dir.path(),
+            "fake-exiftool",
+            &format!(
+                "echo \"$2\" >> \"{}\"\nif [ \"$2\" = \"-JpgFromRaw\" ]; then cat \"{}\"; fi",
+                log_path.display(),
                 png_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!(
+                ">>\"{}\" echo %~2\r\nif not \"%~2\"==\"-JpgFromRaw\" goto :done\r\n{}\r\n:done",
+                log_path.display(),
+                windows_stdout_file_body(&png_path)
+            ),
+        );
         let raw_path = dir.path().join("unknown.bin");
         std::fs::write(&raw_path, b"raw bytes").unwrap();
         let decoded = extract_analysis_image_with_type(&script, &raw_path, None, Some("NEF"))
             .expect("RAW JpgFromRaw preview");
         assert_eq!((decoded.width(), decoded.height()), (32, 16));
-        let tags = std::fs::read_to_string(dir.path().join("tags.log")).unwrap();
+        let tags = std::fs::read_to_string(&log_path).unwrap();
         assert_eq!(tags.lines().next(), Some("-JpgFromRaw"));
         // A normal JPEG/unknown type still uses the default tag order.
         let default_tags = preview_tags(Path::new("photo.jpg"), Some("JPEG"));

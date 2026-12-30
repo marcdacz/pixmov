@@ -20,6 +20,52 @@ pub(crate) fn symlink_dir(original: &Path, link: &Path) {
     std::os::windows::fs::symlink_dir(original, link).unwrap();
 }
 
+/// Create a runnable helper script named `name` inside `dir` and return its
+/// path.
+///
+/// On Unix the script is written as a POSIX shell file (`#!/bin/sh` plus
+/// `unix_body`) and made executable with mode `0o755`. On Windows a batch
+/// file is written instead: a `name` ending in `.sh` becomes `.cmd` and any
+/// other name gets `.cmd` appended; the file contains `@echo off` plus
+/// `windows_body`. Pass the returned path to the process under test.
+pub(crate) fn script(dir: &Path, name: &str, unix_body: &str, windows_body: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `windows_body` compiles away on Unix; touch it so the shared
+        // signature stays warning-free on every platform.
+        let _ = windows_body;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        // `unix_body` compiles away on Windows; touch it so the shared
+        // signature stays warning-free on every platform.
+        let _ = unix_body;
+        let file_name = match name.strip_suffix(".sh") {
+            Some(stem) => format!("{stem}.cmd"),
+            None => format!("{name}.cmd"),
+        };
+        let path = dir.join(file_name);
+        std::fs::write(&path, format!("@echo off\r\n{windows_body}\r\n")).unwrap();
+        path
+    }
+}
+
+/// Build a Windows cmd body that writes the exact bytes of `path` to stdout,
+/// for fake exiftool scripts that serve preview files. The string is built
+/// on every platform so call sites stay platform-neutral; only the Windows
+/// script body actually runs it.
+pub(crate) fn windows_stdout_file_body(path: &Path) -> String {
+    format!(
+        "powershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('{}'); [Console]::OpenStandardOutput().Write($b,0,$b.Length)\"",
+        path.display()
+    )
+}
+
 /// How a [`RestoreGuard`] restores access on Windows.
 #[cfg(windows)]
 enum RestoreAction {
