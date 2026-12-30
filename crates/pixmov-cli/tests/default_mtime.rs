@@ -10,6 +10,40 @@ use std::time::{Duration, SystemTime};
 
 use common::{media_count, run_with_env, worked_fixture};
 
+/// Expected destination path (below the date root) for the default local-mtime
+/// policy on an mtime of 1_400_000_000. On Unix, `TZ=Australia/Melbourne` is
+/// honored, so the expectation is fixed: 2014-05-14 02:53:20 (AEST, +10).
+#[cfg(not(windows))]
+fn expected_local_target() -> String {
+    "2014/05_May/2014-05-14/2014-05-14 02.53.20.png".to_string()
+}
+
+/// On Windows, `chrono::Local` uses the native system timezone and ignores
+/// `TZ`, so compute the expected target the same way the CLI does.
+#[cfg(windows)]
+fn expected_local_target() -> String {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+
+    const MONTH_ABBRS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let dt = Local
+        .timestamp_opt(1_400_000_000, 0)
+        .single()
+        .expect("valid local timestamp");
+    let year = dt.format("%Y").to_string();
+    let month = dt.format("%m").to_string();
+    let day = dt.format("%d").to_string();
+    let month_abbr = MONTH_ABBRS[(dt.month().clamp(1, 12) - 1) as usize];
+    format!(
+        "{year}/{month}_{month_abbr}/{year}-{month}-{day}/{year}-{month}-{day} {:02}.{:02}.{:02}.png",
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
 #[test]
 fn default_mtime_fallback_and_skip_opt_out() {
     let temp = tempfile::tempdir().unwrap();
@@ -32,7 +66,9 @@ fn default_mtime_fallback_and_skip_opt_out() {
     const TZ: &str = "Australia/Melbourne";
 
     // 1. Default policy: the undated file imports via the local-time mtime
-    //    fallback.
+    //    fallback. On Unix that is the fixed Melbourne time below; on Windows
+    //    it is whatever the native system timezone produces for that mtime.
+    let expected_local_target = expected_local_target();
     let dest = root.join("Events");
     let out = run_with_env(
         &[source_str, dest.to_str().unwrap(), "--log-file", log_str],
@@ -45,8 +81,9 @@ fn default_mtime_fallback_and_skip_opt_out() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let copy_needle = format!("COPY unknown.png -> {expected_local_target} [mtime-local]");
     for needle in [
-        "COPY unknown.png -> 2014/05_May/2014-05-14/2014-05-14 02.53.20.png [mtime-local]",
+        copy_needle.as_str(),
         "Scanned: 1  Transferred: 1  Would transfer: 0",
         "Missing date: 0",
     ] {
@@ -55,7 +92,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
             "run 1 missing {needle:?}:\n{stdout}"
         );
     }
-    let target = dest.join("2014/05_May/2014-05-14/2014-05-14 02.53.20.png");
+    let target = dest.join(&expected_local_target);
     assert_eq!(
         std::fs::read(&target).unwrap(),
         std::fs::read(&unknown).unwrap()
