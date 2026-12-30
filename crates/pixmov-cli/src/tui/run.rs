@@ -492,6 +492,7 @@ mod tests {
         Timings,
     };
     use pixmov_core::template::NameTemplate;
+    use ratatui::{backend::TestBackend, Terminal};
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::Receiver;
@@ -1843,6 +1844,178 @@ mod tests {
         assert!(
             rx2.try_recv().is_err(),
             "an empty source must yield no item events"
+        );
+    }
+
+    /// UI session that draws every frame into an in-memory ratatui test
+    /// backend and records the rendered text of each frame, so the render
+    /// loop can be exercised cross-platform without a PTY. On drop it
+    /// restores the terminal through the shared restore helper, so
+    /// restoration is observable when `run_ui_loop` consumes the session.
+    struct TestBackendSession {
+        terminal: Terminal<TestBackend>,
+        ops: FakeTerminalOps,
+        draws: Arc<AtomicUsize>,
+        frames: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl UiSession for TestBackendSession {
+        fn draw(&mut self, app: &mut TuiApp) -> Result<(), String> {
+            // TestBackend's backend error type is Infallible, so a draw
+            // cannot fail. `.expect` matches the render.rs test approach; a
+            // `map_err(|err| err.to_string())` closure would be unreachable
+            // code over Infallible and fail `clippy -D warnings`.
+            self.terminal
+                .draw(|frame| draw(frame, app))
+                .expect("TestBackend draw is infallible");
+            let buf = self.terminal.backend().buffer();
+            let mut text = String::new();
+            for y in 0..buf.area.height {
+                text.extend((0..buf.area.width).map(|x| buf[(x, y)].symbol()));
+                text.push('\n');
+            }
+            self.frames.lock().unwrap().push(text);
+            self.draws.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl Drop for TestBackendSession {
+        fn drop(&mut self) {
+            restore_terminal_with(&self.ops);
+        }
+    }
+
+    #[test]
+    fn test_backend_render_loop_shows_dashboard_and_completion() {
+        // The render loop drives a real ratatui TestBackend without a PTY:
+        // the dashboard sections must appear across the captured frames and
+        // the final frame must show the completed status. (The "Pixmov
+        // completed successfully" headline belongs to the scrollback box
+        // format_completion prints after the TUI exits, not to a frame.)
+        let cancel = AtomicBool::new(false);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = TestBackendSession {
+            terminal: Terminal::new(TestBackend::new(120, 40)).expect("terminal"),
+            ops,
+            draws: Arc::clone(&draws),
+            frames: Arc::clone(&frames),
+        };
+        let worker_draws = Arc::clone(&draws);
+        let worker = move |tx: SyncSender<TuiEvent>,
+                           priority_tx: Sender<TuiEvent>,
+                           _dropped: Arc<AtomicUsize>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while worker_draws.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = tx.try_send(TuiEvent::Item(ItemRecord {
+                source: Path::new("card/a/IMG_0001.JPG").to_path_buf(),
+                status: ItemStatus::Transferred {
+                    target: PathBuf::from("2012/09_Sep/2012-09-09/a.jpg"),
+                    provenance: DateProvenance::ExifOriginal,
+                },
+                size_bytes: 10,
+            }));
+            let _ = priority_tx.send(TuiEvent::Phase(RunPhase::Processing));
+            let (mut result, footer_error) = summary_result(RunStatus::Completed);
+            result.summary.counters = RunCounters {
+                scanned: 1,
+                transferred: 1,
+                ..RunCounters::default()
+            };
+            (result, footer_error)
+        };
+
+        let mut input = ScriptedInput::new(vec![]);
+        let (result, footer_error) =
+            run_ui_loop(session, &mut input, &cancel, test_app(), worker).unwrap();
+        assert_eq!(result.exit_code(), 0);
+        assert!(footer_error.is_none());
+        assert!(
+            draws.load(Ordering::SeqCst) >= 2,
+            "initial frame plus final frame"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+        let frames = frames.lock().unwrap();
+        let combined = frames.join("");
+        for expected in ["Overall progress", "Statistics"] {
+            assert!(
+                combined.contains(expected),
+                "missing {expected:?} in frames:\n{combined}"
+            );
+        }
+        let last = frames.last().expect("the loop must draw a final frame");
+        assert!(
+            last.contains("COMPLETED"),
+            "missing the completed status in the final frame:\n{last}"
+        );
+    }
+
+    #[test]
+    fn test_backend_render_loop_shows_interruption_and_restores_terminal() {
+        // Ctrl+C through the render loop cancels the worker, the final frame
+        // shows the interrupted status, and dropping the session restores the
+        // terminal through the injected ops. (The "Pixmov interrupted"
+        // headline belongs to the scrollback box format_completion prints
+        // after the TUI exits, not to a frame.)
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker = controlled_worker(
+            Arc::clone(&cancel),
+            Arc::clone(&started),
+            Arc::clone(&observed_cancel),
+        );
+
+        let mut input =
+            ScriptedInput::new(vec![key_event(KeyCode::Char('c'), KeyModifiers::CONTROL)]);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let ops = FakeTerminalOps::new(false);
+        let call_log = Arc::clone(&ops.calls);
+        let session = TestBackendSession {
+            terminal: Terminal::new(TestBackend::new(120, 40)).expect("terminal"),
+            ops,
+            draws: Arc::clone(&draws),
+            frames: Arc::clone(&frames),
+        };
+
+        let (result, footer_error) =
+            run_ui_loop(session, &mut input, cancel.as_ref(), test_app(), worker).unwrap();
+        assert_eq!(result.exit_code(), 130);
+        assert_eq!(result.summary.status, RunStatus::Interrupted);
+        assert!(footer_error.is_none());
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "Ctrl+C must set the shared cancel flag"
+        );
+        assert!(
+            observed_cancel.load(Ordering::SeqCst),
+            "the worker must observe the cancellation"
+        );
+        assert!(started.load(Ordering::SeqCst));
+        assert!(
+            draws.load(Ordering::SeqCst) >= 1,
+            "at least one frame must be drawn"
+        );
+        assert_eq!(
+            call_log.lock().unwrap().clone(),
+            vec!["disable_raw", "leave_alt_show"],
+            "dropping the session must restore the terminal"
+        );
+        let frames = frames.lock().unwrap();
+        let last = frames.last().expect("the loop must draw a final frame");
+        assert!(
+            last.contains("INTERRUPTED"),
+            "missing the interrupted status in the final frame:\n{last}"
         );
     }
 }
