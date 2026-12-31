@@ -360,19 +360,24 @@ pub fn verify_staged_file(
     Ok(())
 }
 
-/// Publish a staged file onto `target_path` atomically without clobbering an
-/// existing target.
+/// Publish a staged file onto `target_path` without clobbering an existing
+/// target.
 ///
 /// Fails with [`TransferError::TargetExists`] if the target is already
-/// present, and with [`TransferError::PublishUnsupported`] on platforms or
-/// filesystems where the operation cannot guarantee no-clobber publication.
+/// present, and with [`TransferError::PublishUnsupported`] on Windows where
+/// the operation cannot guarantee no-clobber publication.
 ///
 /// On Unix the staged file is hard-linked onto the target, which is atomic
-/// and fails if the target already exists. On Windows a hard link is tried
-/// first and, when the volume does not support hard links, a same-volume
-/// `MoveFileExW` move without `MOVEFILE_REPLACE_EXISTING` is used instead.
-/// Neither path ever replaces an existing target, and neither deletes the
-/// staged file; staging cleanup stays with the caller.
+/// and fails if the target already exists. Filesystems without hard-link
+/// support (for example FAT32 and exFAT volumes, and some network shares)
+/// fall back to [`publish_by_exclusive_copy`]: an exclusive-create verified
+/// copy that preserves no-clobber, but the target content is visible while
+/// the copy runs and a crash mid-copy can leave a partial target (errors
+/// detected by Pixmov remove it). On Windows a hard link is tried first and,
+/// when the volume does not support hard links, a same-volume `MoveFileExW`
+/// move without `MOVEFILE_REPLACE_EXISTING` is used instead. No path ever
+/// replaces an existing target, and no path deletes the staged file; staging
+/// cleanup stays with the caller.
 pub fn publish_no_clobber(stage_path: &Path, target_path: &Path) -> Result<(), TransferError> {
     #[cfg(unix)]
     {
@@ -381,8 +386,16 @@ pub fn publish_no_clobber(stage_path: &Path, target_path: &Path) -> Result<(), T
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(TransferError::TargetExists(
                 target_path.display().to_string(),
             )),
-            Err(e) if matches!(e.raw_os_error(), Some(1) | Some(45) | Some(95)) => {
-                Err(TransferError::PublishUnsupported(e.to_string()))
+            // Hard links are unavailable on some filesystems (for example
+            // FAT32 and exFAT volumes, and some network shares; macOS
+            // reports EPERM, ENOTSUP and Linux EOPNOTSUPP here). Fall back
+            // to an exclusive-create verified copy, which keeps the
+            // no-clobber guarantee at the cost of atomic visibility.
+            Err(e)
+                if matches!(e.raw_os_error(), Some(1) | Some(45) | Some(95))
+                    || e.kind() == io::ErrorKind::Unsupported =>
+            {
+                publish_by_exclusive_copy(stage_path, target_path)
             }
             Err(e) => Err(io_transfer(e)),
         }
@@ -400,6 +413,80 @@ pub fn publish_no_clobber(stage_path: &Path, target_path: &Path) -> Result<(), T
             Err(_) => move_file_ex_no_replace(stage_path, target_path),
         }
     }
+}
+
+/// Publish a staged file onto `target_path` by exclusive-create verified
+/// copy.
+///
+/// This is the fallback for filesystems without hard-link support (for
+/// example FAT32 and exFAT volumes on Unix). The target is claimed
+/// atomically with `create_new`, so an existing target is never replaced;
+/// the staged bytes are then copied into the target, the target's modified
+/// time is set from the staged file, and the copied content is verified by
+/// re-hashing the target. Unlike a hard link or a same-volume move, the
+/// target content is visible while the copy runs and a crash mid-copy can
+/// leave a partial target; errors detected here remove the partial target
+/// so none remains. The staged file is only read and left untouched;
+/// staging cleanup stays with the caller, matching the hard-link contract.
+// Only the Unix publication path calls this; the Windows path uses
+// `move_file_ex_no_replace` instead, so silence the dead-code lint there
+// while the unit tests still exercise it on every platform.
+#[cfg_attr(windows, allow(dead_code))]
+fn publish_by_exclusive_copy(stage_path: &Path, target_path: &Path) -> Result<(), TransferError> {
+    // Read the staged file's metadata and open it for reading first, so a
+    // missing or unreadable stage fails before the target is created.
+    let stage_meta = fs::metadata(stage_path).map_err(io_transfer)?;
+    let modified = stage_meta.modified().ok();
+    let mut stage = File::open(stage_path).map_err(io_transfer)?;
+
+    // Atomic no-clobber claim: `create_new` fails if the target exists.
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target_path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                TransferError::TargetExists(target_path.display().to_string())
+            } else {
+                io_transfer(e)
+            }
+        })?;
+
+    // Copy the staged bytes, preserve the staged modified time, and flush
+    // everything to stable storage before verifying the result.
+    let copy_result = (|| -> Result<([u8; 32], u64), TransferError> {
+        let (digest, size) = copy_source_to_writer(&mut stage, &mut target).map_err(io_transfer)?;
+        if let Some(modified) = modified {
+            target
+                .set_times(FileTimes::new().set_modified(modified))
+                .map_err(io_transfer)?;
+        }
+        target.flush().map_err(io_transfer)?;
+        target.sync_all().map_err(io_transfer)?;
+        Ok((digest, size))
+    })();
+    // Release the write handle before re-reading the target for verification.
+    drop(target);
+
+    // Any error after the target was created must remove the partial target;
+    // the original error is returned regardless of whether cleanup succeeds.
+    let result = match copy_result {
+        Ok((digest, size)) => {
+            let (verified_digest, verified_size) = hash_file(target_path).map_err(io_transfer)?;
+            if verified_digest != digest || verified_size != size {
+                Err(TransferError::StagedVerificationMismatch(
+                    target_path.display().to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(target_path);
+    }
+    result
 }
 
 /// Move `stage_path` onto `target_path` with `MoveFileExW`, never replacing
@@ -518,10 +605,11 @@ pub fn copy_file_verified(
     verify_staged_file(stage.path(), &digest, size, diagnostics)?;
     publish_no_clobber(stage.path(), target_path)?;
     // Removing the staged file completes publication. On Unix the target is
-    // a hard link, so the stage entry still exists here and `close()`
-    // removes it. On Windows the `MoveFileExW` fallback moves the stage file
-    // onto the target, so the stage path is already gone and `close()`
-    // reports NotFound, which is the expected outcome of a successful move.
+    // a hard link or an exclusive-create copy, so the stage entry still
+    // exists here and `close()` removes it. On Windows the `MoveFileExW`
+    // fallback moves the stage file onto the target, so the stage path is
+    // already gone and `close()` reports NotFound, which is the expected
+    // outcome of a successful move.
     match stage.close() {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -879,6 +967,48 @@ mod tests_primitives {
         let e = publish_no_clobber(&dir.join("nope"), &dir.join("new.jpg")).unwrap_err();
         assert!(matches!(e, TransferError::Io(_)));
         assert!(!dir.join("new.jpg").exists());
+    }
+
+    #[test]
+    fn publish_by_exclusive_copy_no_replace_and_preserves_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let stage = dir.join("stage.bin");
+        let target = dir.join("target.bin");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&stage)
+            .unwrap();
+        f.write_all(b"payload").unwrap();
+        f.flush().unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_400_000_000);
+        f.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(f);
+
+        publish_by_exclusive_copy(&stage, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        // The stage file is only read, so it remains in place and cleanup
+        // stays with the caller, matching the hard-link contract.
+        assert!(stage.exists());
+        assert_eq!(fs::read(&stage).unwrap(), b"payload");
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+
+        // An existing target is never replaced, even with different content.
+        let stage2 = dir.join("stage2.bin");
+        fs::write(&stage2, b"other").unwrap();
+        let e = publish_by_exclusive_copy(&stage2, &target).unwrap_err();
+        assert!(matches!(e, TransferError::TargetExists(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        assert!(stage2.exists());
+
+        // A missing stage fails with an I/O error and never creates a target.
+        let e =
+            publish_by_exclusive_copy(&dir.join("missing.bin"), &dir.join("new.bin")).unwrap_err();
+        assert!(matches!(e, TransferError::Io(_)));
+        assert!(!dir.join("new.bin").exists());
     }
 
     #[test]

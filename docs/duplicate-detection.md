@@ -43,7 +43,12 @@ filenames or source device paths.
   (including directories, symlinks and case variants on case-insensitive
   filesystems), the smallest available suffix `__2`, `__3`, … is inserted before
   the extension.
-- Publication never replaces an existing entry. Unix uses a hard link; Windows
+- Publication never replaces an existing entry. Unix tries a hard link first;
+  when hard links are unsupported on the filesystem (for example FAT32 or
+  exFAT volumes and some network shares), Unix falls back to an
+  exclusive-create verified copy. That fallback preserves no-clobber, but
+  visibility during the copy is not atomic and a crash can leave a partial
+  target, while errors detected by Pixmov remove the partial target. Windows
   tries a hard link first and falls back to a same-volume `MoveFileExW` move
   without `MOVEFILE_REPLACE_EXISTING` when hard links are unavailable. Volumes
   that support neither fail closed with `PUBLISH_UNSUPPORTED`, and Windows

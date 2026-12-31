@@ -160,7 +160,9 @@ fn is_lock_contention_error(err: &std::io::Error) -> bool {
 }
 
 /// Verify the reserved state directory only contains pixmov-managed regular
-/// files. A missing state directory is fine (it has not been created yet).
+/// files plus obvious OS sidecar/junk names (e.g. `._lock`, `.DS_Store`) that
+/// FAT32 and exFAT volumes create alongside managed files. A missing state
+/// directory is fine (it has not been created yet).
 pub fn validate_state_dir(dest: &Path) -> Result<(), IndexError> {
     let dir = state_dir(dest);
     let meta = match fs::symlink_metadata(&dir) {
@@ -181,10 +183,16 @@ pub fn validate_state_dir(dest: &Path) -> Result<(), IndexError> {
             ));
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Regular files are allowed only for pixmov-managed state names and for
+        // obvious OS sidecar/junk names (e.g. `._lock`, `.DS_Store`) that FAT32
+        // and exFAT volumes create next to every file and directory. The
+        // regular-file check above already rejected directories and symlinks, so
+        // an ignored-name directory or symlink never reaches this branch.
         let allowed = name == LOCK_FILE_NAME
             || name == INDEX_FILE_NAME
             || name == "index.sqlite3-journal"
-            || name.starts_with("index.sqlite3.corrupt.");
+            || name.starts_with("index.sqlite3.corrupt.")
+            || crate::metadata::is_ignored_sidecar_name(Path::new(&name));
         if !allowed {
             return Err(IndexError::UnsafeState(name));
         }
@@ -1911,6 +1919,12 @@ mod tests_state {
             INDEX_FILE_NAME,
             "index.sqlite3-journal",
             "index.sqlite3.corrupt.123",
+            // FAT32/exFAT sidecar and junk names are tolerated as regular files.
+            "._lock",
+            "._index.sqlite3",
+            "._index.sqlite3-journal",
+            "._index.sqlite3.corrupt.123",
+            ".DS_Store",
         ] {
             fs::write(state_dir(dest).join(name), b"").unwrap();
         }
@@ -1935,6 +1949,25 @@ mod tests_state {
             validate_state_dir(dest),
             Err(IndexError::UnsafeState(_))
         ));
+        fs::remove_file(state_dir(dest).join("link")).unwrap();
+        // Ignored-name directories and symlinks are still rejected even though
+        // ignored-name regular files are allowed.
+        fs::create_dir(state_dir(dest).join("._evil")).unwrap();
+        assert!(matches!(
+            validate_state_dir(dest),
+            Err(IndexError::UnsafeState(_))
+        ));
+        fs::remove_dir(state_dir(dest).join("._evil")).unwrap();
+        symlink_file(
+            &state_dir(dest).join(INDEX_FILE_NAME),
+            &state_dir(dest).join("._link"),
+        );
+        assert!(matches!(
+            validate_state_dir(dest),
+            Err(IndexError::UnsafeState(_))
+        ));
+        fs::remove_file(state_dir(dest).join("._link")).unwrap();
+        assert!(validate_state_dir(dest).is_ok());
 
         let tmp2 = tempfile::tempdir().unwrap();
         fs::write(state_dir(tmp2.path()), b"").unwrap();

@@ -1,7 +1,7 @@
 {
   "expected_counts": {
-    "unix": 489,
-    "windows": 488
+    "unix": 492,
+    "windows": 491
   },
   "exclusions": [
     {
@@ -48,6 +48,9 @@
     "failure_all_levels",
     "move_delete_failure_exits_partial_and_keeps_source",
     "worked_scenario_real_rerun_and_dry_run",
-    "default_mtime_fallback_and_skip_opt_out"
+    "default_mtime_fallback_and_skip_opt_out",
+    "scan::tests_source::scan_source_skips_os_sidecars_and_junk",
+    "scan::tests_destination::scan_destination_skips_os_sidecars_and_junk",
+    "transfer::tests_primitives::publish_by_exclusive_copy_no_replace_and_preserves_mtime"
   ]
 }

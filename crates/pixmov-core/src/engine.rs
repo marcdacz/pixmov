@@ -1027,15 +1027,11 @@ enum SourceRemoveError {
 
 /// What the source's content must still match at deletion time.
 ///
-/// Signatures alone cannot prove content equality on platforms with coarse
-/// timestamp granularity (NTFS ticks can swallow rapid same-length
-/// overwrites), so Windows re-checks the content against one of these
-/// expectations before deleting the source.
-///
-/// The payloads are only read by the Windows content check; on other
-/// platforms the variant construction is all that keeps the callers
-/// platform-neutral.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Signatures alone cannot prove content equality on filesystems with
+/// coarse timestamp granularity (NTFS ticks can swallow rapid same-length
+/// overwrites, and FAT32/exFAT record modification times in 2-second
+/// steps), so the content is re-checked against one of these expectations
+/// before deleting the source. This applies on every platform.
 enum SourceExpectation<'a> {
     /// The source must still hash to this exact digest (move mode).
     Digest(&'a [u8; 32]),
@@ -1051,11 +1047,11 @@ enum SourceExpectation<'a> {
 /// the destination copy is published, cached, and reported. A source whose
 /// signature changed — or that cannot be revalidated — is never deleted.
 ///
-/// On Windows the signature check is backed by a content check against
-/// `content`: coarse NTFS timestamps can keep the signature identical for a
-/// changed file, so the digest (or equality with an existing destination
-/// copy) is re-verified before deletion. On other platforms the signature
-/// check is sufficient and `content` is unused.
+/// The signature check is backed by a content check against `content` on
+/// every platform: coarse timestamps (NTFS ticks, FAT32/exFAT 2-second
+/// steps) can keep the signature identical for a changed file, so the
+/// digest (or equality with an existing destination copy) is re-verified
+/// before deletion.
 fn verify_and_remove_source(
     source_abs: &Path,
     expected: &FileSignature,
@@ -1079,10 +1075,11 @@ fn verify_and_remove_source(
             )))
         }
     }
-    // On Windows a matching signature does not prove matching content:
-    // NTFS timestamp granularity can hide a same-length rewrite. Hash the
-    // source and compare it against the expected content before deletion.
-    #[cfg(windows)]
+    // A matching signature does not prove matching content on any
+    // platform: coarse timestamp granularity (NTFS ticks, FAT32/exFAT
+    // 2-second steps) can hide a same-length rewrite. Hash the source and
+    // compare it against the expected content before deletion, on every
+    // platform.
     {
         let (actual, _) = hash_file(source_abs).map_err(|e| {
             SourceRemoveError::Changed(format!(
@@ -1109,8 +1106,6 @@ fn verify_and_remove_source(
             )));
         }
     }
-    #[cfg(not(windows))]
-    let _ = content;
     fs::remove_file(source_abs).map_err(|e| SourceRemoveError::Delete(e.to_string()))?;
     // Flush the parent directory so the removal survives a crash. A path
     // without a parent directory needs no sync.
@@ -7901,8 +7896,8 @@ mod tests_cov17_branches {
 
     /// With reclassification on, `unknown.bin` is promoted to a photo and
     /// transferred under its canonical `.jpg` target; the `._sidecar` junk
-    /// file is never probed and `err.bin` stays unsupported after a probe
-    /// error.
+    /// file is ignored at scan time and never becomes an entry, while `err.bin`
+    /// stays unsupported after a probe error.
     #[test]
     fn cov17_reclassify_promotes_unknown_extension_and_keeps_junk_unsupported() {
         let dir = tempdir().unwrap();
@@ -7939,31 +7934,32 @@ mod tests_cov17_branches {
             (0, RunStatus::Completed)
         );
         let c = &res.summary.counters;
-        assert_eq!((c.scanned, c.transferred, c.unsupported), (3, 1, 2));
+        // `._sidecar` is ignored at scan time, so only `err.bin` and
+        // `unknown.bin` are scanned.
+        assert_eq!((c.scanned, c.transferred, c.unsupported), (2, 1, 1));
         assert_eq!((c.failed, c.run_errors, c.missing_date), (0, 0, 0));
         assert_eq!(c.bytes_transferred, payload.len() as u64);
         assert!(c.arithmetic_valid());
 
-        // Entries are processed in sorted relative-path order.
-        assert_eq!(sink.items.len(), 3);
-        assert_eq!(sink.items[0].source, Path::new("._sidecar"));
+        // Entries are processed in sorted relative-path order; the ignored
+        // `._sidecar` never becomes an item.
+        assert_eq!(sink.items.len(), 2);
+        assert_eq!(sink.items[0].source, Path::new("err.bin"));
         assert_eq!(sink.items[0].status, ItemStatus::Unsupported);
         assert_eq!(sink.items[0].size_bytes, 0);
-        assert_eq!(sink.items[1].source, Path::new("err.bin"));
-        assert_eq!(sink.items[1].status, ItemStatus::Unsupported);
-        assert_eq!(sink.items[1].size_bytes, 0);
         let target = "2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg";
-        assert_eq!(sink.items[2].source, Path::new("unknown.bin"));
-        assert_eq!(sink.items[2].size_bytes, payload.len() as u64);
+        assert_eq!(sink.items[1].source, Path::new("unknown.bin"));
+        assert_eq!(sink.items[1].size_bytes, payload.len() as u64);
         assert_eq!(
-            sink.items[2].status,
+            sink.items[1].status,
             ItemStatus::Transferred {
                 target: target.into(),
                 provenance: DateProvenance::ExifOriginal
             }
         );
         assert_eq!(fs::read(dest.join(target)).unwrap(), payload);
-        // Copy mode: every source file is untouched.
+        // Copy mode: every source file is untouched, including the ignored
+        // sidecar.
         assert_eq!(fs::read(source.join("unknown.bin")).unwrap(), payload);
         assert_eq!(fs::read(source.join("._sidecar")).unwrap(), b"sidecar");
         assert_eq!(fs::read(source.join("err.bin")).unwrap(), b"err");

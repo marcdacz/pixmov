@@ -41,7 +41,11 @@ pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
 5. Resolve the actual media format/extension when reclassification is enabled,
    read capture metadata, apply the naming template, resolve collisions, copy
    each unique file to a temporary file in its target folder, verify the staged
-   bytes, preserve source mtime, and publish with an atomic no-replace hard link.
+   bytes, preserve source mtime, and publish without clobbering an existing
+   target (hard link when supported; filesystems without hard links such as
+   FAT32/exFAT use an exclusive-create verified copy on Unix or a no-replace
+   `MoveFileExW` move on Windows; see [limitations](limitations.md) for
+   atomicity and visibility caveats).
 6. Update the index immediately after publication and finish with a summary,
    including for partial failures.
 

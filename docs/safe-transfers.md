@@ -21,9 +21,18 @@
 
 ## Publication
 
-- Publication is `link(staged, target)` (atomic no-replace), then the staged
-  name is removed and the target directory is synced.
-- If hard-link publication is unsupported, the item fails safely.
+- Publication first tries `link(staged, target)` (atomic no-replace); the
+  staged name is then removed and the target directory is synced.
+- Filesystems without hard-link support (for example FAT32/exFAT volumes)
+  keep the no-clobber guarantee through a fallback: on Unix an
+  exclusive-create verified copy claims the target atomically, copies the
+  staged bytes and re-hashes the target. The target content is visible while
+  the copy runs, errors detected by Pixmov remove the partial target, and a
+  crash mid-copy can leave a partial target. On Windows the fallback is a
+  same-volume `MoveFileExW` move without `MOVEFILE_REPLACE_EXISTING`.
+- Any other unsupported or error case fails closed without overwriting an
+  existing target (Windows reports `PUBLISH_UNSUPPORTED`), so the item fails
+  safely instead of risking a clobber.
 - Handled failures and cancellation remove the staged file. A forced kill may
   leave a clearly identifiable non-media `.pixmov-stage-*.tmp` file; it is never
   treated as completed media or deleted ambiguously.

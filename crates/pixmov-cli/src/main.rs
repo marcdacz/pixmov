@@ -135,8 +135,10 @@ MEDIA FORMATS
   By default, --reclassify detects the actual media format from file content
   and corrects the destination extension while capturing metadata (for
   example TIFF data named .jpg is copied as .tif, 3GP data named .mov as
-  .3gp, and a JPEG named .bin as .jpg). AppleDouble/MACOS sidecars and files
-  whose actual format is not supported remain unsupported. Use
+  .3gp, and a JPEG named .bin as .jpg). AppleDouble/MacOS sidecars and
+  obvious junk names (.DS_Store, ._*, Thumbs.db, desktop.ini, .localized) are
+  ignored and skipped, and other files whose actual format is not supported
+  remain unsupported. Use
   --no-reclassify (or reclassify = false) to require the source extension to
   match the detected format.
 

@@ -78,10 +78,12 @@ media `FileType` to correct the destination extension and metadata kind:
   template `{ext}` uses the corrected extension.
 - **Source files are never renamed or modified**: only the destination
   filename extension changes.
-- **AppleDouble/MacOS sidecars** (detected as `MACOS`) are reported as
-  `SKIP [unsupported]`; `.thm` and non-media formats remain unsupported.
-  Obvious junk names (`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`,
-  `.localized`) are skipped without probing.
+- **AppleDouble/MacOS sidecar names and obvious junk names** (`.DS_Store`,
+  `._*`, `Thumbs.db`, `desktop.ini`, `.localized`) are ignored and skipped
+  during scanning; they are never treated as media or reported as items. The
+  `MACOS` detection rule still applies to files probed during reclassification,
+  so mislabeled sidecar content is reported unsupported. `.thm` and other
+  non-media formats remain unsupported.
 - **Corrupt or empty files** still report `METADATA_FAILED`.
 - Use `--no-reclassify` (or `reclassify = false`) to require the source
   extension to agree with the detected format; mismatches then report

@@ -672,6 +672,11 @@ pub enum FormatResolution {
 /// - AppleDouble/MacOS sidecars (`FileType: MACOS`) are reported unsupported;
 /// - other unmapped detections on a supported extension remain invalid media;
 /// - unmapped detections on an unsupported extension are unsupported.
+///
+/// Files with obviously ignored sidecar/junk names are skipped during
+/// scanning and never reach this function. The `MACOS` rule above still
+/// applies to files probed during reclassification (for example a renamed
+/// sidecar carrying a supported extension).
 pub fn resolve_media_format(
     path: &Path,
     raw: &RawMetadata,
@@ -720,8 +725,10 @@ pub fn resolve_media_format(
     Ok(FormatResolution::Unsupported)
 }
 
-/// Whether a path is an obvious non-media sidecar/junk name that should not
-/// be probed with ExifTool during unknown-extension format detection.
+/// Whether a path is an obvious non-media sidecar/junk name (AppleDouble
+/// `._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.localized`). Such files
+/// are skipped during source and destination scanning and are never probed
+/// with ExifTool during unknown-extension format detection.
 pub fn is_ignored_sidecar_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;

@@ -98,6 +98,42 @@ jobs:
       - name: Windows console test (TestBackend render loop)
         if: runner.os == 'Windows'
         run: cargo test --locked -p pixmov-cli --bin pixmov tui::run::tests::test_backend
+      - name: Validate FAT32 and exFAT filesystems (macOS)
+        if: runner.os == 'macOS'
+        run: python3 scripts/validate_filesystems.py --binary target/release/pixmov --output target/filesystem-validation.txt
+      - name: Validate FAT32 and exFAT filesystems (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dosfstools exfatprogs
+          workdir="$(mktemp -d)"
+          cleanup() {
+            for mountpoint in "$workdir"/mnt-*; do
+              [ -d "$mountpoint" ] && sudo umount "$mountpoint" || true
+            done
+            rm -rf "$workdir"
+          }
+          trap cleanup EXIT
+          for label in fat32 exfat; do
+            image="$workdir/$label.img"
+            mountpoint="$workdir/mnt-$label"
+            mkdir -p "$mountpoint"
+            truncate -s 128M "$image"
+            if [ "$label" = "fat32" ]; then
+              sudo mkfs.vfat -F 32 -n PIXFAT32 "$image"
+            else
+              sudo mkfs.exfat -n PIXEXFAT "$image"
+            fi
+            sudo mount -o loop "$image" "$mountpoint"
+            python3 scripts/validate_filesystems.py \
+              --binary target/release/pixmov \
+              --mounted-dir "$mountpoint" \
+              --filesystem "$label" \
+              --output "target/filesystem-validation-$label.txt"
+            sudo umount "$mountpoint"
+          done
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

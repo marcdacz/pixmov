@@ -208,8 +208,10 @@ pub struct DestinationEntry {
 ///
 /// Symlinks are never followed: a symlinked entry is recorded as
 /// [`SourceEntryKind::Special`] and the walk does not descend into it.
-/// Directories are not counted as entries. Traversal failures (permission
-/// errors, unusable directories) are recorded in
+/// Directories are not counted as entries. Regular files whose names are
+/// obvious OS sidecars/junk (AppleDouble `._*`, `.DS_Store`, `Thumbs.db`,
+/// `desktop.ini`, `.localized`) are skipped and never become entries. Traversal
+/// failures (permission errors, unusable directories) are recorded in
 /// [`SourceInventory::traversal_errors`] and do not abort the walk; remaining
 /// entries are still processed. Entries are sorted ascending by the native
 /// bytes of their relative path.
@@ -226,6 +228,12 @@ pub fn scan_source(root: &std::path::Path) -> SourceInventory {
         };
         let file_type = entry.file_type();
         if file_type.is_dir() {
+            continue;
+        }
+        // Obvious OS sidecar/junk names (AppleDouble `._*`, `.DS_Store`,
+        // `Thumbs.db`, `desktop.ini`, `.localized`) are never source entries.
+        // Symlinks and other special files keep their existing behavior.
+        if file_type.is_file() && crate::metadata::is_ignored_sidecar_name(entry.path()) {
             continue;
         }
         let relative_path = crate::platform_path::portable_relative_path(
@@ -261,8 +269,10 @@ pub fn scan_source(root: &std::path::Path) -> SourceInventory {
 ///
 /// Symlinks are never followed and special entries are ignored; directories
 /// are not counted. The reserved top-level `.pixmov` directory (case-insensitive)
-/// is excluded and never traversed. Traversal and stat failures are collected
-/// as human-readable strings; if any occur, the whole scan returns
+/// is excluded and never traversed. Regular files whose names are obvious OS
+/// sidecars/junk (AppleDouble `._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+/// `.localized`) are skipped and never indexed. Traversal and stat failures are
+/// collected as human-readable strings; if any occur, the whole scan returns
 /// `Err` with them and the partial entries are discarded.
 pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>, Vec<String>> {
     let mut entries: Vec<DestinationEntry> = Vec::new();
@@ -290,6 +300,12 @@ pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>,
             continue;
         }
         if !entry.file_type().is_file() {
+            continue;
+        }
+        // Obvious OS sidecar/junk names (AppleDouble `._*` including
+        // `._photo.jpg`, `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+        // `.localized`) are never indexed as destination media.
+        if crate::metadata::is_ignored_sidecar_name(entry.path()) {
             continue;
         }
         if crate::metadata::classify_path(entry.path()).is_none() {
@@ -448,6 +464,31 @@ mod tests_source {
         assert!(inv.entries.is_empty());
         assert!(inv.traversal_errors.is_empty());
     }
+
+    #[test]
+    fn scan_source_skips_os_sidecars_and_junk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.jpg"), b"jpg").unwrap();
+        fs::write(root.join("._a.jpg"), b"sidecar").unwrap();
+        fs::write(root.join(".DS_Store"), b"junk").unwrap();
+        fs::write(root.join("Thumbs.db"), b"junk").unwrap();
+        let inv = scan_source(root);
+        assert!(
+            inv.traversal_errors.is_empty(),
+            "{:?}",
+            inv.traversal_errors
+        );
+        let got: Vec<(&str, SourceEntryKind)> = inv
+            .entries
+            .iter()
+            .map(|e| (e.relative_path.to_str().unwrap(), e.kind.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("a.jpg", SourceEntryKind::Media(MediaKind::Photo))]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -510,5 +551,18 @@ mod tests_destination {
         let dir = tempdir().unwrap();
         let entries = scan_destination(dir.path()).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn scan_destination_skips_os_sidecars_and_junk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.jpg"), b"jpg").unwrap();
+        fs::write(root.join("._a.jpg"), b"sidecar").unwrap();
+        fs::write(root.join("._.pixmov"), b"sidecar").unwrap();
+        fs::write(root.join(".DS_Store"), b"junk").unwrap();
+        let entries = scan_destination(root).unwrap();
+        let rels: Vec<&Path> = entries.iter().map(|e| e.relative_path.as_path()).collect();
+        assert_eq!(rels, vec![Path::new("a.jpg")]);
     }
 }
