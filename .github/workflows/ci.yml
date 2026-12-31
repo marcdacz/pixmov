@@ -98,6 +98,10 @@ jobs:
       - name: Windows console test (TestBackend render loop)
         if: runner.os == 'Windows'
         run: cargo test --locked -p pixmov-cli --bin pixmov tui::run::tests::test_backend
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Validate FAT32 and exFAT filesystems (macOS)
         if: runner.os == 'macOS'
         run: python3 scripts/validate_filesystems.py --binary target/release/pixmov --output target/filesystem-validation.txt
@@ -134,10 +138,10 @@ jobs:
               --output "target/filesystem-validation-$label.txt"
             sudo umount "$mountpoint"
           done
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - name: Validate FAT32 and exFAT filesystems (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/validate_filesystems_windows.ps1 -Binary target/release/pixmov
       - name: Verify platform test inventory
         run: python3 scripts/check_platform_test_inventory.py
 

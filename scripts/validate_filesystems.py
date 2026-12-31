@@ -490,6 +490,15 @@ def resolve_binary(raw: str) -> Path:
         fallback = ROOT / candidate
         if fallback.exists():
             return fallback
+    if os.name == "nt" and not candidate.exists():
+        # Windows executables carry an .exe suffix that the default
+        # target/release/pixmov path does not.
+        with_exe = candidate.with_suffix(".exe")
+        if with_exe.exists():
+            return with_exe
+        root_with_exe = (ROOT / candidate).with_suffix(".exe")
+        if root_with_exe.exists():
+            return root_with_exe
     return candidate
 
 
