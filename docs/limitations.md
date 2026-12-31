@@ -8,21 +8,27 @@
   (`ubuntu-24.04`) and Windows x86-64 (`windows-2022`) with Rust 1.100.1 and
   ExifTool.
 - Windows is validated for NTFS paths and case-insensitive behavior via a
-  filesystem probe. FAT32 and exFAT are now supported via publication
-  fallbacks: on Unix a hard link is tried first and, when hard links are
-  unsupported, an exclusive-create verified copy preserves no-clobber (macOS
-  validated; target visibility during the copy is not atomic and a crash can
-  leave a partial target), while Windows falls back to a same-volume
-  `MoveFileExW` move without `MOVEFILE_REPLACE_EXISTING`. ReFS and network
-  shares are not validated; Windows publication fails closed with
-  `PUBLISH_UNSUPPORTED` on volumes that support neither mechanism. File
-  identity uses volume serial number plus file index, and creation time is an
-  identity hint rather than ctime change detection; same-size/same-mtime
-  changes rely on digest verification. Verified deletion also re-hashes the
-  source (and the existing destination copy for duplicate cleanup)
-  immediately before removal, so same-size/same-mtime source changes are
-  refused instead of deleted. Reusing an index across platforms is
-  refused with `INDEX_PLATFORM_MISMATCH`.
+  filesystem probe. FAT32 and exFAT are validated on macOS, Linux and
+  Windows in continuous integration using mounted or virtual volumes
+  (`scripts/validate_filesystems.py`). AppleDouble and other ignored OS
+  sidecar names (`._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+  `.localized`) are skipped during scans and are tolerated as regular
+  sidecar files inside the reserved `.pixmov` state directory. Publication
+  on Unix tries a hard link first and, when hard links are unsupported,
+  falls back to an exclusive-create verified copy that preserves no-clobber
+  (target visibility during the copy is not atomic and a crash can leave a
+  partial target); Windows falls back to a same-volume `MoveFileExW` move
+  without `MOVEFILE_REPLACE_EXISTING`. ReFS and network shares are not
+  validated; Windows publication fails closed with `PUBLISH_UNSUPPORTED` on
+  volumes that support neither mechanism. Windows file identity uses volume
+  serial number plus file index, and creation time is an identity hint
+  rather than ctime change detection; FAT32 timestamps have 2-second
+  granularity, so same-size/same-mtime changes rely on digest verification.
+  Verified deletion re-hashes the source (and the existing destination copy
+  for duplicate cleanup) immediately before removal on all platforms, so
+  same-size/same-mtime source changes are refused instead of deleted.
+  Reusing an index across platforms is refused with
+  `INDEX_PLATFORM_MISMATCH`.
 - Windows has no PTY-based equivalent of `scripts/tui_smoke.py`; native
   Ctrl-Break cancellation and TestBackend render-loop tests are used instead.
   Symlink tests require the runner to hold symlink privilege, and test
@@ -39,7 +45,7 @@
 ## Performance
 
 - Case-insensitive collision behavior is detected from the destination
-  filesystem; NTFS behavior is validated on Windows, while FAT/exFAT/ReFS,
+  filesystem and validated on NTFS/FAT32/exFAT and macOS APFS; ReFS,
   network shares and packaging/signing are not validated.
 - Single sequential walker/transfer loop; no parallel hashing or copying.
 - One writer per destination (`DESTINATION/.pixmov/lock`). External changes

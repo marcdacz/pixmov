@@ -39,11 +39,11 @@ python3 -m unittest discover -s scripts/tests
 
 With the COV-10 through COV-14 refactoring work completed on top of COV-17
 and COV-18, the 90% production unit gate passes: unit production coverage is
-7,211 / 7,963 lines (90.56%), and the unit gate command exits 0, printing
-`Production line gate (90.00%): PASS`. Full workspace coverage is 7,250 /
-7,963 (91.05%) and also passes the 90% gate. The raw LLVM summary including
-inline tests is 21,778 / 22,857 (95.28%) unit and 21,817 / 22,857 (95.45%)
-workspace. The workspace annotated LLVM cross-check verified all 22,524
+7,254 / 8,028 lines (90.36%), and the unit gate command exits 0, printing
+`Production line gate (90.00%): PASS`. Full workspace coverage is 7,293 /
+8,028 (90.84%) and also passes the 90% gate. The raw LLVM summary including
+inline tests is 21,900 / 23,005 (95.20%) unit and 21,939 / 23,005 (95.37%)
+workspace. The workspace annotated LLVM cross-check verified all 22,666
 instrumented lines. The Python script tests under `scripts/tests` pass (14
 tests). Pass `--branch` on a nightly toolchain to print experimental branch
 outcomes (informational only, not gated); the bundled `cargo-llvm-cov`
@@ -60,12 +60,17 @@ and matching LLVM tools (`rustup component add llvm-tools-preview`).
   and require ExifTool plus the checked-in fixtures under `fixtures/formats/`,
   `fixtures/bursts/`, and `fixtures/worked_import/`. `reclassify.rs` covers
   mislabeled/unknown extensions, cross-kind formats, AppleDouble sidecars, and
-  `--no-reclassify` strict behavior. RAW support is covered by metadata and
-  preview-tag unit tests. `raw_formats.rs` validates a committed representative
+  `--no-reclassify` strict behavior; AppleDouble and other obvious OS
+  sidecar/junk source names (`._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+  `.localized`) are ignored during scans and never become import items. RAW
+  support is covered by metadata and preview-tag unit tests.
+  `raw_formats.rs` validates a committed representative
   subset of real CC0 samples (NEF, CR2, CR3, ARW, RAF) under
   `fixtures/raw/subset/`, plus any additional CC0 samples present in the
   git-ignored `fixtures/raw/` directory; fetch the full set with
-  `scripts/fetch_raw_samples.sh` (about 340 MB).
+  `scripts/fetch_raw_samples.sh` (about 340 MB). FAT32 and exFAT behavior is
+  additionally validated end to end on real mounted volumes by
+  `scripts/validate_filesystems.py` (see Filesystem validation below).
 
 ## Continuous integration
 
@@ -91,10 +96,19 @@ three jobs:
   and Linux, the Windows console test step `cargo test --locked -p
   pixmov-cli --bin pixmov tui::run::tests::test_backend` (TestBackend
   render loop, since the POSIX PTY smoke has no Windows equivalent), Set
-  up Python via `actions/setup-python@v5`, and the platform test
+  up Python via `actions/setup-python@v5` (before the filesystem validation
+  steps below), then per-platform FAT32/exFAT validation on real volumes:
+  macOS creates and attaches 128 MB `hdiutil` FAT32 and exFAT disk images
+  and runs `python3 scripts/validate_filesystems.py`; Linux apt-installs
+  `dosfstools` and `exfatprogs`, formats 128 MB `mkfs.vfat`/`mkfs.exfat`
+  images, loop-mounts them with the runner uid/gid and runs
+  `scripts/validate_filesystems.py --mounted-dir <MOUNT> --filesystem
+  <fat32|exfat>`; Windows creates FAT32 and exFAT VHD volumes with
+  `diskpart` and runs the same scenario suite via
+  `scripts/validate_filesystems_windows.ps1`. Then the platform test
   inventory check `python3 scripts/check_platform_test_inventory.py`
   against the checked-in `scripts/platform_test_exclusions.json` (expected
-  counts unix 489 / windows 488; 5 explicit exclusions: 3 Unix-only and 2
+  counts unix 492 / windows 491; 5 explicit exclusions: 3 Unix-only and 2
   Windows-only, each with a reason). Failures on every platform stay
   visible (no `continue-on-error`).
 - **coverage** on `macos-15` (60 minute timeout): Rust 1.100.1 with
@@ -121,7 +135,12 @@ python3 scripts/coverage_production.py --mode workspace
 python3 -m unittest discover -s scripts/tests
 python3 scripts/check_platform_test_inventory.py
 python3 scripts/tui_smoke.py
+python3 scripts/validate_filesystems.py --binary target/release/pixmov
 ```
+
+On Windows, run the filesystem validation with
+`pwsh -NoProfile -File scripts/validate_filesystems_windows.ps1 -Binary target/release/pixmov`
+instead of the `validate_filesystems.py` line above.
 
 Notes:
 
@@ -129,11 +148,50 @@ Notes:
   `scripts/tui_smoke.py` drives a POSIX PTY, so the PTY smoke remains
   Unix-only; Windows instead exercises native Ctrl-Break cancellation and
   the TestBackend render-loop tests. The workflow does not fake PTY
-  behavior there.
-- COV-15 completion is not achieved by adding this workflow alone. It
-  still requires a pull request run with three passing native jobs (macOS,
+  behavior there. FAT32/exFAT filesystem validation runs on all three
+  operating systems (macOS disk images, Linux loop-mounted images and
+  Windows VHD volumes).
+- COV-15 requires a pull request run with three passing native jobs (macOS,
   Ubuntu, Windows) plus the coverage job, and a demonstration of a
-  disposable failing check. Record the run links and evidence separately.
+  disposable failing check. Current state: this has been demonstrated; a PR
+  run with three passing native jobs plus coverage and the disposable
+  failing check was observed. Record the run links and evidence separately.
+
+## Filesystem validation
+
+`scripts/validate_filesystems.py` validates the FAT32 and exFAT support work
+end to end against a real mounted FAT32 or exFAT filesystem. On macOS it
+creates two 128 MB `hdiutil` UDIF disk images (FAT32 and exFAT), attaches
+them at private mount points, runs every scenario on both and always detaches
+them again. The scenarios copy the `fixtures/worked_import/` card fixture to
+the mounted destination, rerun duplicate detection, run a dry run that must
+not create the destination, run move mode, import a source that lives on the
+mounted filesystem with an AppleDouble-style `._*` sidecar, recover from a
+corrupt index with `--rebuild-index`, resolve a case-insensitive collision in
+favor of the preexisting file, run `--clean-source-duplicates`, and import a
+photo with a Unicode nested folder template while preserving mtime within
+FAT32's 2-second timestamp granularity. Every scenario also asserts that
+preexisting files are never clobbered, published content stays byte-equal to
+the source, and no `.pixmov-stage-*` staging files are left behind.
+
+Commands:
+
+```sh
+# macOS: create and attach temporary FAT32 and exFAT disk images
+python3 scripts/validate_filesystems.py --binary target/release/pixmov
+
+# Mounted directory (Linux CI mounts mkfs.vfat/mkfs.exfat loop images with
+# the runner uid/gid)
+python3 scripts/validate_filesystems.py --binary target/release/pixmov \
+  --mounted-dir <MOUNT> --filesystem <fat32|exfat>
+```
+
+On Windows the same scenario suite runs against `diskpart` VHD volumes via
+`scripts/validate_filesystems_windows.ps1`:
+
+```powershell
+pwsh -NoProfile -File scripts/validate_filesystems_windows.ps1 -Binary target/release/pixmov
+```
 
 ## Regenerating fixtures
 
@@ -155,6 +213,8 @@ sample tests also read the public-domain/CC0 photographs under
 | `python3 scripts/benchmark_tui.py` | Plain vs TUI presentation overhead in a real PTY |
 | `python3 scripts/tui_smoke.py` | TUI rendering, terminal restoration and `q` cancellation under a PTY; optional `--output PATH` |
 | `python3 scripts/idempotency_smoke.py` | Two consecutive real imports; the second must transfer nothing |
+| `python3 scripts/validate_filesystems.py` | FAT32/exFAT end-to-end validation on a mounted volume; macOS creates temporary disk images, other platforms need `--mounted-dir` and `--filesystem` |
+| `pwsh -NoProfile -File scripts/validate_filesystems_windows.ps1 -Binary target/release/pixmov` | Windows diskpart VHD FAT32/exFAT volumes running the same scenario suite |
 | `python3 scripts/bestshot/benchmark_bestshot.py` | Basic vs smart best-shot timing/RSS on a 10-frame 11.25 MP burst |
 | `scripts/bestshot/run_eval.sh /path/to/source /path/to/destination` | Self-contained best-shot evaluation with logs under `DESTINATION/pixmov-logs`; add `--real` for a real import |
 
