@@ -18,7 +18,11 @@
   falls back to an exclusive-create verified copy that preserves no-clobber
   (target visibility during the copy is not atomic and a crash can leave a
   partial target); Windows falls back to a same-volume `MoveFileExW` move
-  without `MOVEFILE_REPLACE_EXISTING`. ReFS and network shares are not
+  without `MOVEFILE_REPLACE_EXISTING`. The opt-in in-place publication
+  (`--inplace` / `inplace = true`) skips staging and writes directly into the
+  exclusively created final target; the target is visible during the copy and
+  a crash can leave a partial target, which the default staged publication
+  avoids. ReFS and network shares are not
   validated; Windows publication fails closed with `PUBLISH_UNSUPPORTED` on
   volumes that support neither mechanism. Windows file identity uses volume
   serial number plus file index, and creation time is an identity hint

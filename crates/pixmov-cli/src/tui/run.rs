@@ -1773,6 +1773,7 @@ mod tests {
             verify_duplicates: false,
             clean_source_duplicates: false,
             reclassify: false,
+            inplace: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,

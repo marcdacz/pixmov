@@ -21,6 +21,11 @@ best_shot_profile = "auto"        # auto, portrait, or group
 mode = "copy"                     # copy (default) or move
 clean_source_duplicates = false   # remove verified duplicate sources (opt-in)
 reclassify = true                 # correct destination extension from detected format
+# Default false. True writes directly into the final target instead of
+# staging: faster on FAT32/exFAT, but the target is visible while copying
+# and a crash may leave a partial target. Existing targets are never
+# overwritten.
+inplace = false
 ```
 
 ## Keys
@@ -38,11 +43,13 @@ reclassify = true                 # correct destination extension from detected 
 | `mode` | `copy`, `move` | `copy` |
 | `clean_source_duplicates` | boolean `true` / `false` | `false` |
 | `reclassify` | boolean `true` / `false` | `true` (detect actual format and correct destination extension) |
+| `inplace` | boolean `true` / `false` | `false` (staged verified publication; `true` writes directly into the final target instead of staging) |
 
 ## Validation and precedence
 
 - Explicit CLI flags override the configuration file, which overrides built-in
-  defaults.
+  defaults. The `--inplace` and `--no-inplace` flags override the `inplace`
+  key and are mutually exclusive with each other.
 - Unknown keys, malformed syntax, wrong value types (except boolean
   `skip_bursts` and numeric burst keys), and invalid values fail before any
   media or log file is created.

@@ -3,7 +3,7 @@
 //! Configuration files are TOML with a small, fixed set of keys:
 //! `template`, `missing_date`, `log_level`, `mode`, `best_shot`, and
 //! `best_shot_profile` (strings), `skip_bursts`, `clean_source_duplicates`,
-//! and `reclassify` (booleans), and `burst_window_seconds` /
+//! `reclassify`, and `inplace` (booleans), and `burst_window_seconds` /
 //! `burst_threshold` (numbers).
 //! Comment lines starting with `#` are ignored by the TOML parser. CLI-style
 //! overrides are merged on top of the file configuration by
@@ -175,6 +175,13 @@ pub struct ConfigFile {
     /// from the detected media format (default `true`); `false` requires the
     /// source extension to agree with ExifTool's `FileType`.
     pub reclassify: bool,
+    /// Whether files are published by writing directly into an exclusively
+    /// created final target (`true`) instead of staged, verified publication
+    /// with an atomic rename (`false`, the default). In-place publication is
+    /// faster on filesystems without hard links, but the target is visible
+    /// while the copy runs and a crash can leave a partial target behind.
+    /// Existing targets are never overwritten.
+    pub inplace: bool,
     /// Time window (seconds) within which frames may form a burst; see
     /// [`crate::burst::DEFAULT_BURST_WINDOW_SECONDS`].
     pub burst_window_seconds: f64,
@@ -199,6 +206,7 @@ impl Default for ConfigFile {
             skip_bursts: true,
             clean_source_duplicates: false,
             reclassify: true,
+            inplace: false,
             burst_window_seconds: DEFAULT_BURST_WINDOW_SECONDS,
             burst_threshold: DEFAULT_BURST_THRESHOLD,
             best_shot: BestShotMode::Basic,
@@ -228,6 +236,8 @@ pub struct ConfigOverrides {
     pub clean_source_duplicates: Option<bool>,
     /// Format-reclassification override (`Some(false)` for `--no-reclassify`).
     pub reclassify: Option<bool>,
+    /// In-place publication override.
+    pub inplace: Option<bool>,
     /// Burst window (seconds) override.
     pub burst_window_seconds: Option<f64>,
     /// Burst threshold override.
@@ -260,6 +270,10 @@ pub struct EffectiveSettings {
     /// Whether destination extensions and metadata kinds are resolved from
     /// the detected media format.
     pub reclassify: bool,
+    /// Whether files are published by writing directly into an exclusively
+    /// created final target (`true`) instead of staged, verified publication
+    /// (`false`). Existing targets are never overwritten.
+    pub inplace: bool,
     /// Time window (seconds) within which frames may form a burst.
     pub burst_window_seconds: f64,
     /// Minimum Hamming-distance threshold for near-duplicate frames.
@@ -321,12 +335,13 @@ pub enum ConfigError {
 ///
 /// Only the keys `template`, `missing_date`, `log_level`, `mode`, `best_shot`,
 /// `best_shot_profile`, `skip_bursts`, `clean_source_duplicates`, `reclassify`,
-/// `burst_window_seconds`, and `burst_threshold` are allowed. `template`,
-/// `missing_date`, `log_level`, `mode`, `best_shot`, and `best_shot_profile`
-/// must be strings; `skip_bursts`, `clean_source_duplicates`, and `reclassify`
-/// must be booleans; `burst_window_seconds` must be a finite non-negative
-/// number and `burst_threshold` an integer in `[0, 64]`. An empty (or
-/// comment-only) document yields the default configuration.
+/// `inplace`, `burst_window_seconds`, and `burst_threshold` are allowed.
+/// `template`, `missing_date`, `log_level`, `mode`, `best_shot`, and
+/// `best_shot_profile` must be strings; `skip_bursts`,
+/// `clean_source_duplicates`, `reclassify`, and `inplace` must be booleans;
+/// `burst_window_seconds` must be a finite non-negative number and
+/// `burst_threshold` an integer in `[0, 64]`. An empty (or comment-only)
+/// document yields the default configuration.
 pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
     let table = match text.parse::<toml::Table>() {
         Ok(table) => table,
@@ -347,6 +362,7 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
                 | "skip_bursts"
                 | "clean_source_duplicates"
                 | "reclassify"
+                | "inplace"
                 | "burst_window_seconds"
                 | "burst_threshold"
         ) {
@@ -369,6 +385,11 @@ pub fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
             }
             "reclassify" => {
                 config.reclassify = value
+                    .as_bool()
+                    .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
+            }
+            "inplace" => {
+                config.inplace = value
                     .as_bool()
                     .ok_or_else(|| ConfigError::NonBooleanValue { key: key.clone() })?;
             }
@@ -474,6 +495,7 @@ pub fn resolve_settings(
             .clean_source_duplicates
             .unwrap_or(config.clean_source_duplicates),
         reclassify: overrides.reclassify.unwrap_or(config.reclassify),
+        inplace: overrides.inplace.unwrap_or(config.inplace),
         burst_window_seconds: overrides
             .burst_window_seconds
             .unwrap_or(config.burst_window_seconds),
@@ -520,6 +542,8 @@ mod tests {
         assert!(!config.clean_source_duplicates);
         // Reclassification is on by default.
         assert!(config.reclassify);
+        // In-place publication is opt-in: the default stages and verifies.
+        assert!(!config.inplace);
         // Burst defaults come from the burst module.
         assert_eq!(config.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
         assert_eq!(config.burst_window_seconds, 2.0);
@@ -586,6 +610,7 @@ mod tests {
         assert_eq!(overrides.skip_bursts, None);
         assert_eq!(overrides.clean_source_duplicates, None);
         assert_eq!(overrides.reclassify, None);
+        assert_eq!(overrides.inplace, None);
         assert_eq!(overrides.burst_window_seconds, None);
         assert_eq!(overrides.burst_threshold, None);
         assert_eq!(overrides.best_shot, None);
@@ -1279,6 +1304,7 @@ template = \"x.ext\" # trailing comment
         assert_eq!(settings.mode, OperationMode::Copy);
         assert!(settings.skip_bursts);
         assert!(!settings.clean_source_duplicates);
+        assert!(!settings.inplace);
         assert_eq!(settings.burst_window_seconds, DEFAULT_BURST_WINDOW_SECONDS);
         assert_eq!(settings.burst_window_seconds, 2.0);
         assert_eq!(settings.burst_threshold, DEFAULT_BURST_THRESHOLD);
@@ -1716,5 +1742,105 @@ template = \"x.ext\" # trailing comment
                 "{text}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_config_inplace() {
+        // Omitted: the default is false (staged verified publication).
+        assert!(!parse_config_str("").unwrap().inplace);
+        assert!(!parse_config_str("template = \"x.ext\"").unwrap().inplace);
+
+        // Explicit false and true.
+        let config = parse_config_str("inplace = false").unwrap();
+        assert!(!config.inplace);
+        let config = parse_config_str("inplace = true").unwrap();
+        assert!(config.inplace);
+
+        // Mixed with other keys; other defaults are kept.
+        let config = parse_config_str("template = \"x.ext\"\ninplace = true").unwrap();
+        assert_eq!(config.template, "x.ext");
+        assert!(config.inplace);
+        assert_eq!(config.missing_date, MissingDatePolicy::Mtime);
+        assert_eq!(config.log_level, LogLevel::Info);
+        assert!(config.reclassify);
+
+        // Parsed config flows through to effective settings.
+        let config = parse_config_str("inplace = true").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(settings.inplace);
+    }
+
+    #[test]
+    fn parse_config_inplace_non_boolean() {
+        for text in [
+            "inplace = \"true\"",
+            "inplace = \"false\"",
+            "inplace = 1",
+            "inplace = 0",
+            "inplace = [true]",
+        ] {
+            let err = parse_config_str(text).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::NonBooleanValue { ref key } if key == "inplace"),
+                "{text}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_inplace_follows_config_without_override() {
+        // Default config: effective value is false.
+        let settings =
+            resolve_settings(&ConfigFile::default(), &ConfigOverrides::default()).unwrap();
+        assert!(!settings.inplace);
+
+        // Config true without override: effective true.
+        let config = ConfigFile {
+            inplace: true,
+            ..ConfigFile::default()
+        };
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(settings.inplace);
+
+        // Parsed config with inplace = true flows through to effective.
+        let config = parse_config_str("inplace = true").unwrap();
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(config.inplace);
+        assert!(settings.inplace);
+    }
+
+    #[test]
+    fn resolve_inplace_override_beats_config() {
+        // Override true beats config false.
+        let config = ConfigFile {
+            inplace: false,
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            inplace: Some(true),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(settings.inplace);
+
+        // Override false beats config true.
+        let config = ConfigFile {
+            inplace: true,
+            ..ConfigFile::default()
+        };
+        let overrides = ConfigOverrides {
+            inplace: Some(false),
+            ..ConfigOverrides::default()
+        };
+        let settings = resolve_settings(&config, &overrides).unwrap();
+        assert!(!settings.inplace);
+
+        // No overrides: the config value is kept.
+        let config = ConfigFile {
+            inplace: true,
+            ..ConfigFile::default()
+        };
+        let settings = resolve_settings(&config, &ConfigOverrides::default()).unwrap();
+        assert!(settings.inplace);
     }
 }

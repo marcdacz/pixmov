@@ -4,8 +4,9 @@
 Runs the transfer scenarios of the FAT32/exFAT support work against a real
 mounted FAT32 or exFAT filesystem: worked-import copy and rerun, dry run,
 move mode, AppleDouble sidecar sources, corrupt index recovery,
-case-insensitive collisions, clean-source-duplicates, and a unicode nested
-template with mtime preservation at FAT32's 2-second timestamp granularity.
+case-insensitive collisions, clean-source-duplicates, a unicode nested
+template with mtime preservation at FAT32's 2-second timestamp granularity,
+and in-place copy and move publication.
 
 Without --mounted-dir on macOS, the script creates two 128m UDIF disk
 images (FAT32 and exFAT) with hdiutil, attaches them at private mount
@@ -435,6 +436,67 @@ def scenario_unicode_template_mtime(v: Validator, mount: Path) -> None:
     v.log("scenario i OK")
 
 
+def scenario_inplace_copy_and_move(v: Validator, mount: Path) -> None:
+    v.section("scenario j: in-place copy and move")
+    photo_bytes = fixture("formats/photo_exif.jpg").read_bytes()
+
+    copy_src = v.host_dir("inplace-copy-src")
+    shutil.copyfile(fixture("formats/photo_exif.jpg"), copy_src / "a.jpg")
+    copy_dest = mount / "Events-inplace-copy"
+    proc = v.run_pixmov(
+        [copy_src, copy_dest, "--inplace", "--verbose", "--missing-date", "skip"],
+        expect_rc=0,
+        context="in-place copy run",
+    )
+    v.require_contains(
+        proc, ["Status: completed", "Transferred: 1"], "in-place copy run"
+    )
+    target = copy_dest / WORKED_TARGET_DIR / PHOTO_TARGET_NAME
+    v.require(target.is_file(), f"expected in-place copy target {target} to exist")
+    v.require(
+        target.read_bytes() == photo_bytes,
+        "in-place copy target bytes must match the fixture",
+    )
+    v.require((copy_src / "a.jpg").is_file(), "in-place copy source must remain")
+    media = media_snapshot(copy_dest)
+    v.require(
+        media == {f"{WORKED_TARGET_DIR}/{PHOTO_TARGET_NAME}": photo_bytes},
+        "in-place copy destination must hold only the final target, "
+        f"found {sorted(media)}",
+    )
+    require_no_stage_files(copy_dest, "in-place copy run")
+
+    move_src = v.host_dir("inplace-move-src")
+    shutil.copyfile(fixture("formats/photo_exif.jpg"), move_src / "m.jpg")
+    move_dest = mount / "Events-inplace-move"
+    proc = v.run_pixmov(
+        [
+            move_src,
+            move_dest,
+            "--inplace",
+            "--mode",
+            "move",
+            "--verbose",
+            "--missing-date",
+            "skip",
+        ],
+        expect_rc=0,
+        context="in-place move run",
+    )
+    v.require_contains(proc, ["Status: completed", "Moved: 1"], "in-place move run")
+    v.require(
+        not (move_src / "m.jpg").exists(), "in-place move source must be removed"
+    )
+    moved_target = move_dest / WORKED_TARGET_DIR / PHOTO_TARGET_NAME
+    v.require(moved_target.is_file(), f"expected in-place move target {moved_target}")
+    v.require(
+        moved_target.read_bytes() == photo_bytes,
+        "in-place move target bytes must match the fixture",
+    )
+    require_no_stage_files(move_dest, "in-place move run")
+    v.log("scenario j OK")
+
+
 def run_scenarios(v: Validator, mount: Path) -> None:
     ctx: dict = {}
     scenario_copy_worked_import(v, mount, ctx)
@@ -446,6 +508,7 @@ def run_scenarios(v: Validator, mount: Path) -> None:
     scenario_case_collision(v, mount)
     scenario_clean_source_duplicates(v, mount)
     scenario_unicode_template_mtime(v, mount)
+    scenario_inplace_copy_and_move(v, mount)
 
 
 def create_and_attach_image(temp_root: Path, label: str) -> Path:

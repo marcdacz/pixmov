@@ -55,6 +55,10 @@ filenames or source device paths.
   directory sync uses `FlushFileBuffers` with `FILE_FLAG_BACKUP_SEMANTICS`. If
   a path becomes occupied mid-publish, Pixmov checks whether the new occupant
   is itself a duplicate before retrying with the next suffix.
+- An opt-in `--inplace` / `inplace = true` run writes directly into the
+  exclusively created target with no staging file. The same no-clobber and
+  verify guarantees apply, but a crash can leave a partial target visible at
+  the destination; see [safe transfers](safe-transfers.md#in-place-publication).
 
 ## Rebuilding and corruption
 

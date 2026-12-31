@@ -539,6 +539,11 @@ fn move_file_ex_no_replace(stage_path: &Path, target_path: &Path) -> Result<(), 
 /// verify the staged copy, then publish it onto `target_path` atomically
 /// without clobbering an existing target.
 ///
+/// This is the staged variant: it writes to a `.pixmov-stage-*` temp file
+/// first and publishes afterwards. Its in-place sibling
+/// [`copy_file_verified_inplace`] skips staging and writes directly onto
+/// the target with an exclusive create.
+///
 /// The source signature is checked before reading and again after copying;
 /// if it changed, the copy is aborted with [`TransferError::SourceChanged`]
 /// and the staging file is removed. When `preflight_digest` is given, the
@@ -615,6 +620,122 @@ pub fn copy_file_verified(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_transfer(e)),
     }
+    sync_dir(target_parent)?;
+
+    Ok(CopyResult {
+        digest,
+        size_bytes: size,
+    })
+}
+
+/// Copy `source_path` directly onto `target_path` in place, verifying the
+/// result by re-hashing the target.
+///
+/// This is the in-place sibling of [`copy_file_verified`]: no staging temp
+/// file is written and there is no hard-link or rename publication. The
+/// target is claimed atomically with an exclusive create, so an existing
+/// target is never replaced ([`TransferError::TargetExists`]). The source
+/// bytes are then copied straight into the target, the source modification
+/// time is preserved, and the copied content is verified by re-hashing the
+/// target, counting the bytes read into `diagnostics`.
+///
+/// The source signature is checked before reading and again after copying;
+/// if it changed, the copy is aborted with [`TransferError::SourceChanged`].
+/// When `preflight_digest` is given, the digest observed during the copy
+/// must also match it. Any error during the write or verify phase after the
+/// target was created removes the partial target, so no partial file remains
+/// and the source is never touched. On success the target parent is synced;
+/// a `sync_dir` failure here behaves like the staged copy's, leaving the
+/// verified target in place.
+pub fn copy_file_verified_inplace(
+    source_path: &Path,
+    target_parent: &Path,
+    target_path: &Path,
+    source_signature: &FileSignature,
+    preflight_digest: Option<&[u8; 32]>,
+    diagnostics: &mut IndexDiagnostics,
+) -> Result<CopyResult, TransferError> {
+    match signature_of_regular_file(source_path) {
+        Ok(sig) if sig == *source_signature => {}
+        Ok(_) => {
+            return Err(TransferError::SourceChanged(
+                source_path.display().to_string(),
+            ));
+        }
+        Err(e) => return Err(io_transfer(e)),
+    }
+
+    // Atomic no-clobber claim: `create_new` fails if the target exists.
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target_path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                TransferError::TargetExists(target_path.display().to_string())
+            } else {
+                io_transfer(e)
+            }
+        })?;
+
+    // Copy the source bytes, re-check the source signature, preserve the
+    // source modified time, and flush everything to stable storage.
+    let copy_result = (|| -> Result<([u8; 32], u64), TransferError> {
+        let mut src = File::open(source_path).map_err(io_transfer)?;
+        let (digest, size) = copy_source_to_writer(&mut src, &mut target).map_err(io_transfer)?;
+
+        match signature_of_regular_file(source_path) {
+            Ok(sig) if sig == *source_signature => {}
+            Ok(_) => {
+                return Err(TransferError::SourceChanged(
+                    source_path.display().to_string(),
+                ));
+            }
+            Err(e) => return Err(io_transfer(e)),
+        }
+        if let Some(pre) = preflight_digest {
+            if pre != &digest {
+                return Err(TransferError::SourceChanged(format!(
+                    "{} (preflight digest mismatch)",
+                    source_path.display()
+                )));
+            }
+        }
+
+        if let Some(t) = source_signature.modified_system_time() {
+            target
+                .set_times(FileTimes::new().set_modified(t))
+                .map_err(io_transfer)?;
+        }
+
+        target.flush().map_err(io_transfer)?;
+        target.sync_all().map_err(io_transfer)?;
+        Ok((digest, size))
+    })();
+    // Release the write handle before re-reading the target for verification.
+    drop(target);
+
+    // Verify by re-hashing the target and comparing against the copy result.
+    let result = match copy_result {
+        Ok((digest, size)) => {
+            let (actual_digest, actual_size) = hash_file(target_path).map_err(io_transfer)?;
+            diagnostics.copy_verify_bytes_read += actual_size;
+            if actual_size != size || actual_digest != digest {
+                Err(TransferError::StagedVerificationMismatch(
+                    target_path.display().to_string(),
+                ))
+            } else {
+                Ok((digest, size))
+            }
+        }
+        Err(e) => Err(e),
+    };
+    // Any error after the target was created must remove the partial target;
+    // the original error is returned regardless of whether cleanup succeeds.
+    if result.is_err() {
+        let _ = fs::remove_file(target_path);
+    }
+    let (digest, size) = result?;
     sync_dir(target_parent)?;
 
     Ok(CopyResult {
@@ -1157,5 +1278,124 @@ mod tests_pipeline {
         )
         .unwrap_err();
         assert!(matches!(e, TransferError::Io(_)));
+    }
+
+    #[test]
+    fn copy_inplace_writes_directly_verifies_and_preserves_mtime() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let src = src_dir.join("pic.jpg");
+        fs::write(&src, b"hello world").unwrap();
+        // Pin the source mtime so preservation is checked against a known
+        // value; whole seconds survive coarse timestamp filesystems.
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_400_000_000);
+        let f = fs::OpenOptions::new().write(true).open(&src).unwrap();
+        f.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(f);
+        let sig = signature_of_regular_file(&src).unwrap();
+        let d = *blake3::hash(b"hello world").as_bytes();
+        let parent = prepare_target_parent(&dest, Path::new("2012/pic.jpg")).unwrap();
+        let target = parent.join("pic.jpg");
+        let mut diag = IndexDiagnostics::default();
+        let result =
+            copy_file_verified_inplace(&src, &parent, &target, &sig, Some(&d), &mut diag).unwrap();
+        assert_eq!(
+            result,
+            CopyResult {
+                digest: d,
+                size_bytes: 11
+            }
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"hello world");
+        assert_eq!(
+            fs::metadata(&target).unwrap().modified().unwrap(),
+            fs::metadata(&src).unwrap().modified().unwrap()
+        );
+        // No staging temp file is ever created: the parent holds only the
+        // target, with no `.pixmov-stage-*` entry.
+        assert_eq!(dir_names(&parent), vec!["pic.jpg".to_string()]);
+        assert_eq!(diag.copy_verify_bytes_read, 11);
+        assert_eq!(fs::read(&src).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn copy_inplace_existing_target_not_overwritten() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("dest");
+        fs::write(&src, b"newdata").unwrap();
+        fs::create_dir(&dest).unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        fs::write(&target, b"existing").unwrap();
+        let d = *blake3::hash(b"newdata").as_bytes();
+        let mut diag = IndexDiagnostics::default();
+        let e = copy_file_verified_inplace(&src, &parent, &target, &sig, Some(&d), &mut diag)
+            .unwrap_err();
+        assert!(matches!(e, TransferError::TargetExists(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        assert_eq!(dir_names(&parent), vec!["x.bin".to_string()]);
+    }
+
+    #[test]
+    fn copy_inplace_preflight_mismatch_removes_partial_target() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("dest");
+        fs::write(&src, b"hello").unwrap();
+        fs::create_dir(&dest).unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        let mut diag = IndexDiagnostics::default();
+        let e =
+            copy_file_verified_inplace(&src, &parent, &target, &sig, Some(&[0u8; 32]), &mut diag)
+                .unwrap_err();
+        assert!(matches!(e, TransferError::SourceChanged(_)));
+        // The partial target created by the exclusive create is removed, so
+        // the parent is left empty.
+        assert!(!target.exists());
+        assert!(dir_names(&parent).is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn copy_inplace_changed_or_missing_source_errors_without_target() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dest = tmp.path().join("dest");
+        fs::write(&src, b"aaaa").unwrap();
+        fs::create_dir(&dest).unwrap();
+        let sig = signature_of_regular_file(&src).unwrap();
+        fs::write(&src, b"bbbb").unwrap();
+        // Advance mtime so the rewritten source's signature differs
+        // deterministically even on coarse timestamp filesystems.
+        crate::test_support::advance_mtime(&src);
+        let parent = prepare_target_parent(&dest, Path::new("out/x.bin")).unwrap();
+        let target = parent.join("x.bin");
+        let mut diag = IndexDiagnostics::default();
+        let e =
+            copy_file_verified_inplace(&src, &parent, &target, &sig, None, &mut diag).unwrap_err();
+        assert!(matches!(e, TransferError::SourceChanged(_)));
+        assert!(!target.exists());
+
+        // A missing source fails the pre-copy signature check with an I/O
+        // error and never creates a target.
+        let e = copy_file_verified_inplace(
+            &tmp.path().join("missing.bin"),
+            &parent,
+            &target,
+            &dummy_sig(),
+            None,
+            &mut diag,
+        )
+        .unwrap_err();
+        assert!(matches!(e, TransferError::Io(_)));
+        assert!(!target.exists());
     }
 }

@@ -36,8 +36,8 @@ use crate::smartshot::{analyze_smart_image, SMART_MODEL_VERSION};
 use crate::template::NameTemplate;
 use crate::template::TemplateError;
 use crate::transfer::{
-    copy_file_verified, detect_case_insensitive, prepare_target_parent, sync_dir,
-    validate_target_parent_existing, NameReservations, TransferError,
+    copy_file_verified, copy_file_verified_inplace, detect_case_insensitive, prepare_target_parent,
+    sync_dir, validate_target_parent_existing, NameReservations, TransferError,
 };
 
 /// Fully resolved options for one transfer run.
@@ -49,6 +49,13 @@ pub struct RunOptions {
     pub verify_duplicates: bool,
     pub clean_source_duplicates: bool,
     pub reclassify: bool,
+    /// Whether files are published by writing directly into an exclusively
+    /// created final target (`true`) instead of staged, verified publication
+    /// with an atomic rename (`false`, the default). In-place publication is
+    /// faster on filesystems without hard links, but the target is visible
+    /// while the copy runs and a crash can leave a partial target behind.
+    /// Existing targets are never overwritten.
+    pub inplace: bool,
     pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
@@ -95,6 +102,13 @@ pub struct PreparedRun {
     pub verify_duplicates: bool,
     pub clean_source_duplicates: bool,
     pub reclassify: bool,
+    /// Whether files are published by writing directly into an exclusively
+    /// created final target (`true`) instead of staged, verified publication
+    /// with an atomic rename (`false`, the default). In-place publication is
+    /// faster on filesystems without hard links, but the target is visible
+    /// while the copy runs and a crash can leave a partial target behind.
+    /// Existing targets are never overwritten.
+    pub inplace: bool,
     pub skip_bursts: bool,
     pub rebuild_index: bool,
     pub log_file: Option<PathBuf>,
@@ -455,6 +469,7 @@ pub fn validate_setup(
         verify_duplicates: options.verify_duplicates,
         clean_source_duplicates: options.clean_source_duplicates,
         reclassify: options.reclassify,
+        inplace: options.inplace,
         skip_bursts: options.skip_bursts,
         rebuild_index: options.rebuild_index,
         log_file,
@@ -1435,7 +1450,11 @@ fn plan_dry_run(
 }
 
 /// Transfer one item for real: create the target's parents, reserve a free
-/// target name, and copy the source through a verified staged publication.
+/// target name, and copy the source through verified publication. By default
+/// the copy uses the staged variant, written to a temp file first and
+/// published atomically; with [`RunOptions::inplace`] set it writes directly
+/// into the exclusively created final target in place, never overwriting an
+/// existing target.
 ///
 /// When publication finds the reserved target occupied, the occupant is
 /// hashed and compared against the source: an equal file is recorded as a
@@ -1503,14 +1522,25 @@ fn copy_real(
         #[cfg(test)]
         test_hooks::before_copy_publish(&target_abs);
         let copy_start = Instant::now();
-        let result = copy_file_verified(
-            source_abs,
-            &parent_abs,
-            &target_abs,
-            source_sig,
-            preflight_digest.as_ref(),
-            &mut state.diagnostics,
-        );
+        let result = if state.prepared.inplace {
+            copy_file_verified_inplace(
+                source_abs,
+                &parent_abs,
+                &target_abs,
+                source_sig,
+                preflight_digest.as_ref(),
+                &mut state.diagnostics,
+            )
+        } else {
+            copy_file_verified(
+                source_abs,
+                &parent_abs,
+                &target_abs,
+                source_sig,
+                preflight_digest.as_ref(),
+                &mut state.diagnostics,
+            )
+        };
         state.timings.transfer += copy_start.elapsed();
         match result {
             Ok(copy) => {
@@ -3322,6 +3352,7 @@ mod tests_support {
             verify_duplicates: false,
             clean_source_duplicates: false,
             reclassify: false,
+            inplace: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,
@@ -4598,6 +4629,7 @@ mod tests_cancel_report {
             verify_duplicates: false,
             clean_source_duplicates: false,
             reclassify: false,
+            inplace: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,
@@ -7263,6 +7295,94 @@ mod tests_publication_collision {
         assert_no_publication_stage_files(&dest);
         assert_eq!(publication_media_files(&dest).len(), 2);
     }
+
+    #[test]
+    fn inplace_copy_move_and_collision_work_directly() {
+        // In-place copy: the verified target appears directly under the date
+        // folders, the source stays on the card, and no staging file is ever
+        // written.
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("card");
+        write_file(&source, "a.jpg", b"inplace-copy");
+        let dest = dir.path().join("Events");
+        let provider = TestProvider::with_date(Some("2012:09:09 07:36:11".into()));
+        let mut opts = options(&source, &dest, false);
+        opts.inplace = true;
+        let prep = prepared(&opts, &provider);
+        let mut sink = CollectSink::new();
+        let cancel = AtomicBool::new(false);
+        let res = execute(&prep, &provider, &mut sink, &cancel);
+
+        assert_eq!(res.exit_code(), 0);
+        assert_eq!(res.summary.status, RunStatus::Completed);
+        let c = &res.summary.counters;
+        assert_eq!(c.scanned, 1);
+        assert_eq!(c.transferred, 1);
+        assert_eq!(c.bytes_transferred, b"inplace-copy".len() as u64);
+        assert!(c.arithmetic_valid());
+        assert_eq!(sink.run_errors.len(), 0);
+        assert_eq!(fs::read(dest.join(TARGET)).unwrap(), b"inplace-copy");
+        assert_eq!(fs::read(source.join("a.jpg")).unwrap(), b"inplace-copy");
+        assert_no_publication_stage_files(&dest);
+        assert_eq!(publication_media_files(&dest).len(), 1);
+
+        // In-place collision: a pre-existing occupant at the base target is
+        // never overwritten; the source publishes directly under the
+        // collision suffix and no staging file appears.
+        let dir2 = tempdir().unwrap();
+        let source2 = dir2.path().join("card");
+        write_file(&source2, "photo.jpg", b"one");
+        let dest2 = dir2.path().join("Events");
+        fs::create_dir_all(dest2.join("2012/09_Sep/2012-09-09")).unwrap();
+        fs::write(dest2.join(TARGET), b"occupied").unwrap();
+        let mut opts2 = options(&source2, &dest2, false);
+        opts2.inplace = true;
+        let prep2 = prepared(&opts2, &provider);
+        let mut sink2 = CollectSink::new();
+        let cancel2 = AtomicBool::new(false);
+        let res2 = execute(&prep2, &provider, &mut sink2, &cancel2);
+
+        assert_eq!(res2.exit_code(), 0);
+        assert_eq!(res2.summary.status, RunStatus::Completed);
+        let c2 = &res2.summary.counters;
+        assert_eq!(c2.scanned, 1);
+        assert_eq!(c2.transferred, 1);
+        assert_eq!(c2.bytes_transferred, b"one".len() as u64);
+        assert!(c2.arithmetic_valid());
+        assert_eq!(sink2.run_errors.len(), 0);
+        assert_eq!(fs::read(dest2.join(TARGET)).unwrap(), b"occupied");
+        assert_eq!(fs::read(dest2.join(TARGET_TWO)).unwrap(), b"one");
+        assert_no_publication_stage_files(&dest2);
+        assert_eq!(publication_media_files(&dest2).len(), 2);
+
+        // In-place move: the directly written target keeps the source bytes,
+        // the source file is removed, and no staging file appears.
+        let dir3 = tempdir().unwrap();
+        let source3 = dir3.path().join("card");
+        write_file(&source3, "move.jpg", b"move-inplace");
+        let dest3 = dir3.path().join("Events");
+        let mut opts3 = options(&source3, &dest3, false);
+        opts3.mode = OperationMode::Move;
+        opts3.inplace = true;
+        let prep3 = prepared(&opts3, &provider);
+        let mut sink3 = CollectSink::new();
+        let cancel3 = AtomicBool::new(false);
+        let res3 = execute(&prep3, &provider, &mut sink3, &cancel3);
+
+        assert_eq!(res3.exit_code(), 0);
+        assert_eq!(res3.summary.status, RunStatus::Completed);
+        let c3 = &res3.summary.counters;
+        assert_eq!(c3.scanned, 1);
+        assert_eq!(c3.moved, 1);
+        assert_eq!(c3.transferred, 0);
+        assert_eq!(c3.bytes_transferred, b"move-inplace".len() as u64);
+        assert!(c3.arithmetic_valid());
+        assert_eq!(sink3.run_errors.len(), 0);
+        assert!(!source3.join("move.jpg").exists());
+        assert_eq!(fs::read(dest3.join(TARGET)).unwrap(), b"move-inplace");
+        assert_no_publication_stage_files(&dest3);
+        assert_eq!(publication_media_files(&dest3).len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -8296,6 +8416,7 @@ mod tests_source_digest {
             verify_duplicates: false,
             clean_source_duplicates: false,
             reclassify: false,
+            inplace: false,
             skip_bursts: true,
             rebuild_index: false,
             log_file: None,

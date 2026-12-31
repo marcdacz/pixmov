@@ -59,6 +59,11 @@ CONFIGURATION
                    destination extension/metadata kind (boolean, default
                    true). Set false or pass --no-reclassify to require the
                    source extension to match ExifTool's FileType.
+    inplace        Write directly into an exclusively created final target
+                   instead of staging (boolean, default false). Faster on
+                   FAT/exFAT; the target is visible while copying and a
+                   crash may leave a partial target; existing targets are
+                   never overwritten. Pass --inplace to enable.
     burst_window_seconds  Burst candidate capture-time window in seconds
                           (number, default 2).
     burst_threshold       Maximum perceptual-hash Hamming distance for burst
@@ -86,6 +91,9 @@ CONFIGURATION
     clean_source_duplicates = false
     # Default is true; false requires extensions to match detected formats.
     reclassify = true
+    # Default is false; true writes directly into the final target instead
+    # of staging (faster on FAT/exFAT; see --inplace).
+    inplace = false
     burst_window_seconds = 2
     burst_threshold = 12
     # Default is \"basic\"; \"smart\" uses the bundled local face model.
@@ -334,6 +342,18 @@ struct Cli {
     )]
     no_reclassify: bool,
     #[arg(
+        long = "inplace",
+        help = "Write directly into a newly created target instead of staging (faster on FAT/exFAT; target is visible while copying and a crash may leave a partial target; never overwrites existing targets)",
+        conflicts_with = "no_inplace"
+    )]
+    inplace: bool,
+    #[arg(
+        long = "no-inplace",
+        help = "Use staged verified publication (default; overrides inplace = true)",
+        conflicts_with = "inplace"
+    )]
+    no_inplace: bool,
+    #[arg(
         long = "rebuild-index",
         help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)"
     )]
@@ -557,6 +577,13 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         } else {
             None
         },
+        inplace: if cli.inplace {
+            Some(true)
+        } else if cli.no_inplace {
+            Some(false)
+        } else {
+            None
+        },
         burst_window_seconds: burst_window,
         burst_threshold,
         best_shot,
@@ -574,6 +601,7 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         skip_bursts: settings.skip_bursts,
         clean_source_duplicates: settings.clean_source_duplicates,
         reclassify: settings.reclassify,
+        inplace: settings.inplace,
         rebuild_index: cli.rebuild_index,
         log_file: cli.log_file.clone(),
         log_level: settings.log_level,
@@ -926,6 +954,8 @@ mod tests_help_options {
             "--clean-source-duplicates",
             "--reclassify",
             "--no-reclassify",
+            "--inplace",
+            "--no-inplace",
             "--rebuild-index",
             "--config",
             "--template",
@@ -948,6 +978,7 @@ mod tests_help_options {
             "skip_bursts",
             "clean_source_duplicates",
             "reclassify",
+            "inplace",
             "CLEAN SOURCE DUPLICATES",
             "burst_window_seconds",
             "burst_threshold",
@@ -1584,6 +1615,65 @@ mod tests_help_options {
         assert_eq!(failure.exit_code, 2);
         let conflict = Cli::try_parse_from(
             ["pixmov", "src", "dst", "--reclassify", "--no-reclassify"]
+                .iter()
+                .map(OsString::from),
+        );
+        assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn resolve_options_inplace_config_and_cli() {
+        let default = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        assert!(!default.inplace);
+        let enabled =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--inplace"])).expect("inplace");
+        assert!(enabled.inplace);
+        let disabled =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--no-inplace"])).expect("no-inplace");
+        assert!(!disabled.inplace);
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("inplace.conf");
+        std::fs::write(&conf, "inplace = true\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let from_conf =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg])).expect("config");
+        assert!(from_conf.inplace);
+        let override_off = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_arg,
+            "--no-inplace",
+        ]))
+        .expect("override off");
+        assert!(!override_off.inplace);
+        let conf_off = dir.path().join("inplace-off.conf");
+        std::fs::write(&conf_off, "inplace = false\n").unwrap();
+        let override_on = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_off.to_str().unwrap(),
+            "--inplace",
+        ]))
+        .expect("override on");
+        assert!(override_on.inplace);
+        let bad = dir.path().join("bad-inplace.conf");
+        std::fs::write(&bad, "inplace = \"yes\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("non-boolean inplace");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+        let conflict = Cli::try_parse_from(
+            ["pixmov", "src", "dst", "--inplace", "--no-inplace"]
                 .iter()
                 .map(OsString::from),
         );

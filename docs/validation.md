@@ -39,11 +39,11 @@ python3 -m unittest discover -s scripts/tests
 
 With the COV-10 through COV-14 refactoring work completed on top of COV-17
 and COV-18, the 90% production unit gate passes: unit production coverage is
-7,254 / 8,028 lines (90.36%), and the unit gate command exits 0, printing
-`Production line gate (90.00%): PASS`. Full workspace coverage is 7,293 /
-8,028 (90.84%) and also passes the 90% gate. The raw LLVM summary including
-inline tests is 21,900 / 23,005 (95.20%) unit and 21,939 / 23,005 (95.37%)
-workspace. The workspace annotated LLVM cross-check verified all 22,666
+7,335 / 8,118 lines (90.35%), and the unit gate command exits 0, printing
+`Production line gate (90.00%): PASS`. Full workspace coverage is 7,374 /
+8,118 (90.84%) and also passes the 90% gate. The raw LLVM summary including
+inline tests is 22,286 / 23,400 (95.24%) unit and 22,325 / 23,400 (95.41%)
+workspace. The workspace annotated LLVM cross-check verified all 23,059
 instrumented lines. The Python script tests under `scripts/tests` pass (14
 tests). Pass `--branch` on a nightly toolchain to print experimental branch
 outcomes (informational only, not gated); the bundled `cargo-llvm-cov`
@@ -108,7 +108,7 @@ three jobs:
   `scripts/validate_filesystems_windows.ps1`. Then the platform test
   inventory check `python3 scripts/check_platform_test_inventory.py`
   against the checked-in `scripts/platform_test_exclusions.json` (expected
-  counts unix 492 / windows 491; 5 explicit exclusions: 3 Unix-only and 2
+  counts unix 502 / windows 501; 5 explicit exclusions: 3 Unix-only and 2
   Windows-only, each with a reason). Failures on every platform stay
   visible (no `continue-on-error`).
 - **coverage** on `macos-15` (60 minute timeout): Rust 1.100.1 with
@@ -162,15 +162,18 @@ Notes:
 `scripts/validate_filesystems.py` validates the FAT32 and exFAT support work
 end to end against a real mounted FAT32 or exFAT filesystem. On macOS it
 creates two 128 MB `hdiutil` UDIF disk images (FAT32 and exFAT), attaches
-them at private mount points, runs every scenario on both and always detaches
+them at private mount points, runs all 10 scenarios on both and always detaches
 them again. The scenarios copy the `fixtures/worked_import/` card fixture to
 the mounted destination, rerun duplicate detection, run a dry run that must
 not create the destination, run move mode, import a source that lives on the
 mounted filesystem with an AppleDouble-style `._*` sidecar, recover from a
 corrupt index with `--rebuild-index`, resolve a case-insensitive collision in
-favor of the preexisting file, run `--clean-source-duplicates`, and import a
+favor of the preexisting file, run `--clean-source-duplicates`, import a
 photo with a Unicode nested folder template while preserving mtime within
-FAT32's 2-second timestamp granularity. Every scenario also asserts that
+FAT32's 2-second timestamp granularity, and run in-place copy and move
+publication (`--inplace`: target bytes match the source, copy mode preserves
+the source while move mode removes it after verified publication, and no
+`.pixmov-stage-*` leftovers remain). Every scenario also asserts that
 preexisting files are never clobbered, published content stays byte-equal to
 the source, and no `.pixmov-stage-*` staging files are left behind.
 

@@ -1,7 +1,7 @@
 {
   "expected_counts": {
-    "unix": 492,
-    "windows": 491
+    "unix": 502,
+    "windows": 501
   },
   "exclusions": [
     {
@@ -51,6 +51,16 @@
     "default_mtime_fallback_and_skip_opt_out",
     "scan::tests_source::scan_source_skips_os_sidecars_and_junk",
     "scan::tests_destination::scan_destination_skips_os_sidecars_and_junk",
-    "transfer::tests_primitives::publish_by_exclusive_copy_no_replace_and_preserves_mtime"
+    "transfer::tests_primitives::publish_by_exclusive_copy_no_replace_and_preserves_mtime",
+    "tests_help_options::resolve_options_inplace_config_and_cli",
+    "config::tests::parse_config_inplace",
+    "config::tests::parse_config_inplace_non_boolean",
+    "config::tests::resolve_inplace_follows_config_without_override",
+    "config::tests::resolve_inplace_override_beats_config",
+    "engine::tests_publication_collision::inplace_copy_move_and_collision_work_directly",
+    "transfer::tests_pipeline::copy_inplace_changed_or_missing_source_errors_without_target",
+    "transfer::tests_pipeline::copy_inplace_existing_target_not_overwritten",
+    "transfer::tests_pipeline::copy_inplace_preflight_mismatch_removes_partial_target",
+    "transfer::tests_pipeline::copy_inplace_writes_directly_verifies_and_preserves_mtime"
   ]
 }
