@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! NDJSON event sink: emits one JSON object per line to the terminal writer
 //! and mirrors itemized report lines (header, records, footer) to an optional
 //! report file, honoring the configured report log level.
@@ -13,8 +11,8 @@ use serde_json::json;
 use pixmov_core::config::{LogLevel, OperationMode};
 use pixmov_core::engine::EventSink;
 use pixmov_core::report::{
-    escape_path, escape_text, format_report_footer, format_report_header, BestShotRecord,
-    ItemRecord, ItemStatus, ReportHeader, RunErrorRecord, RunPhase, RunSummary,
+    escape_path, escape_text, format_report_header, BestShotRecord, ItemRecord, ItemStatus,
+    ReportHeader, RunErrorRecord, RunPhase, RunSummary,
 };
 
 /// An [`EventSink`] that writes newline-delimited JSON events to `out` and,
@@ -46,7 +44,7 @@ impl<W: Write> JsonSink<W> {
         destination: &std::path::Path,
         started_at: DateTime<Utc>,
     ) -> io::Result<()> {
-        if let Some(file) = &mut self.report_file {
+        if self.report_file.is_some() {
             let header = format_report_header(&ReportHeader {
                 dry_run,
                 log_level: self.log_level,
@@ -54,8 +52,7 @@ impl<W: Write> JsonSink<W> {
                 source,
                 destination,
             });
-            writeln!(file, "{header}")?;
-            file.flush()?;
+            crate::report_writer::write_report_line(&mut self.report_file, &header, true)?;
         }
         self.write_json(&json!({
             "type": "start",
@@ -72,12 +69,7 @@ impl<W: Write> JsonSink<W> {
     /// Write the report-file footer (when a report file is open), then the
     /// `summary` JSON event, flushing both writers.
     pub fn write_summary(&mut self, summary: &RunSummary) -> io::Result<()> {
-        if let Some(file) = &mut self.report_file {
-            let footer = format_report_footer(summary);
-            file.write_all(footer.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
+        crate::report_writer::write_footer(&mut self.report_file, summary)?;
         let counters = &summary.counters;
         let diagnostics = &summary.diagnostics;
         let timings = &summary.timings;
@@ -130,19 +122,6 @@ impl<W: Write> JsonSink<W> {
                 .to_rfc3339_opts(SecondsFormat::Secs, true),
         }))?;
         self.out.flush()
-    }
-
-    /// Append one escaped report line to the report file when `allowed` and
-    /// a report file is open, flushing after the write.
-    fn write_report_line(&mut self, line: &str, allowed: bool) -> io::Result<()> {
-        if allowed {
-            if let Some(file) = &mut self.report_file {
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
-                file.flush()?;
-            }
-        }
-        Ok(())
     }
 
     /// Serialize `value` to one JSON line and write it to `out`. Serialization
@@ -211,7 +190,12 @@ impl<W: Write> EventSink for JsonSink<W> {
             }
         }
         self.write_json(&value)?;
-        self.write_report_line(&record.format_line(), record.allowed_by(self.log_level))
+        crate::report_writer::write_report_line(
+            &mut self.report_file,
+            &record.format_line(),
+            record.allowed_by(self.log_level),
+        )?;
+        Ok(())
     }
 
     fn on_run_error(&mut self, record: &RunErrorRecord) -> io::Result<()> {
@@ -220,7 +204,12 @@ impl<W: Write> EventSink for JsonSink<W> {
             "code": record.code,
             "message": escape_text(&record.message),
         }))?;
-        self.write_report_line(&record.format_line(), record.allowed_by(self.log_level))
+        crate::report_writer::write_report_line(
+            &mut self.report_file,
+            &record.format_line(),
+            record.allowed_by(self.log_level),
+        )?;
+        Ok(())
     }
 
     fn on_best_shot(&mut self, record: &BestShotRecord) -> io::Result<()> {
@@ -246,7 +235,12 @@ impl<W: Write> EventSink for JsonSink<W> {
             "target": escape_path(&record.target),
             "ranked": ranked,
         }))?;
-        self.write_report_line(&record.format_line(), self.log_level.allows_transfer())
+        crate::report_writer::write_report_line(
+            &mut self.report_file,
+            &record.format_line(),
+            self.log_level.allows_transfer(),
+        )?;
+        Ok(())
     }
 
     fn on_phase(&mut self, phase: RunPhase) -> io::Result<()> {

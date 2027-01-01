@@ -61,7 +61,9 @@ RUN ERROR [INDEX_CORRUPT] <message>
 
 `PLAN` is the dry-run counterpart of `COPY`. Paths and messages escape
 backslashes, line breaks, tabs and control characters (`\n`, `\t`, `\xNN`);
-invalid UTF-8 bytes in paths are escaped byte-by-byte.
+invalid UTF-8 bytes in paths are escaped byte-by-byte. On Windows, relative
+paths in reports use forward-slash separators and lossless WTF-8 bytes;
+unpaired surrogates escape byte-by-byte like invalid UTF-8.
 
 ## Log files
 

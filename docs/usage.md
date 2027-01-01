@@ -41,7 +41,11 @@ pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
 5. Resolve the actual media format/extension when reclassification is enabled,
    read capture metadata, apply the naming template, resolve collisions, copy
    each unique file to a temporary file in its target folder, verify the staged
-   bytes, preserve source mtime, and publish with an atomic no-replace hard link.
+   bytes, preserve source mtime, and publish without clobbering an existing
+   target (hard link when supported; filesystems without hard links such as
+   FAT32/exFAT use an exclusive-create verified copy on Unix or a no-replace
+   `MoveFileExW` move on Windows; see [limitations](limitations.md) for
+   atomicity and visibility caveats).
 6. Update the index immediately after publication and finish with a summary,
    including for partial failures.
 
@@ -86,6 +90,8 @@ pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
 | `--clean-source-duplicates` | Opt-in: after revalidating a verified destination duplicate at execution time, remove the duplicate source. Burst/similar/unsupported/missing-date/error sources are never removed; dry runs report `PLAN REMOVE-DUPLICATE` without deleting. Default off. |
 | `--reclassify` | Detect actual media format from content and correct the destination extension/metadata kind (default; overrides `reclassify = false`). |
 | `--no-reclassify` | Require source extensions to match the detected media format (strict mode). |
+| `--inplace` | Write directly into an exclusively created final target instead of staging (faster on FAT32/exFAT; the target is visible while copying and a crash may leave a partial target; existing targets are never overwritten; default off). |
+| `--no-inplace` | Use staged verified publication (default; overrides `inplace = true`). Mutually exclusive with `--inplace`. |
 
 ### Output and logging
 

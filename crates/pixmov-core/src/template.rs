@@ -233,7 +233,10 @@ impl NameTemplate {
         }
         let mut path: PathBuf = segments.iter().collect();
         path.push(&filename);
-        Ok(path)
+        // PathBuf joining uses backslash separators on Windows; normalize
+        // the rendered relative path to portable forward slashes. On Unix
+        // this is a no-op (raw bytes are unchanged).
+        Ok(crate::platform_path::portable_relative_path(path))
     }
 }
 
@@ -363,6 +366,23 @@ mod tests_render {
             got,
             PathBuf::from("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg")
         );
+    }
+
+    #[test]
+    fn rendered_nested_path_uses_forward_slash_bytes() {
+        // The rendered target path must be exactly forward-slash separated
+        // in its platform bytes on every platform: on Windows the PathBuf
+        // join produces backslashes, which portable_relative_path rewrites
+        // to `/`; on Unix the join already uses `/` and the rewrite is a
+        // no-op. No backslash may survive the template join.
+        let t = NameTemplate::new(DEFAULT_FOLDER, DEFAULT_FILE).unwrap();
+        let got = t.render(&date(2012, 9, 9, 7, 36, 11), "JPG").unwrap();
+        let bytes = crate::platform_path::path_to_bytes(&got);
+        assert_eq!(
+            bytes,
+            b"2012/09_Sep/2012-09-09/2012-09-09 07.36.11.jpg".as_slice()
+        );
+        assert!(!bytes.contains(&b'\\'));
     }
 
     #[test]

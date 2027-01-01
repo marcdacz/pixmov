@@ -1041,9 +1041,10 @@ pub fn format_completion(summary: &RunSummary) -> String {
 mod tests {
     use super::*;
     use crate::tui::model::{ActivityFilter, TuiConfig, TuiEvent, ACTIVITY_CAPACITY};
+    use crate::tui::test_support::item;
     use pixmov_core::metadata::DateProvenance;
     use pixmov_core::report::{
-        IndexDiagnostics, ItemRecord, ItemStatus, RunCounters, RunErrorRecord, RunPhase, Timings,
+        IndexDiagnostics, ItemStatus, RunCounters, RunErrorRecord, RunPhase, Timings,
     };
     use ratatui::{backend::TestBackend, Terminal};
     use std::path::PathBuf;
@@ -1069,14 +1070,6 @@ mod tests {
             text.push('\n');
         }
         text
-    }
-
-    fn item(src: &str, status: ItemStatus, size: u64) -> TuiEvent {
-        TuiEvent::Item(ItemRecord {
-            source: PathBuf::from(src),
-            status,
-            size_bytes: size,
-        })
     }
 
     fn assert_contains(text: &str, expected: &[&str]) {

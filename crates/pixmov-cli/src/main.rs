@@ -21,10 +21,8 @@ use pixmov_core::template::NameTemplate;
 use pixmov_core::engine::EventSink;
 use pixmov_core::engine::{execute, open_report_file, validate_setup};
 use pixmov_core::metadata::ExifToolProvider;
-use pixmov_core::report::{
-    format_report_footer, BestShotRecord, ItemRecord, ItemStatus, RunErrorRecord, RunSummary,
-};
 use pixmov_core::report::{format_report_header, ReportHeader};
+use pixmov_core::report::{BestShotRecord, ItemRecord, ItemStatus, RunErrorRecord, RunSummary};
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 
@@ -35,6 +33,7 @@ use std::sync::Arc;
 use crate::json::JsonSink;
 
 mod json;
+mod report_writer;
 
 const AFTER_HELP: &str = "\
 CONFIGURATION
@@ -60,6 +59,11 @@ CONFIGURATION
                    destination extension/metadata kind (boolean, default
                    true). Set false or pass --no-reclassify to require the
                    source extension to match ExifTool's FileType.
+    inplace        Write directly into an exclusively created final target
+                   instead of staging (boolean, default false). Faster on
+                   FAT/exFAT; the target is visible while copying and a
+                   crash may leave a partial target; existing targets are
+                   never overwritten. Pass --inplace to enable.
     burst_window_seconds  Burst candidate capture-time window in seconds
                           (number, default 2).
     burst_threshold       Maximum perceptual-hash Hamming distance for burst
@@ -87,6 +91,9 @@ CONFIGURATION
     clean_source_duplicates = false
     # Default is true; false requires extensions to match detected formats.
     reclassify = true
+    # Default is false; true writes directly into the final target instead
+    # of staging (faster on FAT/exFAT; see --inplace).
+    inplace = false
     burst_window_seconds = 2
     burst_threshold = 12
     # Default is \"basic\"; \"smart\" uses the bundled local face model.
@@ -136,8 +143,10 @@ MEDIA FORMATS
   By default, --reclassify detects the actual media format from file content
   and corrects the destination extension while capturing metadata (for
   example TIFF data named .jpg is copied as .tif, 3GP data named .mov as
-  .3gp, and a JPEG named .bin as .jpg). AppleDouble/MACOS sidecars and files
-  whose actual format is not supported remain unsupported. Use
+  .3gp, and a JPEG named .bin as .jpg). AppleDouble/MacOS sidecars and
+  obvious junk names (.DS_Store, ._*, Thumbs.db, desktop.ini, .localized) are
+  ignored and skipped, and other files whose actual format is not supported
+  remain unsupported. Use
   --no-reclassify (or reclassify = false) to require the source extension to
   match the detected format.
 
@@ -332,6 +341,18 @@ struct Cli {
         conflicts_with = "reclassify"
     )]
     no_reclassify: bool,
+    #[arg(
+        long = "inplace",
+        help = "Write directly into a newly created target instead of staging (faster on FAT/exFAT; target is visible while copying and a crash may leave a partial target; never overwrites existing targets)",
+        conflicts_with = "no_inplace"
+    )]
+    inplace: bool,
+    #[arg(
+        long = "no-inplace",
+        help = "Use staged verified publication (default; overrides inplace = true)",
+        conflicts_with = "inplace"
+    )]
+    no_inplace: bool,
     #[arg(
         long = "rebuild-index",
         help = "Discard cached fingerprints and rebuild from destination contents (in-memory with --dry-run)"
@@ -556,6 +577,13 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         } else {
             None
         },
+        inplace: if cli.inplace {
+            Some(true)
+        } else if cli.no_inplace {
+            Some(false)
+        } else {
+            None
+        },
         burst_window_seconds: burst_window,
         burst_threshold,
         best_shot,
@@ -573,6 +601,7 @@ fn resolve_options(cli: &Cli) -> Result<RunOptions, CliFailure> {
         skip_bursts: settings.skip_bursts,
         clean_source_duplicates: settings.clean_source_duplicates,
         reclassify: settings.reclassify,
+        inplace: settings.inplace,
         rebuild_index: cli.rebuild_index,
         log_file: cli.log_file.clone(),
         log_level: settings.log_level,
@@ -600,23 +629,12 @@ struct CliSink<'a> {
 impl CliSink<'_> {
     /// Append one report line to the log file, flushing after each write.
     fn write_report_line(&mut self, line: &str) -> io::Result<()> {
-        if let Some(file) = &mut self.log_file {
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+        crate::report_writer::write_report_line(&mut self.log_file, line, true)
     }
 
     /// Append the run summary footer to the log file, flushing after the write.
     fn write_footer(&mut self, summary: &RunSummary) -> io::Result<()> {
-        if let Some(file) = &mut self.log_file {
-            let footer = format_report_footer(summary);
-            file.write_all(footer.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+        crate::report_writer::write_footer(&mut self.log_file, summary)
     }
 }
 
@@ -936,6 +954,8 @@ mod tests_help_options {
             "--clean-source-duplicates",
             "--reclassify",
             "--no-reclassify",
+            "--inplace",
+            "--no-inplace",
             "--rebuild-index",
             "--config",
             "--template",
@@ -958,6 +978,7 @@ mod tests_help_options {
             "skip_bursts",
             "clean_source_duplicates",
             "reclassify",
+            "inplace",
             "CLEAN SOURCE DUPLICATES",
             "burst_window_seconds",
             "burst_threshold",
@@ -1594,6 +1615,65 @@ mod tests_help_options {
         assert_eq!(failure.exit_code, 2);
         let conflict = Cli::try_parse_from(
             ["pixmov", "src", "dst", "--reclassify", "--no-reclassify"]
+                .iter()
+                .map(OsString::from),
+        );
+        assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn resolve_options_inplace_config_and_cli() {
+        let default = resolve_options(&cli(&["pixmov", "src", "dst"])).expect("defaults");
+        assert!(!default.inplace);
+        let enabled =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--inplace"])).expect("inplace");
+        assert!(enabled.inplace);
+        let disabled =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--no-inplace"])).expect("no-inplace");
+        assert!(!disabled.inplace);
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("inplace.conf");
+        std::fs::write(&conf, "inplace = true\n").unwrap();
+        let conf_arg = conf.to_str().unwrap();
+        let from_conf =
+            resolve_options(&cli(&["pixmov", "src", "dst", "--config", conf_arg])).expect("config");
+        assert!(from_conf.inplace);
+        let override_off = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_arg,
+            "--no-inplace",
+        ]))
+        .expect("override off");
+        assert!(!override_off.inplace);
+        let conf_off = dir.path().join("inplace-off.conf");
+        std::fs::write(&conf_off, "inplace = false\n").unwrap();
+        let override_on = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            conf_off.to_str().unwrap(),
+            "--inplace",
+        ]))
+        .expect("override on");
+        assert!(override_on.inplace);
+        let bad = dir.path().join("bad-inplace.conf");
+        std::fs::write(&bad, "inplace = \"yes\"\n").unwrap();
+        let failure = resolve_options(&cli(&[
+            "pixmov",
+            "src",
+            "dst",
+            "--config",
+            bad.to_str().unwrap(),
+        ]))
+        .expect_err("non-boolean inplace");
+        assert_eq!(failure.code, "CONFIG_ERROR");
+        assert_eq!(failure.exit_code, 2);
+        let conflict = Cli::try_parse_from(
+            ["pixmov", "src", "dst", "--inplace", "--no-inplace"]
                 .iter()
                 .map(OsString::from),
         );
@@ -2329,6 +2409,27 @@ mod tests_flow_more {
         }
     }
 
+    /// A writer that accepts every write except the ones carrying the summary
+    /// event, simulating a sink that breaks when the run footer is written.
+    /// Successfully written bytes are kept for inspection.
+    struct FailOnSummary {
+        written: Vec<u8>,
+    }
+
+    impl Write for FailOnSummary {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"type\":\"summary\"") {
+                Err(io::Error::other("summary sink down"))
+            } else {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn real_run_then_rerun_then_cancel() {
         let dir = tempdir().unwrap();
@@ -2478,5 +2579,129 @@ mod tests_flow_more {
                 })
                 .is_err());
         }
+    }
+
+    #[test]
+    fn cli_sink_run_error_reaches_info_log_and_stderr() {
+        // A run error always prints to stderr and, at the default info log
+        // level, also lands in the report log file (unlike the skipped level,
+        // which filters error-class records out of the log).
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("report.log");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut sink = CliSink {
+                verbose: true,
+                log_level: LogLevel::Info,
+                log_file: Some(fs::File::create(&log).unwrap()),
+                out: &mut out,
+                err: &mut err,
+            };
+            sink.on_run_error(&RunErrorRecord {
+                code: "RUN_X".into(),
+                message: "bad".into(),
+            })
+            .unwrap();
+        }
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(err_text, "RUN ERROR [RUN_X] bad\n");
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert_eq!(log_text, "RUN ERROR [RUN_X] bad\n");
+        // Run errors go to stderr only, never to the stdout stream.
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn dispatch_json_start_write_failure() {
+        // A broken stdout writer fails the NDJSON start event before any
+        // event is emitted: dispatch reports REPORT_WRITE_FAILED and exits 1.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        let dest = root.join("Events");
+        let argv: Vec<OsString> = [
+            "pixmov",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "--dry-run",
+            "--output",
+            "json",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut fw = FailingWriter;
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            argv,
+            &FlowProvider,
+            &AtomicBool::new(false),
+            &mut fw,
+            &mut err,
+            false,
+        );
+        assert_eq!(code, 1);
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            err_text.contains("error [REPORT_WRITE_FAILED]"),
+            "stderr: {err_text}"
+        );
+        assert!(err_text.contains("writer down"), "stderr: {err_text}");
+    }
+
+    #[test]
+    fn dispatch_json_summary_write_failure() {
+        // The start and item events stream successfully, but the summary
+        // write fails: dispatch reports REPORT_WRITE_FAILED and exits 1
+        // after the events already written to the sink.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("card");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.jpg"), b"AAA").unwrap();
+        let dest = root.join("Events");
+        let argv: Vec<OsString> = [
+            "pixmov",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            "--dry-run",
+            "--output",
+            "json",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut failing_out = FailOnSummary {
+            written: Vec::new(),
+        };
+        let mut err = Vec::new();
+        let code = run_with_args_mode(
+            argv,
+            &FlowProvider,
+            &AtomicBool::new(false),
+            &mut failing_out,
+            &mut err,
+            false,
+        );
+        assert_eq!(code, 1);
+        let err_text = String::from_utf8(err).unwrap();
+        assert!(
+            err_text.contains("error [REPORT_WRITE_FAILED]"),
+            "stderr: {err_text}"
+        );
+        assert!(err_text.contains("summary sink down"), "stderr: {err_text}");
+        // The events written before the failure are preserved; the summary
+        // event never reaches the writer.
+        let written = String::from_utf8(failing_out.written.clone()).unwrap();
+        assert!(
+            written.contains("\"type\":\"start\""),
+            "written events: {written}"
+        );
+        assert!(
+            !written.contains("\"type\":\"summary\""),
+            "written events: {written}"
+        );
     }
 }

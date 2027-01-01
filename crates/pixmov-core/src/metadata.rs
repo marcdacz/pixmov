@@ -672,6 +672,11 @@ pub enum FormatResolution {
 /// - AppleDouble/MacOS sidecars (`FileType: MACOS`) are reported unsupported;
 /// - other unmapped detections on a supported extension remain invalid media;
 /// - unmapped detections on an unsupported extension are unsupported.
+///
+/// Files with obviously ignored sidecar/junk names are skipped during
+/// scanning and never reach this function. The `MACOS` rule above still
+/// applies to files probed during reclassification (for example a renamed
+/// sidecar carrying a supported extension).
 pub fn resolve_media_format(
     path: &Path,
     raw: &RawMetadata,
@@ -720,8 +725,10 @@ pub fn resolve_media_format(
     Ok(FormatResolution::Unsupported)
 }
 
-/// Whether a path is an obvious non-media sidecar/junk name that should not
-/// be probed with ExifTool during unknown-extension format detection.
+/// Whether a path is an obvious non-media sidecar/junk name (AppleDouble
+/// `._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.localized`). Such files
+/// are skipped during source and destination scanning and are never probed
+/// with ExifTool during unknown-extension format detection.
 pub fn is_ignored_sidecar_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -1831,26 +1838,19 @@ mod tests_json {
 #[cfg(test)]
 mod tests_provider {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
+    use crate::test_support::{script, windows_stdout_file_body};
 
     #[test]
     fn check_available_variants() {
         let dir = tempfile::tempdir().unwrap();
-        let ok = script(dir.path(), "ok.sh", "echo 13.68");
+        let ok = script(dir.path(), "ok.sh", "echo 13.68", "echo 13.68");
         assert!(ExifToolProvider::with_binary(&ok).check_available().is_ok());
-        let bad = script(dir.path(), "bad.sh", "exit 1");
+        let bad = script(dir.path(), "bad.sh", "exit 1", "exit /b 1");
         assert!(matches!(
             ExifToolProvider::with_binary(&bad).check_available(),
             Err(MetadataError::Unavailable(_))
         ));
-        let empty = script(dir.path(), "empty.sh", "true");
+        let empty = script(dir.path(), "empty.sh", "true", "exit /b 0");
         assert!(matches!(
             ExifToolProvider::with_binary(&empty).check_available(),
             Err(MetadataError::Unavailable(_))
@@ -1867,12 +1867,13 @@ mod tests_provider {
         let dir = tempfile::tempdir().unwrap();
         let capture = dir.path().join("capture.txt");
         let json = r#"[{"File:FileType":"JPEG","ExifIFD:DateTimeOriginal":"2012:09:09 07:36:11","ExifIFD:OffsetTimeOriginal":"+08:00"}]"#;
-        let body = format!(
+        let unix_body = format!(
             "printf '%s ' \"$@\" > '{}'\necho '{}'",
             capture.display(),
             json
         );
-        let bin = script(dir.path(), "meta.sh", &body);
+        let windows_body = format!("echo %* > \"{}\"\r\necho {}", capture.display(), json);
+        let bin = script(dir.path(), "meta.sh", &unix_body, &windows_body);
         let file = dir.path().join("a.jpg");
         std::fs::write(&file, b"jpeg-bytes").unwrap();
         let raw = ExifToolProvider::with_binary(&bin)
@@ -1909,14 +1910,19 @@ mod tests_provider {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.jpg");
         std::fs::write(&file, b"x").unwrap();
-        let noisy = script(dir.path(), "noisy.sh", "echo boom >&2\nexit 2");
+        let noisy = script(
+            dir.path(),
+            "noisy.sh",
+            "echo boom >&2\nexit 2",
+            "echo boom 1>&2\r\nexit /b 2",
+        );
         match ExifToolProvider::with_binary(&noisy).read_raw(&file) {
             Err(MetadataError::ProviderFailed { message, .. }) => {
                 assert!(message.contains("boom"), "{message}")
             }
             other => panic!("expected ProviderFailed, got {other:?}"),
         }
-        let quiet = script(dir.path(), "quiet.sh", "exit 3");
+        let quiet = script(dir.path(), "quiet.sh", "exit 3", "exit /b 3");
         match ExifToolProvider::with_binary(&quiet).read_raw(&file) {
             Err(MetadataError::ProviderFailed { message, .. }) => {
                 assert!(message.contains("status"), "{message}")
@@ -1930,7 +1936,7 @@ mod tests_provider {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.jpg");
         std::fs::write(&file, b"x").unwrap();
-        let junk = script(dir.path(), "junk.sh", "echo not-json");
+        let junk = script(dir.path(), "junk.sh", "echo not-json", "echo not-json");
         assert!(matches!(
             ExifToolProvider::with_binary(&junk).read_raw(&file),
             Err(MetadataError::MalformedOutput(_))
@@ -1996,7 +2002,7 @@ mod tests_provider {
 
         // ExifToolProvider delegates to extract_analysis_image: a real file
         // is decoded directly without invoking the binary at all.
-        let bin = script(dir.path(), "never-called.sh", "exit 1");
+        let bin = script(dir.path(), "never-called.sh", "exit 1", "exit /b 1");
         let got = ExifToolProvider::with_binary(&bin)
             .best_shot_image(&real_path, &raw)
             .unwrap();
@@ -2017,6 +2023,7 @@ mod tests_provider {
             dir.path(),
             "serve-preview.sh",
             &format!("cat \"{}\"", preview_path.display()),
+            &windows_stdout_file_body(&preview_path),
         );
         let junk = dir.path().join("junk.jpg");
         std::fs::write(&junk, b"not an image").unwrap();

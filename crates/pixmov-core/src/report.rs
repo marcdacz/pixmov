@@ -5,7 +5,6 @@
 //! that decide which records may be reported at a given [`LogLevel`].
 
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::{LogLevel, OperationMode};
@@ -284,17 +283,19 @@ impl BestShotRecord {
     }
 }
 
-/// Escape `path` for single-line report output (Unix).
+/// Escape `path` for single-line report output.
 ///
+/// The path is serialized with [`crate::platform_path::path_to_bytes`], so
+/// raw platform bytes (Unix OS bytes, Windows WTF-8) are handled identically.
 /// Valid UTF-8 text (including Unicode and spaces) is preserved. Backslash is
 /// escaped as `\\`, newline as `\n`, carriage return as `\r`, and tab as
 /// `\t`; other control characters (below 0x20 or 0x7f) and every invalid
 /// UTF-8 byte are escaped as `\xNN` with lowercase hex. The result is a
 /// reversible escaped representation.
 pub fn escape_path(path: &Path) -> String {
-    let bytes = path.as_os_str().as_bytes();
+    let bytes = crate::platform_path::path_to_bytes(path);
     let mut out = String::with_capacity(bytes.len());
-    let mut rest = bytes;
+    let mut rest = bytes.as_slice();
     while !rest.is_empty() {
         match std::str::from_utf8(rest) {
             Ok(valid) => {
@@ -711,7 +712,6 @@ pub fn format_report_footer(summary: &RunSummary) -> String {
 #[cfg(test)]
 mod tests_items {
     use super::*;
-    use std::ffi::OsStr;
 
     fn item(source: &str, status: ItemStatus) -> ItemRecord {
         ItemRecord {
@@ -730,11 +730,35 @@ mod tests_items {
     }
 
     #[test]
-    fn escape_path_handles_bytes_and_unicode() {
-        let p = |b: &'static [u8]| escape_path(Path::new(OsStr::from_bytes(b)));
-        assert_eq!(p(b"a/b\nc.txt"), "a/b\\nc.txt");
-        assert_eq!(p(b"bad\xffname.jpg"), "bad\\xffname.jpg");
+    fn escape_path_handles_text_and_unicode() {
+        // Valid UTF-8 text (including Unicode, spaces and newlines) is
+        // preserved or escaped identically on every platform.
+        assert_eq!(escape_path(Path::new("a/b\nc.txt")), "a/b\\nc.txt");
         assert_eq!(escape_path(Path::new("日本/café x.jpg")), "日本/café x.jpg");
+    }
+
+    #[test]
+    fn escape_path_escapes_invalid_utf8_bytes() {
+        // Paths whose platform bytes are not valid UTF-8 are escaped as
+        // \xNN. Building such a path needs a platform-specific API.
+        #[cfg(unix)]
+        {
+            // Unix paths are arbitrary byte strings.
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let p = |b: &'static [u8]| escape_path(Path::new(OsStr::from_bytes(b)));
+            assert_eq!(p(b"bad\xffname.jpg"), "bad\\xffname.jpg");
+        }
+        #[cfg(windows)]
+        {
+            // Windows paths are UTF-16; the WTF-8 bytes 0xED 0xA0 0x80
+            // reconstruct the unpaired surrogate U+D800, which re-encodes
+            // back to the same three bytes and is escaped as \xNN.
+            let path = crate::platform_path::path_from_bytes(&[
+                b'b', b'a', b'd', b'/', 0xED, 0xA0, 0x80, b'.', b'j', b'p', b'g',
+            ]);
+            assert_eq!(escape_path(&path), "bad/\\xed\\xa0\\x80.jpg");
+        }
     }
 
     #[test]

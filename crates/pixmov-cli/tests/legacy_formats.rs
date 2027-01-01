@@ -11,25 +11,13 @@
 //! duplicate. A second card holding only the `.mpg` fixture verifies its
 //! mtime-utc target on a fresh destination.
 
+mod common;
+
 use std::fs::{File, FileTimes};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-/// Path of a file inside the repository's format fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/formats")
-        .join(rel)
-}
-
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use common::{events_of, format_fixture, json_lines, run, single_event};
 
 /// The five legacy dateless fixtures copied onto the simulated camera card.
 const LEGACY_FIXTURES: [&str; 5] = [
@@ -65,7 +53,7 @@ const UNIQUE_TARGETS: [(&str, &str); 4] = [
 /// Copy the fixture `name` onto `dir` and pin its modification time to
 /// 2012-09-09 07:36:11 UTC so the fallback is deterministic.
 fn copy_fixture_pinned(name: &str, dir: &Path) {
-    std::fs::copy(fixture(name), dir.join(name)).unwrap();
+    std::fs::copy(format_fixture(name), dir.join(name)).unwrap();
     File::options()
         .write(true)
         .open(dir.join(name))
@@ -75,32 +63,6 @@ fn copy_fixture_pinned(name: &str, dir: &Path) {
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_347_176_171)),
         )
         .unwrap();
-}
-
-/// Parse every non-empty stdout line of an NDJSON stream as JSON.
-fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
-    stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON line {line:?}: {e}"))
-        })
-        .collect()
-}
-
-/// The events of an NDJSON stream whose `type` field equals `ty`.
-fn events_of<'a>(events: &'a [serde_json::Value], ty: &str) -> Vec<&'a serde_json::Value> {
-    events
-        .iter()
-        .filter(|e| e["type"].as_str() == Some(ty))
-        .collect()
-}
-
-/// The single event of an NDJSON stream whose `type` field equals `ty`.
-fn event<'a>(events: &'a [serde_json::Value], ty: &str) -> &'a serde_json::Value {
-    let mut found = events_of(events, ty);
-    assert_eq!(found.len(), 1, "expected exactly one {ty} event");
-    found.remove(0)
 }
 
 #[test]
@@ -164,7 +126,7 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
 
     // Every dateless fixture resolved via the fallback: nothing was skipped
     // for a missing date and nothing failed.
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["status"], serde_json::json!("completed"));
     assert_eq!(summary["exit_code"], serde_json::json!(0));
     assert_eq!(summary["counters"]["scanned"], serde_json::json!(5));
@@ -179,7 +141,7 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
             .unwrap_or_else(|e| panic!("missing target {target}: {e}"));
         assert_eq!(
             copied,
-            std::fs::read(fixture(name)).unwrap(),
+            std::fs::read(format_fixture(name)).unwrap(),
             "target {target} != fixture {name}"
         );
     }
@@ -187,7 +149,7 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
         assert!(card.join(name).exists(), "source {name} removed");
         assert_eq!(
             std::fs::read(card.join(name)).unwrap(),
-            std::fs::read(fixture(name)).unwrap(),
+            std::fs::read(format_fixture(name)).unwrap(),
             "source {name} changed"
         );
     }
@@ -220,14 +182,14 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
         String::from_utf8_lossy(&out.stderr)
     );
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
-    let item = event(&events, "item");
+    let item = single_event(&events, "item");
     assert_eq!(item["status"], serde_json::json!("copy"));
     assert_eq!(
         item["target"],
         serde_json::json!("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.mpg")
     );
     assert_eq!(item["provenance"], serde_json::json!("mtime-utc"));
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["counters"]["scanned"], serde_json::json!(1));
     assert_eq!(summary["counters"]["transferred"], serde_json::json!(1));
     assert_eq!(summary["counters"]["missing_date"], serde_json::json!(0));
@@ -237,12 +199,12 @@ fn legacy_dateless_formats_use_mtime_utc_fallback() {
         .unwrap_or_else(|e| panic!("missing .mpg target: {e}"));
     assert_eq!(
         copied,
-        std::fs::read(fixture("video_mpeg.mpg")).unwrap(),
+        std::fs::read(format_fixture("video_mpeg.mpg")).unwrap(),
         "target != fixture video_mpeg.mpg"
     );
     assert_eq!(
         std::fs::read(card2.join("video_mpeg.mpg")).unwrap(),
-        std::fs::read(fixture("video_mpeg.mpg")).unwrap(),
+        std::fs::read(format_fixture("video_mpeg.mpg")).unwrap(),
         "source video_mpeg.mpg changed"
     );
 }

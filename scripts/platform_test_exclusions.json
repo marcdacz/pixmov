@@ -1,0 +1,66 @@
+{
+  "expected_counts": {
+    "unix": 502,
+    "windows": 501
+  },
+  "exclusions": [
+    {
+      "platform": "unix",
+      "test": "platform_path::tests::unix_raw_bytes_roundtrip",
+      "reason": "Unix arbitrary byte path roundtrip; Windows equivalent is windows_wtf8_path_roundtrip"
+    },
+    {
+      "platform": "windows",
+      "test": "platform_path::tests::windows_wtf8_path_roundtrip",
+      "reason": "Windows UTF-16/WTF-8 path roundtrip; Unix equivalent is unix_raw_bytes_roundtrip"
+    },
+    {
+      "platform": "unix",
+      "test": "unix::sigint_during_startup_metadata_check_reports_early_cancellation",
+      "reason": "POSIX SIGINT with sh shim; Windows equivalent is the Ctrl-Break test"
+    },
+    {
+      "platform": "unix",
+      "test": "unix::sigint_while_metadata_subprocess_active_exits_130_cleans_stages_and_retries",
+      "reason": "POSIX SIGINT with sh shim; Windows equivalent is the Ctrl-Break test"
+    },
+    {
+      "platform": "windows",
+      "test": "windows::ctrl_break_during_import_exits_130_cleans_stages_and_retries",
+      "reason": "Windows console CTRL_BREAK_EVENT equivalent of the Unix SIGINT tests"
+    }
+  ],
+  "required_tests": [
+    "platform_path::tests::portable_relative_path_normalizes_separators",
+    "index::tests_state::lock_contention_error_detection",
+    "scan::tests_source::signature_rejects_non_files",
+    "scan::tests_source::scan_source_sorts_and_classifies",
+    "scan::tests_destination::scan_destination_indexes_media_and_excludes_reserved_and_links",
+    "duplicate::tests_helpers::verify_match_strict_non_regular_candidate_errors",
+    "engine::tests_move::move_delete_failure_keeps_copy_and_reports_error",
+    "engine::tests_clean_duplicates::clean_source_duplicates_delete_failure_keeps_source_and_reports_error",
+    "engine::tests_clean_duplicates::verify_remove_unreadable_parent_reports_sync_failure",
+    "engine::tests_run_errors::destination_inventory_incomplete_aborts",
+    "tui::run::tests::test_backend_render_loop_shows_dashboard_and_completion",
+    "tui::run::tests::test_backend_render_loop_shows_interruption_and_restores_terminal",
+    "lock_contention_blocks_second_writer_then_releases",
+    "failure_variant_and_retry",
+    "failure_all_levels",
+    "move_delete_failure_exits_partial_and_keeps_source",
+    "worked_scenario_real_rerun_and_dry_run",
+    "default_mtime_fallback_and_skip_opt_out",
+    "scan::tests_source::scan_source_skips_os_sidecars_and_junk",
+    "scan::tests_destination::scan_destination_skips_os_sidecars_and_junk",
+    "transfer::tests_primitives::publish_by_exclusive_copy_no_replace_and_preserves_mtime",
+    "tests_help_options::resolve_options_inplace_config_and_cli",
+    "config::tests::parse_config_inplace",
+    "config::tests::parse_config_inplace_non_boolean",
+    "config::tests::resolve_inplace_follows_config_without_override",
+    "config::tests::resolve_inplace_override_beats_config",
+    "engine::tests_publication_collision::inplace_copy_move_and_collision_work_directly",
+    "transfer::tests_pipeline::copy_inplace_changed_or_missing_source_errors_without_target",
+    "transfer::tests_pipeline::copy_inplace_existing_target_not_overwritten",
+    "transfer::tests_pipeline::copy_inplace_preflight_mismatch_removes_partial_target",
+    "transfer::tests_pipeline::copy_inplace_writes_directly_verifies_and_preserves_mtime"
+  ]
+}

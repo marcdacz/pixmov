@@ -1,31 +1,19 @@
 //! Contract tests for the compiled `pixmov` binary: help and version output
-//! without exiftool on PATH, invalid-argument and invalid-root exits, and the
-//! empty-source plus log-file rules.
+//! without exiftool on PATH, invalid-argument and invalid-root exits, the
+//! empty-source plus log-file rules, and strict duplicate verification.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use std::fs;
+use std::path::PathBuf;
+use std::process::Output;
 
-/// Borrow a path's string form for argument lists.
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
-}
+use common::{format_fixture, json_lines, media_snapshot, run, run_with_env, s};
 
 #[test]
 fn help_and_version_work_without_exiftool() {
     for flag in ["--help", "-h"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_pixmov"))
-            .arg(flag)
-            .env("PATH", "")
-            .output()
-            .unwrap();
+        let out = run_with_env(&[flag], &[("PATH", "")]);
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -61,11 +49,7 @@ fn help_and_version_work_without_exiftool() {
         }
     }
     for flag in ["--version", "-V"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_pixmov"))
-            .arg(flag)
-            .env("PATH", "")
-            .output()
-            .unwrap();
+        let out = run_with_env(&[flag], &[("PATH", "")]);
         assert_eq!(out.status.code(), Some(0), "{flag} failed");
         assert!(String::from_utf8_lossy(&out.stdout).contains("pixmov 0.1.0"));
     }
@@ -238,4 +222,80 @@ fn empty_source_creates_destination_dirs_and_log_rules() {
     );
     assert!(events2.is_dir());
     assert!(outjpg.exists());
+}
+
+/// Assert one rerun reports the expected duplicate item, start and summary.
+fn assert_duplicate_rerun(
+    out: &Output,
+    expected_source: &str,
+    expected_existing: &str,
+    expected_strict_bytes: u64,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(out.stderr.is_empty(), "stderr: {stderr}");
+    let events = json_lines(&String::from_utf8_lossy(&out.stdout));
+    let starts: Vec<_> = events.iter().filter(|e| e["type"] == "start").collect();
+    let summaries: Vec<_> = events.iter().filter(|e| e["type"] == "summary").collect();
+    let items: Vec<_> = events.iter().filter(|e| e["type"] == "item").collect();
+    assert_eq!(starts.len(), 1, "events: {events:?}");
+    assert_eq!(summaries.len(), 1, "events: {events:?}");
+    assert_eq!(items.len(), 1, "events: {events:?}");
+    assert_eq!(events.first().unwrap()["type"], "start");
+    assert_eq!(events.last().unwrap()["type"], "summary");
+
+    let item = items[0];
+    assert_eq!(item["source"], serde_json::json!(expected_source));
+    assert_eq!(item["status"], serde_json::json!("duplicate"));
+    assert_eq!(item["existing"], serde_json::json!(expected_existing));
+
+    let summary = summaries[0];
+    assert_eq!(summary["status"], serde_json::json!("completed"));
+    assert_eq!(summary["exit_code"], serde_json::json!(0));
+    assert_eq!(summary["counters"]["scanned"], serde_json::json!(1));
+    assert_eq!(summary["counters"]["transferred"], serde_json::json!(0));
+    assert_eq!(summary["counters"]["duplicates"], serde_json::json!(1));
+    assert_eq!(
+        summary["diagnostics"]["strict_compare_bytes_read"],
+        serde_json::json!(expected_strict_bytes)
+    );
+}
+
+#[test]
+fn verify_duplicates_strict_comparison_through_cli() {
+    let fixture = format_fixture("photo_exif.jpg");
+    let fixture_bytes = fs::read(&fixture).unwrap();
+    let fixture_size = fixture_bytes.len() as u64;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let src = root.join("card");
+    fs::create_dir(&src).unwrap();
+    let source = src.join("photo_exif.jpg");
+    fs::write(&source, &fixture_bytes).unwrap();
+    let dest = root.join("Events");
+
+    let out = run(&[s(&src), s(&dest)]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(out.stderr.is_empty(), "stderr: {stderr}");
+    let dest_media = media_snapshot(&dest).unwrap();
+    assert_eq!(dest_media.len(), 1, "destination media: {dest_media:?}");
+    let (expected_target, imported_bytes) = dest_media.iter().next().unwrap();
+    assert_eq!(imported_bytes, &fixture_bytes);
+
+    // Rerun with JSON output: default mode must not read comparison bytes.
+    let out = run(&[s(&src), s(&dest), "--output", "json"]);
+    assert_duplicate_rerun(&out, "photo_exif.jpg", expected_target, 0);
+    assert_eq!(fs::read(&source).unwrap(), fixture_bytes);
+    assert_eq!(media_snapshot(&dest).unwrap(), dest_media);
+    assert!(
+        fixture_size > 0,
+        "fixture must be non-empty for strict comparison"
+    );
+
+    // Same rerun with strict duplicate verification reads the whole fixture.
+    let out = run(&[s(&src), s(&dest), "--output", "json", "--verify-duplicates"]);
+    assert_duplicate_rerun(&out, "photo_exif.jpg", expected_target, fixture_size);
+    assert_eq!(fs::read(&source).unwrap(), fixture_bytes);
+    assert_eq!(media_snapshot(&dest).unwrap(), dest_media);
 }

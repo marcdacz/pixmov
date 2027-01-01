@@ -30,6 +30,20 @@ pub struct FileSignature {
 
 impl FileSignature {
     /// Build a signature from filesystem metadata.
+    ///
+    /// On Unix this reads the full identity (device and inode) together with
+    /// both the modification and change times. On Windows, bare [`Metadata`]
+    /// does not expose the volume serial number or file index (those are
+    /// nightly-only in std), so `device_id` and `file_id` are set to 0;
+    /// callers that need the real Windows identity use
+    /// [`signature_of_regular_file`], which queries `GetFileInformationByHandle`.
+    ///
+    /// Windows FILETIME values (100 ns intervals since 1601-01-01 UTC) are
+    /// converted to Unix seconds/nanoseconds with an offset of 11644473600
+    /// seconds. The last write time maps to mtime; the creation time stands in
+    /// for ctime (Windows has no distinct change time, so the creation time is
+    /// the closest platform marker).
+    #[cfg(unix)]
     pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -40,6 +54,28 @@ impl FileSignature {
             mtime_nsec: meta.mtime_nsec(),
             ctime_sec: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    /// Build a signature from filesystem metadata (Windows).
+    ///
+    /// See the Unix variant for the FILETIME conversion and the creation-time
+    /// ctime marker. `device_id` and `file_id` are 0 because stable `Metadata`
+    /// cannot provide them; use [`signature_of_regular_file`] for the real
+    /// identity.
+    #[cfg(windows)]
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        let (mtime_sec, mtime_nsec) = filetime_to_unix(meta.last_write_time());
+        let (ctime_sec, ctime_nsec) = filetime_to_unix(meta.creation_time());
+        Self {
+            size_bytes: meta.file_size(),
+            device_id: 0,
+            file_id: 0,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
         }
     }
 
@@ -68,6 +104,11 @@ impl FileSignature {
 ///
 /// Symlinks are not followed: [`std::fs::symlink_metadata`] is used, and any
 /// non-file entry yields an [`std::io::ErrorKind::InvalidInput`] error.
+///
+/// On Windows the device and file identity are additionally acquired by
+/// opening the file and querying `GetFileInformationByHandle`, because bare
+/// `Metadata` does not expose them. If that query fails an I/O error is
+/// returned; the path is never substituted for the identity.
 pub fn signature_of_regular_file(path: &Path) -> std::io::Result<FileSignature> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -76,7 +117,51 @@ pub fn signature_of_regular_file(path: &Path) -> std::io::Result<FileSignature> 
             "not a regular file",
         ));
     }
-    Ok(FileSignature::from_metadata(&meta))
+    #[cfg(windows)]
+    {
+        // The symlink_metadata check above established this is a regular file
+        // (not a symlink), so open it to query the handle for real identity.
+        let mut signature = FileSignature::from_metadata(&meta);
+        let file = std::fs::File::open(path)?;
+        let (device_id, file_id) = windows_file_identity(&file)?;
+        signature.device_id = device_id;
+        signature.file_id = file_id;
+        Ok(signature)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(FileSignature::from_metadata(&meta))
+    }
+}
+
+/// Query the Windows volume serial number and file index for `file` via
+/// `GetFileInformationByHandle`, returning `(device_id, file_id)`.
+#[cfg(windows)]
+fn windows_file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let handle = file.as_raw_handle();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let device_id = u64::from(info.dwVolumeSerialNumber);
+    let file_id = ((info.nFileIndexHigh as u64) << 32) | u64::from(info.nFileIndexLow);
+    Ok((device_id, file_id))
+}
+
+/// Convert a Windows FILETIME (100 ns intervals since 1601-01-01 UTC) to Unix
+/// `(seconds, nanoseconds)`. The Unix epoch is 11644473600 seconds after the
+/// FILETIME epoch.
+#[cfg(windows)]
+fn filetime_to_unix(value: u64) -> (i64, i64) {
+    const OFFSET_SECS: i64 = 11_644_473_600;
+    let secs = (value / 10_000_000) as i64 - OFFSET_SECS;
+    let nsecs = ((value % 10_000_000) * 100) as i64;
+    (secs, nsecs)
 }
 
 /// Classification of a file found in the source tree.
@@ -123,8 +208,10 @@ pub struct DestinationEntry {
 ///
 /// Symlinks are never followed: a symlinked entry is recorded as
 /// [`SourceEntryKind::Special`] and the walk does not descend into it.
-/// Directories are not counted as entries. Traversal failures (permission
-/// errors, unusable directories) are recorded in
+/// Directories are not counted as entries. Regular files whose names are
+/// obvious OS sidecars/junk (AppleDouble `._*`, `.DS_Store`, `Thumbs.db`,
+/// `desktop.ini`, `.localized`) are skipped and never become entries. Traversal
+/// failures (permission errors, unusable directories) are recorded in
 /// [`SourceInventory::traversal_errors`] and do not abort the walk; remaining
 /// entries are still processed. Entries are sorted ascending by the native
 /// bytes of their relative path.
@@ -143,11 +230,19 @@ pub fn scan_source(root: &std::path::Path) -> SourceInventory {
         if file_type.is_dir() {
             continue;
         }
-        let relative_path = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or_else(|_| entry.path())
-            .to_path_buf();
+        // Obvious OS sidecar/junk names (AppleDouble `._*`, `.DS_Store`,
+        // `Thumbs.db`, `desktop.ini`, `.localized`) are never source entries.
+        // Symlinks and other special files keep their existing behavior.
+        if file_type.is_file() && crate::metadata::is_ignored_sidecar_name(entry.path()) {
+            continue;
+        }
+        let relative_path = crate::platform_path::portable_relative_path(
+            entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or_else(|_| entry.path())
+                .to_path_buf(),
+        );
         let kind = if file_type.is_file() {
             match crate::metadata::classify_path(entry.path()) {
                 Some(k) => SourceEntryKind::Media(k),
@@ -162,13 +257,11 @@ pub fn scan_source(root: &std::path::Path) -> SourceInventory {
         });
     }
 
-    use std::os::unix::ffi::OsStrExt;
-    inventory.entries.sort_by(|a, b| {
-        a.relative_path
-            .as_os_str()
-            .as_bytes()
-            .cmp(b.relative_path.as_os_str().as_bytes())
-    });
+    // Sort ascending by the native bytes of the relative path (Unix OS bytes,
+    // Windows WTF-8), matching the previous Unix byte-order comparison.
+    inventory
+        .entries
+        .sort_by_key(|e| crate::platform_path::path_to_bytes(&e.relative_path));
     inventory
 }
 
@@ -176,8 +269,10 @@ pub fn scan_source(root: &std::path::Path) -> SourceInventory {
 ///
 /// Symlinks are never followed and special entries are ignored; directories
 /// are not counted. The reserved top-level `.pixmov` directory (case-insensitive)
-/// is excluded and never traversed. Traversal and stat failures are collected
-/// as human-readable strings; if any occur, the whole scan returns
+/// is excluded and never traversed. Regular files whose names are obvious OS
+/// sidecars/junk (AppleDouble `._*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+/// `.localized`) are skipped and never indexed. Traversal and stat failures are
+/// collected as human-readable strings; if any occur, the whole scan returns
 /// `Err` with them and the partial entries are discarded.
 pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>, Vec<String>> {
     let mut entries: Vec<DestinationEntry> = Vec::new();
@@ -207,22 +302,35 @@ pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>,
         if !entry.file_type().is_file() {
             continue;
         }
+        // Obvious OS sidecar/junk names (AppleDouble `._*` including
+        // `._photo.jpg`, `.DS_Store`, `Thumbs.db`, `desktop.ini`,
+        // `.localized`) are never indexed as destination media.
+        if crate::metadata::is_ignored_sidecar_name(entry.path()) {
+            continue;
+        }
         if crate::metadata::classify_path(entry.path()).is_none() {
             continue;
         }
-        let signature = match std::fs::symlink_metadata(entry.path()) {
-            Ok(meta) if meta.file_type().is_file() => FileSignature::from_metadata(&meta),
-            Ok(_) => continue,
+        // Use the path-aware signature function so the Windows device/file
+        // identity is populated (via GetFileInformationByHandle); on Unix this
+        // is equivalent to the previous symlink_metadata + from_metadata path.
+        let signature = match signature_of_regular_file(entry.path()) {
+            Ok(sig) => sig,
+            // Not a regular file (e.g. raced away or a special entry): skip,
+            // matching the previous symlink_metadata behavior.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
             Err(e) => {
                 errors.push(format!("{}: {}", entry.path().display(), e));
                 continue;
             }
         };
-        let relative_path = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or_else(|_| entry.path())
-            .to_path_buf();
+        let relative_path = crate::platform_path::portable_relative_path(
+            entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or_else(|_| entry.path())
+                .to_path_buf(),
+        );
         entries.push(DestinationEntry {
             relative_path,
             signature,
@@ -232,13 +340,9 @@ pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>,
     if !errors.is_empty() {
         return Err(errors);
     }
-    use std::os::unix::ffi::OsStrExt;
-    entries.sort_by(|a, b| {
-        a.relative_path
-            .as_os_str()
-            .as_bytes()
-            .cmp(b.relative_path.as_os_str().as_bytes())
-    });
+    // Sort ascending by the native bytes of the relative path (Unix OS bytes,
+    // Windows WTF-8), matching the previous Unix byte-order comparison.
+    entries.sort_by_key(|e| crate::platform_path::path_to_bytes(&e.relative_path));
     Ok(entries)
 }
 
@@ -246,8 +350,8 @@ pub fn scan_destination(root: &std::path::Path) -> Result<Vec<DestinationEntry>,
 mod tests_source {
     use super::*;
     use crate::metadata::MediaKind;
+    use crate::test_support::{symlink_dir, symlink_file, unreadable_dir};
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
     use tempfile::tempdir;
 
     fn sig(mtime_sec: i64, mtime_nsec: i64) -> FileSignature {
@@ -289,10 +393,11 @@ mod tests_source {
         let dir = tempdir().unwrap();
         assert!(signature_of_regular_file(dir.path()).is_err());
         assert!(signature_of_regular_file(&dir.path().join("missing")).is_err());
+        // Symlinks are never regular files, on any platform.
         let target = dir.path().join("target");
         fs::write(&target, b"x").unwrap();
         let link = dir.path().join("link");
-        symlink(&target, &link).unwrap();
+        symlink_file(&target, &link);
         assert!(signature_of_regular_file(&link).is_err());
     }
 
@@ -307,8 +412,8 @@ mod tests_source {
         fs::write(root.join("b/z.jpg"), b"p").unwrap();
         fs::write(root.join("notes.txt"), b"n").unwrap();
         fs::write(root.join("sub/inner.tiff"), b"t").unwrap();
-        symlink("upper.MP4", root.join("a/link.jpg")).unwrap();
-        symlink(".", root.join("loop")).unwrap();
+        symlink_file(&root.join("a/upper.MP4"), &root.join("a/link.jpg"));
+        symlink_dir(root, &root.join("loop"));
         let inv = scan_source(root);
         assert!(
             inv.traversal_errors.is_empty(),
@@ -341,9 +446,9 @@ mod tests_source {
         fs::write(root.join("locked/x.jpg"), b"x").unwrap();
         fs::write(root.join("ok.jpg"), b"o").unwrap();
         let locked = root.join("locked");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_dir(&locked);
         let inv = scan_source(root);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         assert!(!inv.traversal_errors.is_empty());
         assert!(inv
             .entries
@@ -359,13 +464,38 @@ mod tests_source {
         assert!(inv.entries.is_empty());
         assert!(inv.traversal_errors.is_empty());
     }
+
+    #[test]
+    fn scan_source_skips_os_sidecars_and_junk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.jpg"), b"jpg").unwrap();
+        fs::write(root.join("._a.jpg"), b"sidecar").unwrap();
+        fs::write(root.join(".DS_Store"), b"junk").unwrap();
+        fs::write(root.join("Thumbs.db"), b"junk").unwrap();
+        let inv = scan_source(root);
+        assert!(
+            inv.traversal_errors.is_empty(),
+            "{:?}",
+            inv.traversal_errors
+        );
+        let got: Vec<(&str, SourceEntryKind)> = inv
+            .entries
+            .iter()
+            .map(|e| (e.relative_path.to_str().unwrap(), e.kind.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("a.jpg", SourceEntryKind::Media(MediaKind::Photo))]
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests_destination {
     use super::*;
+    use crate::test_support::{symlink_dir, symlink_file, unreadable_dir};
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
     use tempfile::tempdir;
 
     #[test]
@@ -378,8 +508,9 @@ mod tests_destination {
         fs::write(root.join("b/z.JPG"), b"zzz").unwrap();
         fs::write(root.join("a/x.mov"), b"mov").unwrap();
         fs::write(root.join("notes.txt"), b"n").unwrap();
-        symlink("b/z.JPG", root.join("link.jpg")).unwrap();
-        symlink("a", root.join("linkdir")).unwrap();
+        // Symlinked entries are excluded on every platform.
+        symlink_file(&root.join("b/z.JPG"), &root.join("link.jpg"));
+        symlink_dir(&root.join("a"), &root.join("linkdir"));
         fs::write(root.join(".pixmov/evil.jpg"), b"evil").unwrap();
         fs::write(root.join(".pixmov/sub/other.mp4"), b"other").unwrap();
         let entries = scan_destination(root).unwrap();
@@ -408,9 +539,9 @@ mod tests_destination {
         fs::write(root.join("locked/a.jpg"), b"a").unwrap();
         fs::write(root.join("ok.jpg"), b"o").unwrap();
         let locked = root.join("locked");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = unreadable_dir(&locked);
         let result = scan_destination(root);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(guard);
         assert!(result.is_err());
         assert!(!result.unwrap_err().is_empty());
     }
@@ -420,5 +551,18 @@ mod tests_destination {
         let dir = tempdir().unwrap();
         let entries = scan_destination(dir.path()).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn scan_destination_skips_os_sidecars_and_junk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.jpg"), b"jpg").unwrap();
+        fs::write(root.join("._a.jpg"), b"sidecar").unwrap();
+        fs::write(root.join("._.pixmov"), b"sidecar").unwrap();
+        fs::write(root.join(".DS_Store"), b"junk").unwrap();
+        let entries = scan_destination(root).unwrap();
+        let rels: Vec<&Path> = entries.iter().map(|e| e.relative_path.as_path()).collect();
+        assert_eq!(rels, vec![Path::new("a.jpg")]);
     }
 }

@@ -2,101 +2,9 @@
 //! worked-import fixtures, a rerun over the populated destination, and a dry run over
 //! a fresh fixture, all driven through the compiled `pixmov` binary.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
 
-/// Path of a file or directory inside the repository's worked-import fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures")
-        .join(rel)
-}
-
-/// Recursively copy `src` into `dst`, creating directories as needed.
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        // Skip macOS Finder metadata: it is not fixture content and would
-        // otherwise appear as an extra unsupported entry.
-        if entry.file_name() == ".DS_Store" {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-/// Copy the worked-import card and Events fixtures into a fresh tempdir; returns
-/// (TempDir, card, events, tempdir root). Keep the TempDir alive.
-fn fresh_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().to_path_buf();
-    let card = root.join("card");
-    let events = root.join("Events");
-    copy_tree(&fixture("worked_import/card"), &card);
-    copy_tree(&fixture("worked_import/Events"), &events);
-    (temp, card, events, root)
-}
-
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-/// Snapshot `dir` as relative file paths mapped to their bytes; empty when
-/// the directory does not exist.
-fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    let mut map = BTreeMap::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries {
-            let entry = entry.unwrap();
-            let rel = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_dir() {
-                for (key, bytes) in snapshot(&entry.path()) {
-                    map.insert(format!("{rel}/{key}"), bytes);
-                }
-            } else {
-                map.insert(rel, std::fs::read(entry.path()).unwrap());
-            }
-        }
-    }
-    map
-}
-
-/// Whether the destination carries pixmov state (the reserved `.pixmov` dir).
-fn workdir_has_state(dest: &Path) -> bool {
-    dest.join(".pixmov").exists()
-}
-
-/// Assert every needle occurs in `text`.
-fn assert_all(text: &str, needles: &[&str], what: &str) {
-    for needle in needles {
-        assert!(text.contains(needle), "{what} missing {needle:?}");
-    }
-}
-
-/// Assert every needle occurs in `text` at a strictly increasing position.
-fn assert_ordered(text: &str, needles: &[&str], what: &str) {
-    let mut prev = None;
-    for needle in needles {
-        let pos = text
-            .find(needle)
-            .unwrap_or_else(|| panic!("{what} missing {needle:?}"));
-        if let Some(p) = prev {
-            assert!(pos > p, "{what}: {needle:?} out of order");
-        }
-        prev = Some(pos);
-    }
-}
+use common::{assert_all, assert_ordered, fresh_worked_fixture, run, snapshot, workdir_has_state};
 
 /// Default-template target folder for the fixture capture date
 /// (2012-09-09 07:36:11).
@@ -144,9 +52,9 @@ const RUN1_SUMMARY: [&str; 5] = [
 #[test]
 fn worked_scenario_real_rerun_and_dry_run() {
     // 1. Real run over fresh fixture copies.
-    let (_root, card, events, tmp) = fresh_fixture();
-    let source_before = snapshot(&card);
-    let dest_before = snapshot(&events);
+    let (_root, card, events, tmp) = fresh_worked_fixture();
+    let source_before = snapshot(&card).unwrap();
+    let dest_before = snapshot(&events).unwrap();
     let log1 = tmp.join("run1.log");
     let (card_str, events_str, log1_str) = (
         card.to_str().unwrap(),
@@ -214,11 +122,11 @@ fn worked_scenario_real_rerun_and_dry_run() {
         );
     }
     assert_eq!(
-        snapshot(&events)["misc/archived.mp4"],
+        snapshot(&events).unwrap()["misc/archived.mp4"],
         dest_before["misc/archived.mp4"]
     );
     assert_eq!(
-        snapshot(&card),
+        snapshot(&card).unwrap(),
         source_before,
         "source tree must stay untouched"
     );
@@ -226,7 +134,7 @@ fn worked_scenario_real_rerun_and_dry_run() {
         events.join(".pixmov/index.sqlite3").exists(),
         "index missing after real run"
     );
-    let after = snapshot(&events);
+    let after = snapshot(&events).unwrap();
     assert_eq!(
         after.keys().filter(|k| !k.starts_with(".pixmov")).count(),
         4
@@ -268,7 +176,7 @@ fn worked_scenario_real_rerun_and_dry_run() {
         &RUN2_SKIPS,
         "run 2 log",
     );
-    let after2 = snapshot(&events);
+    let after2 = snapshot(&events).unwrap();
     assert_eq!(
         after2.keys().filter(|k| !k.starts_with(".pixmov")).count(),
         4
@@ -276,8 +184,8 @@ fn worked_scenario_real_rerun_and_dry_run() {
     assert_eq!(after2, after, "rerun must not change destination contents");
 
     // 3. Dry run over a fresh fixture: plans only, writes nothing.
-    let (_root2, card2, events2, tmp2) = fresh_fixture();
-    let before = snapshot(&events2);
+    let (_root2, card2, events2, tmp2) = fresh_worked_fixture();
+    let before = snapshot(&events2).unwrap();
     let logd = tmp2.join("dry.log");
     let out = run(&[
         card2.to_str().unwrap(),
@@ -308,7 +216,7 @@ fn worked_scenario_real_rerun_and_dry_run() {
     );
     assert_ordered(&stdout, &DRY_ITEMS, "dry run stdout");
     assert_eq!(
-        snapshot(&events2),
+        snapshot(&events2).unwrap(),
         before,
         "dry run must not write to the destination"
     );

@@ -3,32 +3,19 @@
 //! effects, and a corrupt fingerprint index requires an explicit
 //! `--rebuild-index` that backs the corrupt file up instead of deleting it.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
+use common::{format_fixture, run};
 use pixmov_core::index::acquire_lock;
-
-/// Path of a file inside the repository's format fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/formats")
-        .join(rel)
-}
-
-/// Run the pixmov binary with the given arguments.
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
 
 /// Create `root/card` holding the standard fixture photo; returns the card path.
 fn setup_card(root: &Path) -> PathBuf {
     let card = root.join("card");
     fs::create_dir_all(&card).unwrap();
-    fs::copy(fixture("photo_exif.jpg"), card.join("a.jpg")).unwrap();
+    fs::copy(format_fixture("photo_exif.jpg"), card.join("a.jpg")).unwrap();
     card
 }
 

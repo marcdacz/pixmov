@@ -21,3 +21,6 @@ serde_json = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 pixmov-core = { path = "../pixmov-core" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }

@@ -31,8 +31,10 @@
 - **`ERROR ... [METADATA_FAILED]` / `[INVALID_MEDIA]`**: ExifTool could not
   read the file or reported a type that disagrees with its extension. With the
   default `reclassify = true`, supported media with wrong extensions are
-  corrected automatically and AppleDouble/MacOS sidecars are skipped as
-  unsupported; `--no-reclassify` restores strict `INVALID_MEDIA` errors.
+  corrected automatically and AppleDouble/MacOS sidecars and obvious junk
+  names (`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`, `.localized`) are
+  ignored and skipped during scanning; `--no-reclassify` restores strict
+  `INVALID_MEDIA` errors.
   Empty/corrupt files still report `METADATA_FAILED`. Check the file is intact;
   corrupt media is reported per item while other files continue.
 - **`ERROR ... [SOURCE_CHANGED]` / `[CANDIDATE_CHANGED]`**: a source or

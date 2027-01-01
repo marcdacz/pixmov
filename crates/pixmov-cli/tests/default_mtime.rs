@@ -3,40 +3,45 @@
 //! interprets the mtime as local wall time, `mtime-utc` as UTC, and
 //! "--missing-date skip" opts out of the fallback entirely.
 
+mod common;
+
 use std::fs::{File, FileTimes};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-/// Path of a file inside the repository's worked-import fixture tree.
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures")
-        .join(rel)
+use common::{media_count, run_with_env, worked_fixture};
+
+/// Expected destination path (below the date root) for the default local-mtime
+/// policy on an mtime of 1_400_000_000. On Unix, `TZ=Australia/Melbourne` is
+/// honored, so the expectation is fixed: 2014-05-14 02:53:20 (AEST, +10).
+#[cfg(not(windows))]
+fn expected_local_target() -> String {
+    "2014/05_May/2014-05-14/2014-05-14 02.53.20.png".to_string()
 }
 
-/// Run the pixmov binary with the given arguments in the given timezone.
-fn run_tz(args: &[&str], tz: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .env("TZ", tz)
-        .output()
-        .unwrap()
-}
+/// On Windows, `chrono::Local` uses the native system timezone and ignores
+/// `TZ`, so compute the expected target the same way the CLI does.
+#[cfg(windows)]
+fn expected_local_target() -> String {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
 
-/// Count media files under `dir`, recursively, excluding `.pixmov` state.
-fn media_count(dir: &Path) -> usize {
-    let mut count = 0;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.file_name().unwrap() == ".pixmov" {
-                continue;
-            }
-            count += if path.is_dir() { media_count(&path) } else { 1 };
-        }
-    }
-    count
+    const MONTH_ABBRS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let dt = Local
+        .timestamp_opt(1_400_000_000, 0)
+        .single()
+        .expect("valid local timestamp");
+    let year = dt.format("%Y").to_string();
+    let month = dt.format("%m").to_string();
+    let day = dt.format("%d").to_string();
+    let month_abbr = MONTH_ABBRS[(dt.month().clamp(1, 12) - 1) as usize];
+    format!(
+        "{year}/{month}_{month_abbr}/{year}-{month}-{day}/{year}-{month}-{day} {:02}.{:02}.{:02}.png",
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
 }
 
 #[test]
@@ -48,7 +53,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
     // A textured PNG without capture metadata, pinned to 2014-05-13 16:53:20
     // UTC, which is 2014-05-14 02:53:20 in Australia/Melbourne (AEST, +10).
     let unknown = source.join("unknown.png");
-    std::fs::copy(fixture("worked_import/card/unknown.png"), &unknown).unwrap();
+    std::fs::copy(worked_fixture("worked_import/card/unknown.png"), &unknown).unwrap();
     let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
     File::options()
         .write(true)
@@ -61,11 +66,13 @@ fn default_mtime_fallback_and_skip_opt_out() {
     const TZ: &str = "Australia/Melbourne";
 
     // 1. Default policy: the undated file imports via the local-time mtime
-    //    fallback.
+    //    fallback. On Unix that is the fixed Melbourne time below; on Windows
+    //    it is whatever the native system timezone produces for that mtime.
+    let expected_local_target = expected_local_target();
     let dest = root.join("Events");
-    let out = run_tz(
+    let out = run_with_env(
         &[source_str, dest.to_str().unwrap(), "--log-file", log_str],
-        TZ,
+        &[("TZ", TZ)],
     );
     assert_eq!(
         out.status.code(),
@@ -74,8 +81,9 @@ fn default_mtime_fallback_and_skip_opt_out() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let copy_needle = format!("COPY unknown.png -> {expected_local_target} [mtime-local]");
     for needle in [
-        "COPY unknown.png -> 2014/05_May/2014-05-14/2014-05-14 02.53.20.png [mtime-local]",
+        copy_needle.as_str(),
         "Scanned: 1  Transferred: 1  Would transfer: 0",
         "Missing date: 0",
     ] {
@@ -84,7 +92,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
             "run 1 missing {needle:?}:\n{stdout}"
         );
     }
-    let target = dest.join("2014/05_May/2014-05-14/2014-05-14 02.53.20.png");
+    let target = dest.join(&expected_local_target);
     assert_eq!(
         std::fs::read(&target).unwrap(),
         std::fs::read(&unknown).unwrap()
@@ -92,14 +100,14 @@ fn default_mtime_fallback_and_skip_opt_out() {
 
     // 2. "--missing-date mtime-utc" interprets the mtime as UTC.
     let dest2 = root.join("EventsUtc");
-    let out = run_tz(
+    let out = run_with_env(
         &[
             source_str,
             dest2.to_str().unwrap(),
             "--missing-date",
             "mtime-utc",
         ],
-        TZ,
+        &[("TZ", TZ)],
     );
     assert_eq!(
         out.status.code(),
@@ -125,14 +133,14 @@ fn default_mtime_fallback_and_skip_opt_out() {
 
     // 3. Explicit opt-out: "--missing-date skip" skips the undated file.
     let dest3 = root.join("EventsSkip");
-    let out = run_tz(
+    let out = run_with_env(
         &[
             source_str,
             dest3.to_str().unwrap(),
             "--missing-date",
             "skip",
         ],
-        TZ,
+        &[("TZ", TZ)],
     );
     assert_eq!(
         out.status.code(),
@@ -150,5 +158,7 @@ fn default_mtime_fallback_and_skip_opt_out() {
             "run 3 missing {needle:?}:\n{stdout}"
         );
     }
-    assert_eq!(media_count(&dest3), 0);
+    if dest3.exists() {
+        assert_eq!(media_count(&dest3).unwrap(), 0);
+    }
 }

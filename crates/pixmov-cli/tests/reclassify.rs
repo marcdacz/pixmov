@@ -3,48 +3,12 @@
 //! sidecars, and `--no-reclassify` strict behavior through the real binary
 //! and ExifTool.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
 
-fn fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/formats")
-        .join(rel)
-}
-
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pixmov"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
-    stdout
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON line {line:?}: {e}"))
-        })
-        .collect()
-}
-
-fn event<'a>(events: &'a [serde_json::Value], ty: &str) -> &'a serde_json::Value {
-    let mut found: Vec<_> = events
-        .iter()
-        .filter(|e| e["type"].as_str() == Some(ty))
-        .collect();
-    assert_eq!(found.len(), 1, "expected one {ty} event");
-    found.remove(0)
-}
-
-fn item<'a>(events: &'a [serde_json::Value], source: &str) -> &'a serde_json::Value {
-    events
-        .iter()
-        .find(|e| e["type"].as_str() == Some("item") && e["source"].as_str() == Some(source))
-        .unwrap_or_else(|| panic!("missing item event for {source}"))
-}
+use common::{find_item_by_source, format_fixture, json_lines, run, single_event};
 
 fn write_apple_double(path: &Path) {
     let mut bytes = vec![0u8; 4096];
@@ -57,12 +21,16 @@ fn write_apple_double(path: &Path) {
 /// unsupported and empty files.
 fn make_card(card: &Path) {
     std::fs::create_dir_all(card).unwrap();
-    std::fs::copy(fixture("photo_exif.tif"), card.join("tiff_as.jpg")).unwrap();
-    std::fs::copy(fixture("photo_exif.png"), card.join("png_as.jpg")).unwrap();
-    std::fs::copy(fixture("photo_exif.jpg"), card.join("jpeg_as.bin")).unwrap();
-    std::fs::copy(fixture("video_3gp.3gp"), card.join("video_as.mov")).unwrap();
-    std::fs::copy(fixture("video_3g2.3g2"), card.join("video_unknown.dat")).unwrap();
-    std::fs::copy(fixture("photo_exif.jpg"), card.join("thumb.thm")).unwrap();
+    std::fs::copy(format_fixture("photo_exif.tif"), card.join("tiff_as.jpg")).unwrap();
+    std::fs::copy(format_fixture("photo_exif.png"), card.join("png_as.jpg")).unwrap();
+    std::fs::copy(format_fixture("photo_exif.jpg"), card.join("jpeg_as.bin")).unwrap();
+    std::fs::copy(format_fixture("video_3gp.3gp"), card.join("video_as.mov")).unwrap();
+    std::fs::copy(
+        format_fixture("video_3g2.3g2"),
+        card.join("video_unknown.dat"),
+    )
+    .unwrap();
+    std::fs::copy(format_fixture("photo_exif.jpg"), card.join("thumb.thm")).unwrap();
     write_apple_double(&card.join("apple.jpg"));
     std::fs::write(card.join("notes.txt"), b"notes").unwrap();
     std::fs::write(card.join("empty.jpg"), b"").unwrap();
@@ -133,7 +101,8 @@ fn reclassify_default_imports_mislabeled_and_unknown_media() {
     assert!(out.stderr.is_empty());
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
     for (source, target, _, provenance) in EXPECTED_TARGETS {
-        let item = item(&events, source);
+        let item = find_item_by_source(&events, source)
+            .unwrap_or_else(|| panic!("missing item event for {source}"));
         assert_eq!(item["status"], serde_json::json!("plan"), "{source}");
         assert_eq!(item["target"], serde_json::json!(target), "{source}");
         assert_eq!(
@@ -144,20 +113,23 @@ fn reclassify_default_imports_mislabeled_and_unknown_media() {
     }
     for source in ["thumb.thm", "apple.jpg", "notes.txt"] {
         assert_eq!(
-            item(&events, source)["status"],
+            find_item_by_source(&events, source)
+                .unwrap_or_else(|| panic!("missing item event for {source}"))["status"],
             serde_json::json!("unsupported"),
             "{source}"
         );
     }
     assert_eq!(
-        item(&events, "empty.jpg")["status"],
+        find_item_by_source(&events, "empty.jpg")
+            .unwrap_or_else(|| panic!("missing item event for empty.jpg"))["status"],
         serde_json::json!("error")
     );
     assert_eq!(
-        item(&events, "empty.jpg")["code"],
+        find_item_by_source(&events, "empty.jpg")
+            .unwrap_or_else(|| panic!("missing item event for empty.jpg"))["code"],
         serde_json::json!("METADATA_FAILED")
     );
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["status"], serde_json::json!("partial-error"));
     assert_eq!(summary["exit_code"], serde_json::json!(1));
     assert_eq!(summary["counters"]["scanned"], serde_json::json!(9));
@@ -182,7 +154,8 @@ fn reclassify_default_imports_mislabeled_and_unknown_media() {
     );
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
     for (source, target, fixture_name, provenance) in EXPECTED_TARGETS {
-        let item = item(&events, source);
+        let item = find_item_by_source(&events, source)
+            .unwrap_or_else(|| panic!("missing item event for {source}"));
         assert_eq!(item["status"], serde_json::json!("copy"), "{source}");
         assert_eq!(item["target"], serde_json::json!(target), "{source}");
         assert_eq!(
@@ -192,11 +165,11 @@ fn reclassify_default_imports_mislabeled_and_unknown_media() {
         );
         assert_eq!(
             std::fs::read(dest.join(target)).unwrap(),
-            std::fs::read(fixture(fixture_name)).unwrap(),
+            std::fs::read(format_fixture(fixture_name)).unwrap(),
             "{source} -> {target}"
         );
     }
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["counters"]["scanned"], serde_json::json!(9));
     assert_eq!(summary["counters"]["transferred"], serde_json::json!(5));
     assert_eq!(summary["counters"]["unsupported"], serde_json::json!(3));
@@ -223,11 +196,12 @@ fn reclassify_default_imports_mislabeled_and_unknown_media() {
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
     for (source, _, _, _) in EXPECTED_TARGETS {
         assert_eq!(
-            item(&events, source)["status"],
+            find_item_by_source(&events, source)
+                .unwrap_or_else(|| panic!("missing item event for {source}"))["status"],
             serde_json::json!("duplicate")
         );
     }
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["counters"]["duplicates"], serde_json::json!(5));
     assert_eq!(summary["counters"]["transferred"], serde_json::json!(0));
     assert_eq!(summary["counters"]["unsupported"], serde_json::json!(3));
@@ -253,22 +227,25 @@ fn no_reclassify_keeps_strict_extension_behavior() {
     assert_eq!(out.status.code(), Some(1));
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
     for source in ["tiff_as.jpg", "png_as.jpg", "video_as.mov", "apple.jpg"] {
-        let item = item(&events, source);
+        let item = find_item_by_source(&events, source)
+            .unwrap_or_else(|| panic!("missing item event for {source}"));
         assert_eq!(item["status"], serde_json::json!("error"), "{source}");
         assert_eq!(item["code"], serde_json::json!("INVALID_MEDIA"), "{source}");
     }
     for source in ["jpeg_as.bin", "video_unknown.dat", "thumb.thm", "notes.txt"] {
         assert_eq!(
-            item(&events, source)["status"],
+            find_item_by_source(&events, source)
+                .unwrap_or_else(|| panic!("missing item event for {source}"))["status"],
             serde_json::json!("unsupported"),
             "{source}"
         );
     }
     assert_eq!(
-        item(&events, "empty.jpg")["status"],
+        find_item_by_source(&events, "empty.jpg")
+            .unwrap_or_else(|| panic!("missing item event for empty.jpg"))["status"],
         serde_json::json!("error")
     );
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["counters"]["scanned"], serde_json::json!(9));
     assert_eq!(summary["counters"]["would_transfer"], serde_json::json!(0));
     assert_eq!(summary["counters"]["unsupported"], serde_json::json!(4));
@@ -282,9 +259,17 @@ fn reclassify_handles_cross_kind_extensions() {
     let card = root.join("card");
     std::fs::create_dir_all(&card).unwrap();
     // Video content with a photo extension (photo planning -> Direct path).
-    std::fs::copy(fixture("video_3gp.3gp"), card.join("clip_as_photo.jpg")).unwrap();
+    std::fs::copy(
+        format_fixture("video_3gp.3gp"),
+        card.join("clip_as_photo.jpg"),
+    )
+    .unwrap();
     // Photo content with a video extension (normal process_media path).
-    std::fs::copy(fixture("photo_exif.tif"), card.join("photo_as_video.mov")).unwrap();
+    std::fs::copy(
+        format_fixture("photo_exif.tif"),
+        card.join("photo_as_video.mov"),
+    )
+    .unwrap();
     let dest = root.join("Events");
     let out = run(&[
         card.to_str().unwrap(),
@@ -301,21 +286,23 @@ fn reclassify_handles_cross_kind_extensions() {
         String::from_utf8_lossy(&out.stderr)
     );
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
-    let video = item(&events, "clip_as_photo.jpg");
+    let video = find_item_by_source(&events, "clip_as_photo.jpg")
+        .unwrap_or_else(|| panic!("missing item event for clip_as_photo.jpg"));
     assert_eq!(video["status"], serde_json::json!("plan"));
     assert_eq!(
         video["target"],
         serde_json::json!("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.3gp")
     );
     assert_eq!(video["provenance"], serde_json::json!("quicktime-unzoned"));
-    let photo = item(&events, "photo_as_video.mov");
+    let photo = find_item_by_source(&events, "photo_as_video.mov")
+        .unwrap_or_else(|| panic!("missing item event for photo_as_video.mov"));
     assert_eq!(photo["status"], serde_json::json!("plan"));
     assert_eq!(
         photo["target"],
         serde_json::json!("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.tif")
     );
     assert_eq!(photo["provenance"], serde_json::json!("exif-original"));
-    let summary = event(&events, "summary");
+    let summary = single_event(&events, "summary");
     assert_eq!(summary["counters"]["scanned"], serde_json::json!(2));
     assert_eq!(summary["counters"]["would_transfer"], serde_json::json!(2));
     assert_eq!(summary["counters"]["failed"], serde_json::json!(0));
@@ -336,20 +323,22 @@ fn reclassify_handles_cross_kind_extensions() {
     );
     let events = json_lines(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(
-        item(&events, "clip_as_photo.jpg")["status"],
+        find_item_by_source(&events, "clip_as_photo.jpg")
+            .unwrap_or_else(|| panic!("missing item event for clip_as_photo.jpg"))["status"],
         serde_json::json!("copy")
     );
     assert_eq!(
-        item(&events, "photo_as_video.mov")["status"],
+        find_item_by_source(&events, "photo_as_video.mov")
+            .unwrap_or_else(|| panic!("missing item event for photo_as_video.mov"))["status"],
         serde_json::json!("copy")
     );
     assert_eq!(
         std::fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.3gp")).unwrap(),
-        std::fs::read(fixture("video_3gp.3gp")).unwrap()
+        std::fs::read(format_fixture("video_3gp.3gp")).unwrap()
     );
     assert_eq!(
         std::fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.tif")).unwrap(),
-        std::fs::read(fixture("photo_exif.tif")).unwrap()
+        std::fs::read(format_fixture("photo_exif.tif")).unwrap()
     );
 }
 
@@ -359,7 +348,7 @@ fn reclassify_move_removes_source_only_after_verified_copy() {
     let root = temp.path();
     let card = root.join("card");
     std::fs::create_dir_all(&card).unwrap();
-    std::fs::copy(fixture("photo_exif.tif"), card.join("tiff_as.jpg")).unwrap();
+    std::fs::copy(format_fixture("photo_exif.tif"), card.join("tiff_as.jpg")).unwrap();
     let dest = root.join("Events");
     let out = run(&[
         card.to_str().unwrap(),
@@ -379,6 +368,6 @@ fn reclassify_move_removes_source_only_after_verified_copy() {
     assert!(!card.join("tiff_as.jpg").exists());
     assert_eq!(
         std::fs::read(dest.join("2012/09_Sep/2012-09-09/2012-09-09 07.36.11.tif")).unwrap(),
-        std::fs::read(fixture("photo_exif.tif")).unwrap()
+        std::fs::read(format_fixture("photo_exif.tif")).unwrap()
     );
 }

@@ -1582,6 +1582,7 @@ dependencies = [
  "ratatui",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1600,6 +1601,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

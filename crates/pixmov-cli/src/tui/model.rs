@@ -3,8 +3,6 @@
 //! This module is terminal-agnostic: it owns the run state and folds
 //! [`TuiEvent`]s into it. Rendering and key handling are layered on top.
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -206,8 +204,6 @@ pub enum TuiEvent {
     BestShot(BestShotRecord),
     /// One run-level error record.
     RunError(RunErrorRecord),
-    /// `n` events were dropped because the channel was full.
-    Dropped(u64),
 }
 
 /// A key press interpreted by the TUI.
@@ -294,8 +290,6 @@ pub struct TuiApp {
     pub viewport_rows: usize,
     /// Monotonic instant the run started.
     pub started_at: Instant,
-    /// Wall-clock time the run started.
-    pub started_wall: DateTime<Local>,
     /// Latest monotonic instant folded into the state.
     pub last_now: Instant,
     /// Monotonic instant the current phase began.
@@ -337,7 +331,6 @@ impl TuiApp {
             scroll_top: 0,
             viewport_rows: 10,
             started_at: now,
-            started_wall: Local::now(),
             last_now: now,
             phase_started: now,
             final_summary: None,
@@ -542,9 +535,6 @@ impl TuiApp {
                     size_bytes: None,
                 });
             }
-            TuiEvent::Dropped(count) => {
-                self.dropped_events += count;
-            }
         }
         if self.follow {
             self.scroll_top = self.max_scroll_top();
@@ -692,12 +682,6 @@ impl TuiApp {
         self.counters.scanned as f64 / self.elapsed_seconds()
     }
 
-    /// Average payload bytes per second since the run started.
-    pub fn average_bytes_per_sec(&self) -> f64 {
-        (self.counters.bytes_transferred + self.counters.bytes_planned) as f64
-            / self.elapsed_seconds()
-    }
-
     /// Per-second file counts for the chart: 60 entries, left-padded with
     /// zeros, ending with the most recent bucket values.
     pub fn chart_values(&self) -> Vec<u64> {
@@ -785,6 +769,7 @@ impl TuiApp {
 
     /// Items skipped for any reason: duplicates, bursts, similars,
     /// unsupported, missing dates, or special.
+    #[cfg(test)]
     pub fn total_skipped(&self) -> u64 {
         self.counters.duplicates
             + self.counters.bursts
@@ -792,11 +777,6 @@ impl TuiApp {
             + self.counters.unsupported
             + self.counters.missing_date
             + self.counters.special
-    }
-
-    /// Number of activity entries passing the current filter.
-    pub fn visible_len(&self) -> usize {
-        self.visible_activity().len()
     }
 
     /// Scroll the viewport up by `lines`, unfreezing from the tail first.
@@ -912,6 +892,7 @@ impl TuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::test_support::item;
     use pixmov_core::metadata::DateProvenance;
     use pixmov_core::report::{BestShotFrameRecord, BestShotRecord, Timings};
     fn app() -> TuiApp {
@@ -921,13 +902,6 @@ mod tests {
             destination: PathBuf::from("/dst"),
             dry_run: false,
             operation: OperationMode::Copy,
-        })
-    }
-    fn item(src: &str, status: ItemStatus, size: u64) -> TuiEvent {
-        TuiEvent::Item(ItemRecord {
-            source: PathBuf::from(src),
-            status,
-            size_bytes: size,
         })
     }
     fn best_shot() -> TuiEvent {
@@ -1215,7 +1189,7 @@ mod tests {
         assert!(saw_skipped);
     }
     #[test]
-    fn throughput_scroll_keys_and_capacity() {
+    fn throughput_rates_buckets_and_chart_values() {
         let mut thr = app();
         let t0 = thr.started_at;
         assert!(thr.progress().is_none());
@@ -1252,38 +1226,53 @@ mod tests {
             (4, 2)
         );
         assert!(thr.average_files_per_sec() > 0.0);
-        let mut app2 = app();
-        app2.set_viewport_rows(3);
-        let t0 = app2.started_at;
+    }
+    #[test]
+    fn scrolling_follow_and_freeze_behavior() {
+        let mut app = app();
+        app.set_viewport_rows(3);
+        let t0 = app.started_at;
         let skip = item("f.jpg", ItemStatus::Unsupported, 0);
         for _ in 0..5 {
-            app2.apply_event_at(skip.clone(), t0);
+            app.apply_event_at(skip.clone(), t0);
         }
-        assert!(app2.follow && app2.scroll_top == 2 && app2.max_scroll_top() == 2);
-        app2.scroll_up(1);
-        assert!(!app2.follow && app2.scroll_top == 1);
-        app2.scroll_home();
-        assert_eq!(app2.scroll_top, 0);
-        app2.scroll_down(1);
-        assert_eq!(app2.scroll_top, 1);
-        app2.scroll_end();
-        assert!(app2.follow && app2.scroll_top == 2);
-        app2.toggle_freeze();
-        assert!(!app2.follow && app2.scroll_top == 2);
-        app2.apply_event_at(skip.clone(), t0);
-        assert!(!app2.follow && app2.scroll_top == 2);
-        app2.scroll_down(10);
-        assert!(app2.follow && app2.scroll_top == 3 && app2.max_scroll_top() == 3);
-        let out = app2.handle_key(TuiKey::Quit);
+        assert!(app.follow && app.scroll_top == 2 && app.max_scroll_top() == 2);
+        app.scroll_up(1);
+        assert!(!app.follow && app.scroll_top == 1);
+        app.scroll_home();
+        assert_eq!(app.scroll_top, 0);
+        app.scroll_down(1);
+        assert_eq!(app.scroll_top, 1);
+        app.scroll_end();
+        assert!(app.follow && app.scroll_top == 2);
+        app.toggle_freeze();
+        assert!(!app.follow && app.scroll_top == 2);
+        app.apply_event_at(skip.clone(), t0);
+        assert!(!app.follow && app.scroll_top == 2);
+        app.scroll_down(10);
+        assert!(app.follow && app.scroll_top == 3 && app.max_scroll_top() == 3);
+    }
+    #[test]
+    fn keys_cancel_quit_help_and_navigation() {
+        let mut app = app();
+        app.set_viewport_rows(3);
+        let t0 = app.started_at;
+        let skip = item("f.jpg", ItemStatus::Unsupported, 0);
+        for _ in 0..6 {
+            app.apply_event_at(skip.clone(), t0);
+        }
+        app.scroll_end();
+        assert!(app.follow && app.scroll_top == 3 && app.max_scroll_top() == 3);
+        let out = app.handle_key(TuiKey::Quit);
         assert!(out.cancel && !out.exit);
-        assert_eq!(app2.status, TuiStatus::Cancelling);
-        app2.finish(&summary(RunStatus::Completed));
-        let out = app2.handle_key(TuiKey::Quit);
+        assert_eq!(app.status, TuiStatus::Cancelling);
+        app.finish(&summary(RunStatus::Completed));
+        let out = app.handle_key(TuiKey::Quit);
         assert!(out.exit && !out.cancel);
-        app2.handle_key(TuiKey::Help);
-        assert!(app2.show_help);
-        app2.handle_key(TuiKey::Escape);
-        assert!(!app2.show_help);
+        app.handle_key(TuiKey::Help);
+        assert!(app.show_help);
+        app.handle_key(TuiKey::Escape);
+        assert!(!app.show_help);
         for (key, top, follow) in [
             (TuiKey::Home, 0, false),
             (TuiKey::Down, 1, false),
@@ -1292,21 +1281,26 @@ mod tests {
             (TuiKey::PageUp, 0, false),
             (TuiKey::End, 3, true),
         ] {
-            app2.handle_key(key);
-            assert_eq!(app2.scroll_top, top);
-            assert_eq!(app2.follow, follow);
+            app.handle_key(key);
+            assert_eq!(app.scroll_top, top);
+            assert_eq!(app.follow, follow);
         }
-        app2.handle_key(TuiKey::ToggleErrors);
-        assert!(app2.errors_only);
-        app2.handle_key(TuiKey::ToggleErrors);
-        assert!(!app2.errors_only);
-        app2.handle_key(TuiKey::Filter);
-        assert_eq!(app2.filter, ActivityFilter::Copied);
-        let mut app3 = app();
+        app.handle_key(TuiKey::ToggleErrors);
+        assert!(app.errors_only);
+        app.handle_key(TuiKey::ToggleErrors);
+        assert!(!app.errors_only);
+        app.handle_key(TuiKey::Filter);
+        assert_eq!(app.filter, ActivityFilter::Copied);
+    }
+    #[test]
+    fn activity_capacity_evicts_oldest_entries() {
+        let mut app = app();
+        let t0 = app.started_at;
+        let skip = item("f.jpg", ItemStatus::Unsupported, 0);
         for _ in 0..ACTIVITY_CAPACITY + 5 {
-            app3.apply_event(skip.clone());
+            app.apply_event_at(skip.clone(), t0);
         }
-        assert_eq!(app3.activity.len(), ACTIVITY_CAPACITY);
+        assert_eq!(app.activity.len(), ACTIVITY_CAPACITY);
     }
     #[test]
     fn chart_values_for_width_resamples_to_terminal_width() {
