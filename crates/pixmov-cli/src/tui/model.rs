@@ -897,7 +897,7 @@ mod tests {
     use pixmov_core::report::{BestShotFrameRecord, BestShotRecord, Timings};
     fn app() -> TuiApp {
         TuiApp::new(TuiConfig {
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             source: PathBuf::from("/src"),
             destination: PathBuf::from("/dst"),
             dry_run: false,

@@ -83,7 +83,7 @@ controls only that report. See [Reporting and log levels](reporting.md).
 Each stdout line is a JSON object with a `type` field:
 
 ```text
-{"type":"start","version":"0.1.0","mode":"real","log_level":"info","source":"...","destination":"...","started_at":"..."}
+{"type":"start","version":"0.2.0","mode":"real","log_level":"info","source":"...","destination":"...","started_at":"..."}
 {"type":"phase","phase":"Initialising"}
 {"type":"source_scanned","total_entries":7,"photo_entries":4}
 {"type":"planning_progress","done":2,"total":4}

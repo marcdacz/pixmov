@@ -414,7 +414,7 @@ mod tests {
             .collect();
         assert_eq!(events.len(), 8);
         assert_eq!(events[0]["type"], json!("start"));
-        assert_eq!(events[0]["version"], json!("0.1.0"));
+        assert_eq!(events[0]["version"], json!("0.2.0"));
         assert_eq!(events[0]["mode"], json!("real"));
         assert_eq!(events[0]["log_level"], json!("info"));
         assert_eq!(events[0]["source"], json!("/src"));

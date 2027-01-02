@@ -51,7 +51,7 @@ fn help_and_version_work_without_exiftool() {
     for flag in ["--version", "-V"] {
         let out = run_with_env(&[flag], &[("PATH", "")]);
         assert_eq!(out.status.code(), Some(0), "{flag} failed");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("pixmov 0.1.0"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("pixmov 0.2.0"));
     }
 }
 

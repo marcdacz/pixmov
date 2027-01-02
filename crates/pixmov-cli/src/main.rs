@@ -1015,7 +1015,7 @@ mod tests_help_options {
         for flag in ["--version", "-V"] {
             let (code, out, _) = run(&["pixmov", flag]);
             assert_eq!(code, 0);
-            assert!(out.contains("pixmov 0.1.0"));
+            assert!(out.contains("pixmov 0.2.0"));
         }
         let (code, out, err) = run(&["pixmov", "--bogus"]);
         assert_eq!(code, 2);

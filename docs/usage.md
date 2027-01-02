@@ -108,7 +108,7 @@ pixmov ./camera-card /Volumes/Photos/Events --rebuild-index
 | Argument | Behavior |
 | --- | --- |
 | `-h`, `--help` | Display complete usage, configuration values, naming tokens and examples without traversing or requiring ExifTool. |
-| `-V`, `--version` | Display `pixmov 0.1.0` without traversing. |
+| `-V`, `--version` | Display `pixmov 0.2.0` without traversing. |
 
 Explicit CLI values override the configuration file, which overrides built-in
 defaults. Paths with spaces or Unicode work as normal quoted shell arguments.

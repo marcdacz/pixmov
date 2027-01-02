@@ -18,7 +18,7 @@ exists on `main`.
 ## Repository layout
 
 - `Cargo.toml`: workspace manifest, shared dependency versions, package
-  metadata (version `0.1.0`, edition 2021, MIT).
+  metadata (version `0.2.0`, edition 2021, MIT).
 - `crates/pixmov-core/`: reusable library.
   - `engine.rs`: run orchestration, phases, planning, transfer loop and worker
     events.
@@ -205,7 +205,7 @@ system "cargo", "install", "--locked", "--root", prefix, "--path", "crates/pixmo
 ```
 
 Its stable `url` points to a GitHub tag tarball with a pinned `sha256`, and
-`head` tracks `main`. The current stable formula points at `v0.1.0`; changes
+`head` tracks `main`. The current stable formula points at `v0.2.0`; changes
 pushed after that tag are not in `brew install pixmov` until a new release is
 published. For unreleased `main`, `brew install --HEAD marcdacz/tap/pixmov`
 builds from `head`.

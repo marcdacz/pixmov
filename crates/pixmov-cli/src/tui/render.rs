@@ -1051,7 +1051,7 @@ mod tests {
 
     fn new_app(dry_run: bool) -> TuiApp {
         TuiApp::new(TuiConfig {
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             source: PathBuf::from("/src"),
             destination: PathBuf::from("/dst"),
             dry_run,
@@ -1081,7 +1081,7 @@ mod tests {
     #[test]
     fn full_dashboard_shows_sections_and_activity() {
         let mut app = TuiApp::new(TuiConfig {
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             source: PathBuf::from("/Volumes/Src"),
             destination: PathBuf::from("/Volumes/Dst"),
             dry_run: false,
@@ -1126,7 +1126,7 @@ mod tests {
             &[
                 "█",
                 "pixmov",
-                "0.1.0",
+                "0.2.0",
                 "REAL",
                 "RUNNING",
                 "/Volumes/Src",
@@ -1444,7 +1444,7 @@ mod tests {
     #[test]
     fn move_mode_header_stats_and_activity() {
         let mut app = TuiApp::new(TuiConfig {
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             source: PathBuf::from("/src"),
             destination: PathBuf::from("/dst"),
             dry_run: false,
@@ -1468,7 +1468,7 @@ mod tests {
         // Compact and tiny fallbacks include the mode in the title line.
         let compact = render_text(&mut app, 60, 18);
         assert!(
-            compact.contains("PIXMOV v0.1.0 MOVE"),
+            compact.contains("PIXMOV v0.2.0 MOVE"),
             "compact title should include MOVE:\n{compact}"
         );
         let tiny = render_text(&mut app, 20, 6);
@@ -1479,7 +1479,7 @@ mod tests {
 
         // The dry-run forecast shows DRY RUN with the move plan labels.
         let mut dry = TuiApp::new(TuiConfig {
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             source: PathBuf::from("/src"),
             destination: PathBuf::from("/dst"),
             dry_run: true,
